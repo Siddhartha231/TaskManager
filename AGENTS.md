@@ -41,8 +41,17 @@
 ## Git and CI
 
 - Run `git status --short --branch` before editing and preserve unrelated changes.
-  Check `git diff --check` and review the staged diff before any authorized commit.
-  Commit, push, or publish releases only when requested.
+- Use a focused development branch for each feature, fix, or documentation change.
+  Make small, logically grouped commits with descriptive messages. Keep unrelated
+  changes in separate commits.
+- Before committing, review the staged changes with `git diff --cached` and check
+  them with `git diff --cached --check`.
+- Before every push, run the full Maven suite on Java 21 with
+  `mvn --batch-mode --no-transfer-progress test`, including TestFX. Push only after
+  it passes.
+- In each pull request description, summarize the changes and report the actual
+  verification commands and results. Do not merge with unresolved test failures.
+- Commit, push, or publish releases only when requested.
 - Validate `.github/workflows/ci.yml` edits with `actionlint`. Keep repository
   permissions read-only and retain Surefire, dependency, and display diagnostics.
 - On Windows, build the MSI with `./scripts/package-windows.ps1 -Type msi` and
