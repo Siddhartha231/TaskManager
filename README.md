@@ -1,5 +1,7 @@
 # Daymark
 
+[![CI](https://github.com/Siddhartha231/TaskManager/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Siddhartha231/TaskManager/actions/workflows/ci.yml)
+
 A simple desktop task manager I built with JavaFX and SQLite. I originally had a console
 version of this and wanted to turn it into a real GUI app while practicing a layered
 architecture inspired by a systems design class.
