@@ -1,0 +1,68 @@
+# Daymark synchronization contract
+
+This document records the approved behavior for future synchronization. The JavaFX desktop app and the web app will work offline and synchronize through one shared API backed by PostgreSQL. Desktop data lives in SQLite and web data lives in IndexedDB. Calendar subscribers consume feeds from the API and have no role in task writes.
+
+Today, [`Task`](../src/main/java/com/daymark/domain/Task.java) holds an integer ID and a local creation time. [`TaskRepository`](../src/main/java/com/daymark/persistence/TaskRepository.java) looks up and deletes tasks by integer ID, and [`SQLiteTaskRepository`](../src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) generates IDs on insert and physically deletes rows. The approved behavior below describes the future implementation.
+
+## Approved decisions
+
+### 1. Stable task identity
+
+Each task has a UUID shared by every client and the server. The creating client assigns it before the first local save, including offline creation. Edits and immutable task copies preserve it. The API identifies tasks by UUID. Every synchronization operation also has its own UUID, so multiple edits to one task can be acknowledged and retried separately.
+
+### 2. Migration of existing SQLite task IDs
+
+Keep existing SQLite integer primary keys as local identifiers. A versioned SQLite migration assigns a unique, required `sync_id` to each existing task in a single transaction. It preserves the integer IDs, task fields, and historical creation times. Reopening or retrying after a successful migration reuses the stored UUIDs. An interrupted migration rolls back as a unit.
+
+Require explicit account linking before uploading existing local tasks. Two independently migrated copies of the same old database can receive different UUIDs and produce duplicates if both are uploaded. There is no automatic matching by title or integer ID. Copies made after migration carry the stored UUIDs.
+
+### 3. Server-controlled modification timestamps
+
+The server assigns UTC `updated_at` on an accepted write and `deleted_at` on deletion. Clients keep the authoritative values they receive. Historical `createdAt` remains task history. The server change number determines which version wins even when timestamps match or clocks move backward.
+
+### 4. Deletion markers and stale edits
+
+A server delete leaves a tombstone with the task UUID, deletion time, and change number. Clients hide the task when applying the tombstone. If an edit commits first, the subsequent delete hides it. If the delete commits first, a later edit receives a terminal conflict and cannot resurrect the task. A create cannot reuse a tombstoned UUID. Explicit Undo creates a new task with a fresh UUID, consistent with [`TaskService.undoDelete()`](../src/main/java/com/daymark/service/TaskService.java) reinserting a copy today.
+
+### 5. Synchronization cursor and ordering
+
+Each account has an append-only change log and a transactionally updated counter. All writers for that account hold the same counter-row lock through commit. The task mutation, change event, and operation receipt commit together. A higher change number can become visible only after lower committed changes are visible. An event carries the resulting state or tombstone for every task affected by the operation.
+
+A first-time client replays from zero. Each pull returns a page of changes in increasing order after the client's saved cursor. The client applies the page and saves its last processed position in one local transaction. Applying a page twice is safe because each task's version prevents older data from replacing newer state. An empty page keeps the cursor where it is. A push acknowledgment never advances the pull cursor, since it can arrive before earlier changes have been pulled. V1 retains change events, tombstones, and operation receipts.
+
+A timestamp query with a UUID tie-breaker needs less storage, but a write with an earlier timestamp can commit after a client has already moved past it. The ordered log avoids that gap at the cost of log storage and serializing writes within one account.
+
+### 6. Last-write-wins
+
+For edits to a live task, the last accepted write in server commit order wins for the whole task. A delayed offline edit can overwrite a newer-looking edit on another device. Fields are not merged. Deletion keeps its separate tombstone rule. Recurring completion updates the parent and creates its successor together, with a stable successor UUID derived from the parent UUID. One occurrence gets at most one successor, including when two clients complete it or when it is marked undone and done again.
+
+### 7. Retry and idempotency
+
+Create, update, and delete are explicit operations. A create for an existing task UUID cannot overwrite it, and an update cannot insert a missing task. The server derives account ownership from authentication and checks receipts by account and operation UUID. The same operation UUID and payload return the stored result without another mutation or change event. Reusing the operation UUID with a different payload fails. Clients retry a transient failure with the original operation UUID and payload. Terminal conflicts are surfaced and stop automatic retry of the rejected operation.
+
+### 8. Offline behavior
+
+The UI reads and writes local storage. Each local mutation and its queued operation commit together before the UI reports that the edit was saved locally. The outbox survives application restarts, and related operations such as a create followed by an edit keep their order when sent. Pending edits remain separate from the last confirmed server state, so pulls do not erase pending work. Acknowledgments clear the matching pending operation. Applying a remote change never creates an outbox entry. Tasks, pending operations, and cursors are scoped to the account on both clients.
+
+## Examples
+
+The examples use `T` for one task UUID and begin with both clients at pull cursor `40`.
+
+| Scenario | Result |
+| --- | --- |
+| **Create offline.** Desktop creates `T`, “Draft outline,” and queues operation `A`. It reconnects and the server commits change `41`, but the response is lost. | Desktop retries `A` and receives the original result. The server has one task and one create event. Web pulls `41` and displays the task. |
+| **Edit.** Web renames `T` to “Draft chapter” and submits operation `B`. | The server commits `42` with a new `updated_at`. Desktop applies `42` to its existing copy of `T`. |
+| **Concurrent edits.** Both clients edit from version `42`. Web's “Chapter 1” commits at `43`, then desktop's “Outline v2” commits at `44`. | Both clients converge on “Outline v2.” Reversing the commit order makes “Chapter 1” win. |
+| **Interrupted pull.** A client at `42` downloads `43` and `44`, then closes before its local transaction commits. | On restart it still has cursor `42` and fetches both changes again. It saves `44` together with the applied page. |
+| **Delete versus stale edit.** Web deletes `T` at `45`. Desktop reconnects with an offline edit based on `44`. | The server rejects the edit and desktop hides `T` after applying the tombstone. If the edit had committed first, the subsequent delete would still hide `T`. |
+
+The [Phase 1 task API contract](API-CONTRACT.md) defines the endpoint paths, request and response shapes, error handling, page limits, and how clients use opaque cursors.
+
+## Unresolved questions
+
+- How should the UI show an initial upload preview, help users handle independently migrated duplicates, and present terminal conflicts or blocked follow-up edits?
+- When should a later release compact history, and how will clients resynchronize after an expired cursor or a server restore while preserving pending work?
+
+## Verification for future implementation
+
+Use temporary SQLite fixtures and real PostgreSQL integration tests to cover migration rollback and reopen, lost and concurrent retries, and two writers committing while another client pulls. Exercise both edit orders and both edit-versus-delete orders, concurrent recurring completion, restart with pending writes, pull-page replay, first-time synchronization, and account isolation. Include browser restart coverage for the IndexedDB outbox and cursor.

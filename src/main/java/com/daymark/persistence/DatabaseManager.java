@@ -18,7 +18,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
+import java.util.function.Function;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardOpenOption.CREATE;
@@ -34,7 +34,7 @@ public class DatabaseManager implements AutoCloseable {
 
     public DatabaseManager() {
         this(Path.of(""), appDataDirectory(System.getProperty("os.name"),
-                Path.of(System.getProperty("user.home")), System.getenv()));
+                Path.of(System.getProperty("user.home")), System::getenv));
     }
 
     DatabaseManager(Path launchDirectory, Path dataDirectory) {
@@ -60,15 +60,15 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
-    static Path appDataDirectory(String osName, Path home, Map<String, String> environment) {
+    static Path appDataDirectory(String osName, Path home, Function<String, String> environment) {
         String os = osName.toLowerCase(Locale.ROOT);
         if (os.startsWith("windows")) {
-            return dataRoot(environment.get("LOCALAPPDATA"), home.resolve("AppData/Local")).resolve("Daymark");
+            return dataRoot(environment.apply("LOCALAPPDATA"), home.resolve("AppData/Local")).resolve("Daymark");
         }
         if (os.startsWith("mac")) {
             return home.resolve("Library/Application Support/Daymark");
         }
-        return dataRoot(environment.get("XDG_DATA_HOME"), home.resolve(".local/share")).resolve("daymark");
+        return dataRoot(environment.apply("XDG_DATA_HOME"), home.resolve(".local/share")).resolve("daymark");
     }
 
     private static Path dataRoot(String value, Path fallback) {

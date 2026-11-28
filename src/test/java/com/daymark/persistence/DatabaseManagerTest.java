@@ -33,27 +33,29 @@ class DatabaseManagerTest {
     void testWindowsDataDirectory(@TempDir Path home) {
         Path localAppData = home.resolve("local-app-data");
         assertEquals(localAppData.resolve("Daymark"),
-                DatabaseManager.appDataDirectory("Windows 11", home, Map.of("LOCALAPPDATA", localAppData.toString())));
+                DatabaseManager.appDataDirectory("Windows 11", home, Map.of("LOCALAPPDATA", localAppData.toString())::get));
         Path fallback = home.resolve("AppData/Local/Daymark");
-        assertEquals(fallback, DatabaseManager.appDataDirectory("Windows 11", home, Map.of()));
-        assertEquals(fallback, DatabaseManager.appDataDirectory("Windows 11", home, Map.of("LOCALAPPDATA", "relative")));
+        assertEquals(fallback, DatabaseManager.appDataDirectory("Windows 11", home, name -> null));
+        assertEquals(fallback,
+                DatabaseManager.appDataDirectory("Windows 11", home, Map.of("LOCALAPPDATA", "relative")::get));
     }
 
     @Test
     void testMacDataDirectory(@TempDir Path home) {
         assertEquals(home.resolve("Library/Application Support/Daymark"),
-                DatabaseManager.appDataDirectory("Mac OS X", home, Map.of()));
+                DatabaseManager.appDataDirectory("Mac OS X", home, name -> null));
     }
 
     @Test
     void testLinuxDataDirectory(@TempDir Path home) {
         Path xdgDataHome = home.resolve("xdg-data");
         assertEquals(xdgDataHome.resolve("daymark"),
-                DatabaseManager.appDataDirectory("Linux", home, Map.of("XDG_DATA_HOME", xdgDataHome.toString())));
+                DatabaseManager.appDataDirectory("Linux", home, Map.of("XDG_DATA_HOME", xdgDataHome.toString())::get));
         Path fallback = home.resolve(".local/share/daymark");
-        assertEquals(fallback, DatabaseManager.appDataDirectory("Linux", home, Map.of()));
-        assertEquals(fallback, DatabaseManager.appDataDirectory("Linux", home, Map.of("XDG_DATA_HOME", "")));
-        assertEquals(fallback, DatabaseManager.appDataDirectory("Linux", home, Map.of("XDG_DATA_HOME", "relative")));
+        assertEquals(fallback, DatabaseManager.appDataDirectory("Linux", home, name -> null));
+        assertEquals(fallback, DatabaseManager.appDataDirectory("Linux", home, Map.of("XDG_DATA_HOME", "")::get));
+        assertEquals(fallback,
+                DatabaseManager.appDataDirectory("Linux", home, Map.of("XDG_DATA_HOME", "relative")::get));
     }
 
     // A database file created before repeating tasks existed has no recurrence column.
