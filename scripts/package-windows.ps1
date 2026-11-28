@@ -20,6 +20,11 @@ $result = if ($Type -eq 'msi') { Join-Path $dist "Daymark-$appVersion.msi" } els
 if (-not $env:JAVA_HOME) { throw 'Set JAVA_HOME to a JDK 21 installation.' }
 $jpackage = Join-Path $env:JAVA_HOME 'bin\jpackage.exe'
 if (-not (Test-Path -LiteralPath $jpackage)) { throw "jpackage not found: $jpackage" }
+$jpackageVersion = & $jpackage --version
+if ($LASTEXITCODE -ne 0) { throw "Could not read the jpackage version at $jpackage." }
+if ($jpackageVersion -notmatch '^21(?:[.-]|$)') {
+    throw "Packaging requires JDK 21. jpackage reported $jpackageVersion."
+}
 if ($Type -eq 'msi' -and (-not (Get-Command candle.exe -ErrorAction SilentlyContinue) -or -not (Get-Command light.exe -ErrorAction SilentlyContinue))) {
     throw 'MSI packaging requires WiX Toolset 3 (candle.exe and light.exe) on PATH.'
 }

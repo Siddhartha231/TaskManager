@@ -33,14 +33,15 @@ public class DatabaseStartupTest {
         createLegacyDatabase(legacy);
         byte[] original = Files.readAllBytes(legacy);
 
-        runChild(firstLaunch, home, selectedData);
+        runChild(firstLaunch, home, selectedData, "LOCALAPPDATA");
 
         Path migrated = dataDirectory(home, selectedData).resolve("daymark.db");
         assertTrue(Files.isRegularFile(migrated), "startup should put the database in the platform data directory");
         assertArrayEquals(original, Files.readAllBytes(legacy), "migration must leave the source database unchanged");
         assertEquals(2, countDatabases(temp), "only the original and selected database should exist");
 
-        runChild(secondLaunch, home, selectedData);
+        // Windows launchers can use different casing for the same environment variable.
+        runChild(secondLaunch, home, selectedData, "LocalAppData");
 
         assertFalse(Files.exists(secondLaunch.resolve("daymark.db")), "reopening must not create a database in the new working directory");
         assertArrayEquals(original, Files.readAllBytes(legacy));
@@ -62,7 +63,8 @@ public class DatabaseStartupTest {
         }
     }
 
-    private static void runChild(Path workingDirectory, Path home, Path dataRoot) throws Exception {
+    private static void runChild(Path workingDirectory, Path home, Path dataRoot, String localAppDataKey)
+            throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", isWindows() ? "java.exe" : "java").toString();
         ProcessBuilder builder = new ProcessBuilder(java, "-Duser.home=" + home,
                 "-cp", absoluteClassPath(), DatabaseStartupTest.class.getName(), CHILD_MODE);
@@ -71,7 +73,8 @@ public class DatabaseStartupTest {
         builder.environment().remove("JDK_JAVA_OPTIONS");
         builder.environment().remove("_JAVA_OPTIONS");
         if (isWindows()) {
-            builder.environment().put("LOCALAPPDATA", dataRoot.toString());
+            builder.environment().keySet().removeIf("LOCALAPPDATA"::equalsIgnoreCase);
+            builder.environment().put(localAppDataKey, dataRoot.toString());
             builder.environment().put("APPDATA", home.resolve("roaming-data").toString());
             builder.environment().put("XDG_DATA_HOME", home.resolve("xdg-data").toString());
             builder.environment().put("USERPROFILE", home.toString());
