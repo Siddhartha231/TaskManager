@@ -20,15 +20,11 @@ import java.util.UUID;
 
 @RestController
 class TaskController {
-    static final String TASKS_PATH = "/api/v1/tasks";
-    private static final int DEFAULT_LIMIT = 50;
-    private static final int MAXIMUM_LIMIT = 200;
-    private final TaskRepository repository;
-    private final PageTokens tokens;
+    static final String TASKS_PATH = TaskQueryService.TASKS_PATH;
+    private final TaskQueryService queryService;
 
-    TaskController(TaskRepository repository, PageTokens tokens) {
-        this.repository = repository;
-        this.tokens = tokens;
+    TaskController(TaskQueryService queryService) {
+        this.queryService = queryService;
     }
 
     @GetMapping(TASKS_PATH)
@@ -42,21 +38,8 @@ class TaskController {
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(ApiError.UNAUTHORIZED);
         }
-        int count;
-        try {
-            count = limit == null ? DEFAULT_LIMIT : Integer.parseInt(limit);
-        } catch (NumberFormatException ex) {
-            return invalidLimit();
-        }
-        if (count < 1 || count > MAXIMUM_LIMIT) {
-            return invalidLimit();
-        }
-        UUID after = page == null ? null : tokens.read(page, account, TASKS_PATH);
-        List<TaskEntry> rows = repository.findLiveAfter(account, after, count + 1);
-        boolean more = rows.size() > count;
-        List<TaskEntry> visible = more ? rows.subList(0, count) : rows;
-        String next = more ? tokens.issue(account, TASKS_PATH, visible.getLast().id()) : null;
-        return ResponseEntity.ok(new TaskPage(visible.stream().map(TaskView::from).toList(), next));
+        TaskQueryService.Page result = queryService.list(account, limit, page);
+        return ResponseEntity.ok(new TaskPage(result.items().stream().map(TaskView::from).toList(), result.nextPage()));
     }
 
     private UUID accountId(Jwt jwt) {
@@ -71,7 +54,8 @@ class TaskController {
         }
     }
 
-    private ResponseEntity<ApiError> invalidLimit() {
+    @ExceptionHandler(TaskQueryService.InvalidLimitException.class)
+    ResponseEntity<ApiError> invalidLimit() {
         return ResponseEntity.badRequest().body(new ApiError("invalid_limit", "Limit must be an integer from 1 to 200."));
     }
 

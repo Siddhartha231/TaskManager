@@ -12,8 +12,21 @@
     <modules>
         <module>daymark-core</module>
         <module>daymark-desktop</module>
-        <module>daymark-server</module>
     </modules>
+
+    <profiles>
+        <profile>
+            <id>server-module</id>
+            <activation>
+                <property>
+                    <name>!daymark.desktop-only</name>
+                </property>
+            </activation>
+            <modules>
+                <module>daymark-server</module>
+            </modules>
+        </profile>
+    </profiles>
 
     <properties>
         <maven.compiler.release>21</maven.compiler.release>
@@ -64,7 +77,7 @@
                     <executions>
                         <execution>
                             <id>record-test-dependency-tree</id>
-                            <phase>process-test-classes</phase>
+                            <phase>validate</phase>
                             <goals>
                                 <goal>tree</goal>
                             </goals>

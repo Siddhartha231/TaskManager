@@ -23,7 +23,7 @@ if [[ -e "$image" ]]; then
     exit 1
 fi
 
-mvn --batch-mode --no-transfer-progress -pl daymark-desktop -am -DskipTests package
+mvn --batch-mode --no-transfer-progress -Ddaymark.desktop-only -pl daymark-desktop -am -DskipTests package
 shopt -s nullglob
 app_jars=("$input"/daymark-[0-9]*.jar)
 if (( ${#app_jars[@]} != 1 )); then
