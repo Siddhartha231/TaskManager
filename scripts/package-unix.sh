@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 root=$(pwd -P)
-input="$root/target/package-input"
+input="$root/daymark-desktop/target/package-input"
 dist="$root/target/dist"
 
 case "$(uname -s)" in
@@ -23,9 +23,9 @@ if [[ -e "$image" ]]; then
     exit 1
 fi
 
-mvn --batch-mode --no-transfer-progress -DskipTests package
+mvn --batch-mode --no-transfer-progress -pl daymark-desktop -am -DskipTests package
 shopt -s nullglob
-app_jars=("$input"/daymark-*.jar)
+app_jars=("$input"/daymark-[0-9]*.jar)
 if (( ${#app_jars[@]} != 1 )); then
     printf 'Expected one Daymark application JAR in %s.\n' "$input" >&2
     exit 1

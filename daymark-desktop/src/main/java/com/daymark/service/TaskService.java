@@ -10,10 +10,13 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 
+import static com.daymark.domain.TaskValidation.checkTitle;
+import static com.daymark.domain.TaskValidation.cleanDescription;
+
 /**
  * Sits between the UI and the repository. The UI should never talk to
- * the repository directly - all the rules about what a valid task is
- * live here so the tests and the dialog go through the same checks.
+ * the repository directly. This service applies the shared validation rules
+ * and coordinates storage, recurring occurrences, and Undo.
  */
 public class TaskService {
 
@@ -137,23 +140,5 @@ public class TaskService {
         Task restored = repository.insert(lastDeleted);
         lastDeleted = null;
         return restored;
-    }
-
-    private String checkTitle(String title) {
-        if (title == null || title.trim().isEmpty()) {
-            throw new IllegalArgumentException("Title cannot be empty");
-        }
-        String clean = title.trim();
-        if (clean.length() > 100) {
-            throw new IllegalArgumentException("Title is too long (max 100 characters)");
-        }
-        return clean;
-    }
-
-    private String cleanDescription(String description) {
-        if (description == null || description.trim().isEmpty()) {
-            return null;
-        }
-        return description.trim();
     }
 }

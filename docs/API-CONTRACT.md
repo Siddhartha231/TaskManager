@@ -20,7 +20,7 @@ Both reads accept an integer limit from 1 through 200, default 50. Pagination to
 
 ## Request schemas and validation
 
-POST and PUT accept JSON objects with `Content-Type: application/json`. Reject unknown fields, including attempts to set ownership, version, or authoritative timestamps. The write rules below preserve the behavior of [TaskService](../src/main/java/com/daymark/service/TaskService.java) and the history in the existing [Task record](../src/main/java/com/daymark/domain/Task.java).
+POST and PUT accept JSON objects with `Content-Type: application/json`. Reject unknown fields, including attempts to set ownership, version, or authoritative timestamps. The write rules below preserve the behavior of [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java) and the history in the existing [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java).
 
 | Field | Create | Update |
 | --- | --- | --- |
@@ -177,11 +177,11 @@ Errors return a JSON object with a stable `code` and a human-readable `message`.
 
 ## Approved module boundaries
 
-| Planned module | Existing classes and responsibilities |
+| Module | Classes and responsibilities |
 | --- | --- |
 | `daymark-core` | `Task`, `Priority`, `Recurrence`, `QuickAddParser`, `IcsExporter`, and validation extracted from `TaskService`. Keep shared rules independent of JavaFX, Spring, HTTP, and JDBC. Map desktop integer keys locally. |
-| `daymark-desktop` | `DaymarkApplication`, `DaymarkLauncher`, `TaskBrowser`, `TaskEditor`, `Theme`, `DatabaseManager`, `SQLiteTaskRepository`, and `CsvTasks`. Initially keep the existing [integer-keyed repository interface](../src/main/java/com/daymark/persistence/TaskRepository.java) and desktop service orchestration here, including session-local Undo. |
-| `daymark-server` | New Spring Boot controllers, token verification, account-scoped command handling, PostgreSQL repositories, Flyway migrations, receipts, and the change feed. Reuse domain rules from core. |
+| `daymark-desktop` | `DaymarkApplication`, `DaymarkLauncher`, `TaskBrowser`, `TaskEditor`, `Theme`, `DatabaseManager`, `SQLiteTaskRepository`, and `CsvTasks`. Initially keep the existing [integer-keyed repository interface](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java) and desktop service orchestration here, including session-local Undo. |
+| `daymark-server` | Spring Boot 4.2.0 on Java 21, with account-scoped task listing verified using injected principals and synthetic fixtures. Production token verification, PostgreSQL, receipts, and the change feed remain future work. |
 
 The wire choices above resolve the endpoint, pagination, and error-shape questions in the synchronization contract. The durable change cursor supersedes an earlier timestamp-based pull design. A transaction stamped earlier can commit after a client has advanced past that timestamp. Holding the account counter lock through commit prevents that gap.
 
@@ -206,6 +206,6 @@ Use two synthetic accounts and two clients, temporary SQLite fixtures, and real 
 
 ## Implementation handoff
 
-- **Completed.** The [synchronization contract](SYNC-CONTRACT.md) defines how replicas converge. This document fixes the v1 HTTP representations, ownership rules, and acceptance criteria. The server and its acceptance tests are future work.
-- **Next step.** Start in the [Maven build](../pom.xml). Extract the shared task types and validation needed for the first server slice, then add an authenticated `GET /api/v1/tasks` test with an injected account principal. Verify its list-page shape and account isolation, and run the full Java 21 desktop suite after the extraction.
-- **Source boundaries.** Begin with [Task](../src/main/java/com/daymark/domain/Task.java) and the validation in [TaskService](../src/main/java/com/daymark/service/TaskService.java). Keep desktop Undo, the integer-keyed [TaskRepository](../src/main/java/com/daymark/persistence/TaskRepository.java), and [SQLiteTaskRepository](../src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) on the desktop side of that first split.
+- **Completed.** The [Maven reactor](../pom.xml) separates core, desktop, and server. Tests exercise `GET /api/v1/tasks` with injected JWT principals whose `sub` is a lowercase canonical account UUID. The tests verify account isolation and signed page tokens. The standalone server binds to loopback and rejects credentials until a verifier is implemented. Page tokens are valid only for the life of the server process.
+- **Next step.** Connect the task listing to production token verification and PostgreSQL. Implement the write endpoints and change feed in later slices using the [synchronization contract](SYNC-CONTRACT.md).
+- **Source boundaries.** The [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java) and [task validation](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java) live in core. [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java), desktop Undo, the integer-keyed [TaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java), and [SQLiteTaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) live in desktop.

@@ -45,25 +45,28 @@ jobs:
             mvn --batch-mode --no-transfer-progress verify
           '
       - name: Verify JaCoCo coverage report
-        run: test -s target/site/jacoco/index.html
+        run: |
+          for module in daymark-core daymark-desktop daymark-server; do
+            test -s "$module/target/site/jacoco/index.html"
+          done
       - name: Upload JaCoCo coverage report
         uses: actions/upload-artifact@v6
         with:
           name: jacoco-coverage-report
-          path: target/site/jacoco/
+          path: |
+            daymark-core/target/site/jacoco/
+            daymark-desktop/target/site/jacoco/
+            daymark-server/target/site/jacoco/
           if-no-files-found: error
           retention-days: 14
-      - name: Capture dependency tree
-        if: always()
-        run: mvn --batch-mode --no-transfer-progress org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree -DoutputFile=target/dependency-tree.txt
       - name: Upload test reports and desktop diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: ubuntu-test-reports
           path: |
-            target/surefire-reports/**
-            target/dependency-tree.txt
+            */target/surefire-reports/**
+            */target/dependency-tree.txt
             target/openbox.log
             target/xvfb.log
           if-no-files-found: warn
