@@ -1,0 +1,142 @@
+name: Daymark release packages
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Resolve package version
+    if: github.event_name != 'push' || !github.event.deleted
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag and resolve build inputs
+        id: version
+        run: python3 scripts/release-assets.py plan
+
+  package:
+    name: Package and smoke-test ${{ matrix.platform }} ${{ matrix.arch }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            arch: x64
+            runner_arch: X64
+            runner: windows-2025
+            image: Daymark
+          - platform: macos
+            arch: arm64
+            runner_arch: ARM64
+            runner: macos-15
+            image: Daymark.app
+          - platform: linux
+            arch: x64
+            runner_arch: X64
+            runner: ubuntu-24.04
+            image: Daymark
+    env:
+      PACKAGE_VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      IMAGE: ${{ matrix.image }}
+      EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}
+    steps:
+      # Use the triggering event's commit, just as the plan job does.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      # PRs and manually selected refs run project code. Keep Maven's repository
+      # on the ephemeral runner so those runs share no dependency cache with tags.
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify runner architecture
+        shell: bash
+        run: test "$RUNNER_ARCH" = "$EXPECTED_RUNNER_ARCH"
+      - name: Build Windows application image
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Type app-image
+      - name: Build macOS or Linux application image
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/package-unix.sh
+      - name: Prepare synthetic SQLite fixture and create archive
+        shell: bash
+        run: |
+          mkdir -p target/smoke-fixtures
+          javac -d target/smoke-fixtures scripts/SmokeDatabase.java
+          python scripts/package-archive.py create \
+            --image "target/dist/$IMAGE" --version "$PACKAGE_VERSION" \
+            --platform "$PLATFORM" --arch "$ARCH" --output target/release
+      - name: Smoke-test extracted Windows or macOS image
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          python scripts/package-archive.py smoke --fixture-dir target/smoke-fixtures \
+            --archive "target/release/Daymark-$PACKAGE_VERSION-$PLATFORM-$ARCH.zip"
+      - name: Smoke-test extracted Linux image without system Java
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          docker run --rm --init \
+            --volume "$PWD/scripts:/scripts:ro" \
+            --volume "$PWD/target/release:/archives:ro" \
+            --volume "$PWD/target/smoke-fixtures:/fixtures:ro" \
+            ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b \
+            bash /scripts/release-linux-smoke.sh "Daymark-$PACKAGE_VERSION-$PLATFORM-$ARCH.zip"
+      - name: Upload validated ZIP and checksum
+        uses: actions/upload-artifact@v6
+        with:
+          name: daymark-${{ matrix.platform }}-${{ matrix.arch }}
+          path: target/release/*
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish validated release candidate
+    if: >-
+      github.event_name == 'push' &&
+      github.ref_type == 'tag' &&
+      github.repository == 'Siddhartha231/TaskManager' &&
+      needs.plan.outputs.publish == 'true'
+    needs: [plan, package]
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: daymark-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: daymark-*
+          path: release-artifacts
+      - name: Verify and publish all release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release-assets.py publish release-artifacts

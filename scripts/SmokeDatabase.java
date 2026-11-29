@@ -3,7 +3,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 
-/** SQLite fixture operations for the Windows packaged-application smoke test. */
+/** SQLite fixture operations for packaged-application smoke tests. */
 class SmokeDatabase {
     private static final String LEGACY_TASK = "Synthetic legacy task";
     private static final String RESTART_TASK = "Synthetic restart task";

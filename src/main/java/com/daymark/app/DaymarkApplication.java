@@ -21,6 +21,7 @@ public class DaymarkApplication extends Application {
 
     private DatabaseManager db;
     private Path startupMarker;
+    private Path startupRuntimeMarker;
     private String startupDatabasePath;
 
     @Override
@@ -61,6 +62,10 @@ public class DaymarkApplication extends Application {
                 startupDatabasePath = row.getString(1);
             }
             startupMarker = Path.of(startupCheck);
+            String runtimeCheck = getParameters().getNamed().get("startup-runtime-check");
+            if (runtimeCheck != null) {
+                startupRuntimeMarker = Path.of(runtimeCheck);
+            }
             Platform.runLater(Platform::exit);
         }
     }
@@ -72,6 +77,10 @@ public class DaymarkApplication extends Application {
         }
         if (startupMarker != null) {
             Files.writeString(startupMarker, startupDatabasePath, CREATE_NEW);
+        }
+        if (startupRuntimeMarker != null) {
+            Path runtimeHome = Path.of(System.getProperty("java.home")).toRealPath();
+            Files.writeString(startupRuntimeMarker, runtimeHome.toString(), CREATE_NEW);
         }
     }
 
