@@ -76,7 +76,7 @@ On a Mac use Cmd instead of Ctrl.
 
 ## Running it
 
-You need JDK 21 and Maven.
+To run from source, use JDK 21 and Maven.
 
 ```
 mvn javafx:run
@@ -97,6 +97,41 @@ If startup reports a migration error, it shows both database paths. Fix the repo
 problem and relaunch from the same directory to retry. The app-data filesystem must
 support hard links for migration so a completed snapshot can be published without
 overwriting a database already there.
+
+## Portable application images
+
+Each ZIP includes Daymark, its dependencies, and a Java 21 runtime. Extract the
+entire ZIP to a local directory before launching it. Choose the ZIP for your OS
+and processor.
+
+| Target OS | Processor | Launch after extraction |
+|---|---|---|
+| Windows 11 | x64 | Open `Daymark\Daymark.exe`. |
+| macOS 15 | Apple Silicon (arm64) | Open `Daymark.app` in Finder. |
+| Ubuntu 24.04 | x64 | Run `./Daymark/bin/Daymark` from a graphical session. |
+
+Intel Macs and ARM PCs running Windows or Linux are outside this release matrix.
+On Ubuntu, use an extractor such as `unzip` that preserves executable
+permissions and links. Daymark needs a graphical desktop and the native
+GTK 3, OpenGL, ALSA, and X11 libraries. On a minimal Ubuntu 24.04 installation,
+install `libgtk-3-0t64 libgl1 libasound2t64 libxtst6 libxrender1 libxi6`
+from the system package manager.
+
+Use the release assets from the [Daymark GitHub repository](https://github.com/Siddhartha231/TaskManager/releases).
+Compare the ZIP's SHA-256 with its matching `.zip.sha256` asset before
+extracting it. On Windows, run `Get-FileHash -Algorithm SHA256 <zip-file>`
+in PowerShell and compare the printed hash. On macOS, run
+`shasum -a 256 -c <checksum-file>` from the directory containing both files.
+On Ubuntu, run `sha256sum -c <checksum-file>` from that directory.
+Windows may show a SmartScreen warning for the unsigned package, and macOS
+may show a Gatekeeper warning because the app lacks Developer ID signing and
+notarization. If the hash differs or your operating system blocks the app,
+stop and check with the maintainer. Keep operating-system protections enabled.
+
+Developers can use `mvn package` to stage the application JAR and runtime
+dependencies in `target/package-input/`. On a native macOS or Linux build
+host, run `bash scripts/package-unix.sh` with JDK 21 in `JAVA_HOME` to make
+an image in `target/dist/`. On Windows, use the app-image command below.
 
 ## Windows package
 
