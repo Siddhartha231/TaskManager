@@ -6,15 +6,23 @@ import com.daymark.domain.Task;
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.SQLiteTaskRepository;
 import com.daymark.service.TaskService;
+import javafx.animation.AnimationTimer;
 import javafx.application.Platform;
+import javafx.geometry.Bounds;
+import javafx.geometry.Point2D;
+import javafx.scene.Node;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
+import javafx.stage.Screen;
 import javafx.stage.Stage;
+import javafx.stage.Window;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -23,7 +31,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.testfx.api.FxRobot;
 import org.testfx.framework.junit5.ApplicationExtension;
 import org.testfx.framework.junit5.Start;
-import org.testfx.util.NodeQueryUtils;
 import org.testfx.util.WaitForAsyncUtils;
 
 import java.io.File;
@@ -33,8 +40,11 @@ import java.nio.file.Path;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.temporal.TemporalAdjusters;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -94,11 +104,11 @@ class TaskWorkflowTest {
     void testAddTaskWithEmptyTitleShowsError(FxRobot robot) {
         robot.clickOn("Add Task");
         waitFor(robot, "#titleField");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
 
         // the error alert from the service's validation
         waitFor(robot, "Title cannot be empty");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
 
         assertTrue(table(robot).getItems().isEmpty());
         assertTrue(service.getAllTasks().isEmpty());
@@ -110,11 +120,10 @@ class TaskWorkflowTest {
 
         robot.clickOn("Buy groceries");
         robot.clickOn("Edit");
-        waitFor(robot, "#titleField");
-        TextField titleField = robot.lookup("#titleField").queryAs(TextField.class);
-        robot.interact(titleField::clear);
-        robot.clickOn("#titleField").write("Buy groceries and milk");
-        clickDialogButton(robot, "OK");
+        DialogTarget titleField = waitFor(robot, "#titleField");
+        robot.interact(((TextField) titleField.node())::clear);
+        robot.clickOn(titleField.point()).write("Buy groceries and milk");
+        clickDialogButton(robot, ButtonType.OK);
 
         assertEquals("Buy groceries and milk", table(robot).getItems().get(0).title());
         assertEquals("Buy groceries and milk", service.getAllTasks().get(0).title());
@@ -141,8 +150,7 @@ class TaskWorkflowTest {
 
         robot.clickOn("Buy groceries");
         robot.clickOn("Delete");
-        waitFor(robot, "OK");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
 
         assertTrue(table(robot).getItems().isEmpty());
         assertTrue(service.getAllTasks().isEmpty());
@@ -154,8 +162,7 @@ class TaskWorkflowTest {
 
         robot.clickOn("Buy groceries");
         robot.clickOn("Delete");
-        waitFor(robot, "Cancel");
-        clickDialogButton(robot, "Cancel");
+        clickDialogButton(robot, ButtonType.CANCEL);
 
         assertEquals(1, table(robot).getItems().size());
     }
@@ -194,7 +201,7 @@ class TaskWorkflowTest {
         robot.push(KeyCode.ENTER);
 
         waitFor(robot, "Title cannot be empty");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
         assertTrue(service.getAllTasks().isEmpty());
     }
 
@@ -206,8 +213,7 @@ class TaskWorkflowTest {
 
         robot.clickOn("Buy groceries");
         robot.clickOn("Delete");
-        waitFor(robot, "OK");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
         assertTrue(table(robot).getItems().isEmpty());
         assertTrue(undo.isVisible());
 
@@ -239,8 +245,7 @@ class TaskWorkflowTest {
     void testCtrlNOpensNewTaskDialog(FxRobot robot) {
         robot.clickOn("#taskTable");
         robot.push(KeyCode.CONTROL, KeyCode.N);
-        waitFor(robot, "#titleField");
-        robot.clickOn("#titleField").write("Finish lab 4");
+        robot.clickOn(waitFor(robot, "#titleField").point()).write("Finish lab 4");
         robot.push(KeyCode.ENTER);
 
         assertEquals("Finish lab 4", table(robot).getItems().get(0).title());
@@ -264,19 +269,18 @@ class TaskWorkflowTest {
         robot.clickOn("Study for midterm");
         robot.push(KeyCode.ENTER);
         waitFor(robot, "#titleField");
-        clickDialogButton(robot, "Cancel");
+        clickDialogButton(robot, ButtonType.CANCEL);
 
         // Ctrl+E does too
         robot.clickOn("Study for midterm");
         robot.push(KeyCode.CONTROL, KeyCode.E);
         waitFor(robot, "#titleField");
-        clickDialogButton(robot, "Cancel");
+        clickDialogButton(robot, ButtonType.CANCEL);
 
         // Delete asks first, then Ctrl+Z brings it back
         robot.clickOn("Study for midterm");
         robot.push(KeyCode.DELETE);
-        waitFor(robot, "OK");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
         assertTrue(service.getAllTasks().isEmpty());
 
         robot.clickOn("#taskTable");
@@ -329,7 +333,7 @@ class TaskWorkflowTest {
         robot.clickOn("#taskTable");
         robot.push(KeyCode.F1);
         waitFor(robot, "Keyboard shortcuts");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
     }
 
     @Test
@@ -346,7 +350,7 @@ class TaskWorkflowTest {
             robot.clickOn("Add Task");
             waitFor(robot, "#titleField");
             assertEquals(!before, robot.lookup(".dialog-pane").query().getStyleClass().contains("dark"));
-            clickDialogButton(robot, "Cancel");
+            clickDialogButton(robot, ButtonType.CANCEL);
 
             robot.clickOn("#taskTable");
             robot.push(KeyCode.CONTROL, KeyCode.SHIFT, KeyCode.D);
@@ -386,7 +390,7 @@ class TaskWorkflowTest {
         // runLater instead of interact: the error dialog blocks until it is closed
         Platform.runLater(() -> browser.importCsv(file));
         waitFor(robot, "The file needs a header row with a \"title\" column");
-        clickDialogButton(robot, "OK");
+        clickDialogButton(robot, ButtonType.OK);
         assertTrue(service.getAllTasks().isEmpty());
     }
 
@@ -407,25 +411,91 @@ class TaskWorkflowTest {
 
     private void addTask(FxRobot robot, String title) {
         robot.clickOn("Add Task");
-        waitFor(robot, "#titleField");
-        robot.clickOn("#titleField").write(title);
-        clickDialogButton(robot, "OK");
+        robot.clickOn(waitFor(robot, "#titleField").point()).write(title);
+        clickDialogButton(robot, ButtonType.OK);
     }
 
-    private void clickDialogButton(FxRobot robot, String text) {
-        waitFor(robot, text);
-        robot.clickOn(text);
+    private void clickDialogButton(FxRobot robot, ButtonType type) {
+        DialogTarget target = waitForDialogTarget(type.getText() + " button", dialog -> {
+            Node button = dialog.lookupButton(type);
+            return button != null && !button.isDisabled() ? button : null;
+        });
+        // Use the point we validated on the FX thread without a second text lookup.
+        robot.clickOn(target.point());
     }
 
-    // dialogs take a moment to open, so wait until something in them is actually on screen
-    private void waitFor(FxRobot robot, String query) {
+    private DialogTarget waitFor(FxRobot robot, String query) {
+        return waitForDialogTarget(query, dialog -> robot.from(dialog).lookup(query).tryQuery().orElse(null));
+    }
+
+    private DialogTarget waitForDialogTarget(String description, Function<DialogPane, Node> findNode) {
+        CompletableFuture<DialogTarget> ready = new CompletableFuture<>();
+        AnimationTimer timer = new AnimationTimer() {
+            @Override
+            public void handle(long now) {
+                try {
+                    DialogTarget target = findReadyDialogTarget(findNode);
+                    if (target != null) {
+                        stop();
+                        ready.complete(target);
+                    }
+                } catch (RuntimeException e) {
+                    stop();
+                    ready.completeExceptionally(e);
+                }
+            }
+        };
+
+        // showAndWait runs a nested event loop. Observe its pulses without blocking the FX thread.
+        Platform.runLater(timer::start);
         try {
-            WaitForAsyncUtils.waitFor(5, TimeUnit.SECONDS,
-                    () -> robot.lookup(query).match(NodeQueryUtils.isVisible()).tryQuery().isPresent());
+            return ready.get(5, TimeUnit.SECONDS);
         } catch (TimeoutException e) {
-            fail("Timed out waiting for " + query + " to appear");
+            return fail("Timed out waiting for " + description + " in the focused dialog", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return fail("Interrupted while waiting for " + description, e);
+        } catch (ExecutionException e) {
+            return fail("Could not check dialog readiness for " + description, e.getCause());
+        } finally {
+            Platform.runLater(timer::stop);
         }
     }
+
+    private DialogTarget findReadyDialogTarget(Function<DialogPane, Node> findNode) {
+        for (Window window : Window.getWindows()) {
+            Scene scene = window.getScene();
+            if (!window.isShowing() || !window.isFocused() || scene == null
+                    || !(scene.getRoot() instanceof DialogPane dialog) || dialog.isNeedsLayout()) {
+                continue;
+            }
+
+            Node node = findNode.apply(dialog);
+            if (node == null || node.getScene() != scene) {
+                continue;
+            }
+            for (Node ancestor = node; ancestor != null; ancestor = ancestor.getParent()) {
+                if (!ancestor.isVisible()) {
+                    return null;
+                }
+            }
+
+            Bounds bounds = node.getBoundsInLocal();
+            Point2D center = new Point2D(bounds.getCenterX(), bounds.getCenterY());
+            Point2D inScene = node.localToScene(center);
+            Point2D onScreen = node.localToScreen(center);
+            if (bounds.getWidth() > 0 && bounds.getHeight() > 0
+                    && inScene.getX() >= 0 && inScene.getX() < scene.getWidth()
+                    && inScene.getY() >= 0 && inScene.getY() < scene.getHeight()
+                    && onScreen != null
+                    && !Screen.getScreensForRectangle(onScreen.getX(), onScreen.getY(), 1, 1).isEmpty()) {
+                return new DialogTarget(node, onScreen);
+            }
+        }
+        return null;
+    }
+
+    private record DialogTarget(Node node, Point2D point) { }
 
     @SuppressWarnings("unchecked")
     private TableView<Task> table(FxRobot robot) {
