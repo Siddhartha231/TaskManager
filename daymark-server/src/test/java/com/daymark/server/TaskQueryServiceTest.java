@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class TaskQueryServiceTest {
     private static final UUID ACCOUNT = new UUID(1, 1);
     private static final UUID OTHER_ACCOUNT = new UUID(2, 2);
-    private final PageTokens tokens = new PageTokens();
+    private final PageTokens tokens = PageTokensTest.fixedTokens();
     private final RecordingRepository repository = new RecordingRepository();
     private final TaskQueryService service = new TaskQueryService(repository, tokens);
 

@@ -2,82 +2,121 @@ package com.daymark.server;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.security.oauth2.jwt.JwtClaimNames;
-import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import tools.jackson.core.JacksonException;
+import tools.jackson.core.StreamReadFeature;
+import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectReader;
+import tools.jackson.databind.json.JsonMapper;
 
-import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.UUID;
 
 @RestController
 class TaskController {
     static final String TASKS_PATH = TaskQueryService.TASKS_PATH;
-    private final TaskQueryService queryService;
+    static final String TASK_PATH = TASKS_PATH + "/{id}";
+    private static final String IDEMPOTENCY_KEY = "Idempotency-Key";
 
-    TaskController(TaskQueryService queryService) {
+    private final TaskQueryService queryService;
+    private final TaskMutationService mutationService;
+    private final ObjectReader reader;
+
+    TaskController(TaskQueryService queryService, TaskMutationService mutationService, JsonMapper json) {
         this.queryService = queryService;
+        this.mutationService = mutationService;
+        this.reader = json.reader().with(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+                .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     }
 
     @GetMapping(TASKS_PATH)
-    ResponseEntity<?> list(@AuthenticationPrincipal Jwt jwt,
-                           @RequestParam(name = "limit", required = false) String limit,
-                           @RequestParam(name = "page", required = false) String page) {
-        UUID account = accountId(jwt);
-        if (account == null) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                    .header(HttpHeaders.WWW_AUTHENTICATE, "Bearer")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(ApiError.UNAUTHORIZED);
-        }
-        TaskQueryService.Page result = queryService.list(account, limit, page);
-        return ResponseEntity.ok(new TaskPage(result.items().stream().map(TaskView::from).toList(), result.nextPage()));
+    TaskPage list(@AuthenticationPrincipal Jwt jwt,
+                  @RequestParam(name = "limit", required = false) String limit,
+                  @RequestParam(name = "page", required = false) String page) {
+        TaskQueryService.Page result = queryService.list(ServerConfiguration.requireAccount(jwt), limit, page);
+        return new TaskPage(result.items().stream().map(TaskView::from).toList(), result.nextPage());
     }
 
-    private UUID accountId(Jwt jwt) {
-        if (jwt == null || !(jwt.getClaims().get(JwtClaimNames.SUB) instanceof String subject)) {
-            return null;
+    @PostMapping(path = TASKS_PATH, consumes = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<byte[]> create(@AuthenticationPrincipal Jwt jwt,
+                                  @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String key,
+                                  @RequestBody byte[] body) {
+        UUID account = ServerConfiguration.requireAccount(jwt);
+        UUID operation = operationId(key);
+        TaskWrite request = TaskWrite.parse(parse(body), null);
+        return response(mutationService.execute(account, operation, TaskMutationService.Method.POST,
+                request.id(), request));
+    }
+
+    @PutMapping(path = TASK_PATH, consumes = MediaType.APPLICATION_JSON_VALUE)
+    ResponseEntity<byte[]> update(@AuthenticationPrincipal Jwt jwt, @PathVariable("id") String id,
+                                  @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String key,
+                                  @RequestBody byte[] body) {
+        UUID account = ServerConfiguration.requireAccount(jwt);
+        UUID target = targetId(id);
+        UUID operation = operationId(key);
+        TaskWrite request = TaskWrite.parse(parse(body), target);
+        return response(mutationService.execute(account, operation, TaskMutationService.Method.PUT, target, request));
+    }
+
+    @DeleteMapping(TASK_PATH)
+    ResponseEntity<byte[]> delete(@AuthenticationPrincipal Jwt jwt, @PathVariable("id") String id,
+                                  @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String key,
+                                  @RequestBody(required = false) byte[] body) {
+        UUID account = ServerConfiguration.requireAccount(jwt);
+        UUID target = targetId(id);
+        UUID operation = operationId(key);
+        if (body != null && body.length != 0) {
+            throw ApiException.badRequest("unexpected_body", "DELETE requires an empty request body.");
         }
+        return response(mutationService.execute(account, operation, TaskMutationService.Method.DELETE, target, null));
+    }
+
+    private JsonNode parse(byte[] body) {
         try {
-            UUID account = UUID.fromString(subject);
-            return account.toString().equals(subject) ? account : null;
-        } catch (IllegalArgumentException ex) {
-            return null;
+            JsonNode value = reader.readTree(body);
+            if (!value.isMissingNode()) {
+                return value;
+            }
+        } catch (JacksonException ignored) {
+            // A malformed body must not expose parser errors or user-provided data.
         }
+        throw ApiException.badRequest("malformed_json", "The request body is not valid JSON.");
     }
 
-    @ExceptionHandler(TaskQueryService.InvalidLimitException.class)
-    ResponseEntity<ApiError> invalidLimit() {
-        return ResponseEntity.badRequest().body(new ApiError("invalid_limit", "Limit must be an integer from 1 to 200."));
+    private static UUID operationId(String value) {
+        UUID operation = TaskWrite.uuid(value);
+        if (operation == null) {
+            throw ApiException.badRequest("invalid_idempotency_key", "Idempotency-Key must be a UUID.");
+        }
+        return operation;
     }
 
-    @ExceptionHandler(PageTokens.InvalidPageException.class)
-    ResponseEntity<ApiError> invalidPage() {
-        return ResponseEntity.badRequest().body(new ApiError("invalid_page", "Page token is invalid."));
+    private static UUID targetId(String value) {
+        UUID target = TaskWrite.uuid(value);
+        if (target == null) {
+            throw ApiException.badRequest("invalid_task_id", "Task ID must be a UUID.");
+        }
+        return target;
+    }
+
+    private static ResponseEntity<byte[]> response(TaskMutationService.Result result) {
+        return ResponseEntity.status(result.status()).contentType(MediaType.APPLICATION_JSON).body(result.body());
     }
 
     @JsonInclude(JsonInclude.Include.ALWAYS)
     record TaskPage(List<TaskView> items, @JsonProperty("next_page") String nextPage) { }
-
-    @JsonInclude(JsonInclude.Include.ALWAYS)
-    record TaskView(String id, String title, String description, @JsonProperty("due_date") String dueDate,
-                    String priority, String recurrence, boolean done,
-                    @JsonProperty("created_at") String createdAt, @JsonProperty("updated_at") String updatedAt,
-                    @JsonProperty("deleted_at") String deletedAt, String version) {
-        static TaskView from(TaskEntry task) {
-            return new TaskView(task.id().toString(), task.title(), task.description(),
-                    task.dueDate() == null ? null : task.dueDate().toString(), task.priority().name(),
-                    task.recurrence().name(), task.done(), DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(task.createdAt()),
-                    task.updatedAt().toString(),
-                    null, Long.toString(task.version()));
-        }
-    }
 }
