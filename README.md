@@ -104,6 +104,8 @@ With JDK 21 in `JAVA_HOME`, Maven, and WiX Toolset 3 on `PATH`, run
 `./scripts/package-windows.ps1 -Type msi` from PowerShell. The installer goes into
 `target/dist/`. Use `-Type app-image` to build a self-contained launcher without WiX.
 The smoke script runs the launcher against temporary profiles and SQLite fixtures.
+It checks that fresh and migrated profiles reopen the same database and retain their
+tasks when the working directory changes, and that migration preserves the legacy source.
 
 ```powershell
 ./scripts/package-windows.ps1 -Type app-image
