@@ -132,7 +132,7 @@ overwriting a database already there.
 ## Building application images from source
 
 The root Maven reactor contains `daymark-core`, `daymark-desktop`, and `daymark-server`.
-Developers can use `mvn -pl daymark-desktop -am package` to stage the application JAR
+Developers can use `mvn -Ddaymark.desktop-only -pl daymark-desktop -am package` to stage the application JAR
 and runtime dependencies in `daymark-desktop/target/package-input/`. On a native
 macOS or Linux build host, run `bash scripts/package-unix.sh` with JDK 21 in
 `JAVA_HOME` to make an image in `target/dist/`. On Windows, use the app-image
@@ -151,6 +151,28 @@ tasks when the working directory changes, and that migration preserves the legac
 ./scripts/package-windows.ps1 -Type app-image
 ./scripts/smoke-windows.ps1 -Launcher target/dist/Daymark/Daymark.exe
 ```
+
+### Offline Windows packaging
+
+While online, run the desktop package lifecycle from the repository root on the
+Windows machine that will build the package. This resolves the desktop
+dependencies and the Maven plugins used by the packaging script.
+
+```powershell
+mvn --batch-mode --no-transfer-progress '-Ddaymark.desktop-only' -pl daymark-desktop -am '-DskipTests' package
+```
+
+Use the same checkout, Java 21, Maven settings, and local Maven repository when
+packaging offline. Run the preparation again after build or dependency changes.
+For an MSI, keep WiX Toolset 3 on `PATH`.
+
+```powershell
+./scripts/package-windows.ps1 -Type msi -Offline
+./scripts/package-windows.ps1 -Type app-image -Offline
+```
+
+The packaging scripts use the desktop-only reactor, which contains core and
+desktop. Regular Maven verification includes the server.
 
 ## Local server
 

@@ -34,9 +34,14 @@ Push-Location $root
 try {
     $mavenArgs = @('--batch-mode', '--no-transfer-progress')
     if ($Offline) { $mavenArgs += '-o' }
-    $mavenArgs += @('-pl', 'daymark-desktop', '-am', '-DskipTests', 'package')
+    $mavenArgs += @('-Ddaymark.desktop-only', '-pl', 'daymark-desktop', '-am', '-DskipTests', 'package')
     & mvn @mavenArgs
-    if ($LASTEXITCODE -ne 0) { throw "Maven failed with exit code $LASTEXITCODE" }
+    if ($LASTEXITCODE -ne 0) {
+        if ($Offline) {
+            throw "Offline Maven packaging failed with exit code $LASTEXITCODE. See the README for online preparation of the desktop Maven cache."
+        }
+        throw "Maven failed with exit code $LASTEXITCODE"
+    }
     $packageArgs = @('--type', $Type, '--name', 'Daymark', '--app-version', $appVersion, '--input', $inputDir,
         '--dest', $dist, '--main-jar', $mainJar, '--main-class', 'com.daymark.app.DaymarkLauncher', '--vendor', 'Daymark')
     if ($Type -eq 'app-image') {
