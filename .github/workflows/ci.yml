@@ -38,6 +38,15 @@ jobs:
             wmctrl -m
             mvn --batch-mode --no-transfer-progress verify
           '
+      - name: Verify JaCoCo coverage report
+        run: test -s target/site/jacoco/index.html
+      - name: Upload JaCoCo coverage report
+        uses: actions/upload-artifact@v6
+        with:
+          name: jacoco-coverage-report
+          path: target/site/jacoco/
+          if-no-files-found: error
+          retention-days: 14
       - name: Capture dependency tree
         if: always()
         run: mvn --batch-mode --no-transfer-progress org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree -DoutputFile=target/dependency-tree.txt
