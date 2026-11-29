@@ -10,8 +10,8 @@ Built with Java 21, JavaFX, SQLite (JDBC), Maven, JUnit 5 and TestFX.
 
 ## Download
 
-Stable packages, once published, are listed on the [latest release page](https://github.com/Siddhartha231/TaskManager/releases/latest).
-The [release candidate](https://github.com/Siddhartha231/TaskManager/releases/tag/v1.0.0-rc.1) is available for preview.
+Download the latest stable Daymark release from the [latest release page](https://github.com/Siddhartha231/TaskManager/releases/latest).
+The [release candidate](https://github.com/Siddhartha231/TaskManager/releases/tag/v1.0.0-rc.1) is a historical prerelease.
 Each ZIP includes Daymark, its dependencies, and Java 21. Maven is only needed
 when building from source. Download the ZIP and its matching `.zip.sha256` file
 for your system, verify the checksum, then extract the entire ZIP locally.
