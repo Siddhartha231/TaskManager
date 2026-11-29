@@ -109,7 +109,8 @@ On a Mac use Cmd instead of Ctrl.
 To run from source, use JDK 21 and Maven.
 
 ```
-mvn javafx:run
+mvn -pl daymark-desktop -am -DskipTests install
+mvn -f daymark-desktop/pom.xml javafx:run
 ```
 
 Daymark stores its database at `%LOCALAPPDATA%\Daymark\daymark.db` on Windows
@@ -130,10 +131,12 @@ overwriting a database already there.
 
 ## Building application images from source
 
-Developers can use `mvn package` to stage the application JAR and runtime
-dependencies in `target/package-input/`. On a native macOS or Linux build
-host, run `bash scripts/package-unix.sh` with JDK 21 in `JAVA_HOME` to make
-an image in `target/dist/`. On Windows, use the app-image command below.
+The root Maven reactor contains `daymark-core`, `daymark-desktop`, and `daymark-server`.
+Developers can use `mvn -pl daymark-desktop -am package` to stage the application JAR
+and runtime dependencies in `daymark-desktop/target/package-input/`. On a native
+macOS or Linux build host, run `bash scripts/package-unix.sh` with JDK 21 in
+`JAVA_HOME` to make an image in `target/dist/`. On Windows, use the app-image
+command below.
 
 ## Windows package
 
@@ -149,6 +152,20 @@ tasks when the working directory changes, and that migration preserves the legac
 ./scripts/smoke-windows.ps1 -Launcher target/dist/Daymark/Daymark.exe
 ```
 
+## Local server
+
+Build and start the Spring Boot 4.2.0 server with Java 21.
+
+```sh
+mvn -pl daymark-server -am package
+java -jar daymark-server/target/daymark-server-1.0.1.jar
+```
+
+The server listens on `127.0.0.1:8080`. Requests to `GET /api/v1/tasks`
+return `401` in the standalone app. Its HTTP tests exercise successful
+listings with injected principals and synthetic tasks. The API contract
+describes the response and pagination. [Task API contract](docs/API-CONTRACT.md)
+
 ## Tests
 
 ```
@@ -159,7 +176,9 @@ Run `mvn test` for the full suite. The UI tests open a real JavaFX window, so on
 they need a display server and window manager (CI runs them in Xvfb with Openbox).
 The GitHub Actions workflow runs the full suite on Ubuntu 24.04 with JDK 21 and builds,
 installs, and smoke-tests a Windows MSI on a fresh Windows 2025 runner. Test and Maven
-dependency reports and the MSI are uploaded as workflow artifacts.
+dependency reports and the MSI are uploaded as workflow artifacts. Per-module reports are in
+`<module>/target/surefire-reports/`, `<module>/target/dependency-tree.txt`, and
+`<module>/target/site/jacoco/index.html` after `mvn verify`.
 
 There are tests for every layer:
 

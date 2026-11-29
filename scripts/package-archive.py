@@ -173,13 +173,24 @@ def verify_image(image, os_name):
         if not path.is_file():
             raise ValueError(f"Expected packaged file is missing: {path}")
     patterns = [
-        "daymark-*.jar",
         "sqlite-jdbc-*.jar",
         *(f"javafx-{module}-*-{javafx_classifier}.jar" for module in ("base", "controls", "graphics")),
     ]
     for pattern in patterns:
         if len(list(library.glob(pattern))) != 1:
             raise ValueError(f"Expected one {pattern} in {library}")
+    jars = list(library.glob("*.jar"))
+    main = [path for path in jars if re.fullmatch(r"daymark-[0-9].*\.jar", path.name)]
+    core = [path for path in jars if re.fullmatch(r"daymark-core-[0-9].*\.jar", path.name)]
+    if len(main) != 1 or len(core) != 1:
+        raise ValueError(f"Expected one Daymark application JAR and one core JAR in {library}")
+    main_version = main[0].name.removeprefix("daymark-").removesuffix(".jar")
+    core_version = core[0].name.removeprefix("daymark-core-").removesuffix(".jar")
+    if not re.fullmatch(VERSION, main_version) or main_version != core_version:
+        raise ValueError(f"Daymark application and core JAR versions do not match in {library}")
+    for pattern in ("daymark-server-*.jar", "spring-*.jar", "tomcat-*.jar", "postgresql-*.jar", "flyway-*.jar"):
+        if list(library.glob(pattern)):
+            raise ValueError(f"Unexpected server dependency matching {pattern} in {library}")
     for pattern in ("junit-*.jar", "testfx-*.jar", "hamcrest-*.jar", "opentest4j-*.jar", "apiguardian-*.jar"):
         if list(library.glob(pattern)):
             raise ValueError(f"Unexpected test dependency matching {pattern} in {library}")
