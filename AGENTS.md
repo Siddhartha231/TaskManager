@@ -2,6 +2,9 @@
 
 ## Build and test
 
+- Use Codex Desktop or Codex Cloud as available. Use an appropriate Java 21 and
+  TestFX environment; use native GitHub-hosted runners for cross-platform release
+  packaging and smoke-test verification. Local automated verification is permitted.
 - Use JDK 21 from the repository root. Check `java -version` and `mvn --version`.
   Confirm Maven reports Java 21 when multiple JDKs are installed.
 - Launch the desktop app with `mvn javafx:run`. Run the full JUnit 5 suite after
@@ -51,7 +54,10 @@
   it passes.
 - In each pull request description, summarize the changes and report the actual
   verification commands and results. Do not merge with unresolved test failures.
-- Commit, push, or publish releases only when requested.
+- Obtain explicit approval before creating or renaming branches, committing,
+  pushing, merging, changing repository settings, or creating release tags.
+  Never rewrite published history or overwrite published release assets without
+  explicit authorization.
 - Validate `.github/workflows/ci.yml` edits with `actionlint`. Keep repository
   permissions read-only and retain Surefire, dependency, and display diagnostics.
 - On Windows, build the MSI with `./scripts/package-windows.ps1 -Type msi` and
