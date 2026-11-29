@@ -7,15 +7,22 @@
   packaging and smoke-test verification. Local automated verification is permitted.
 - Use JDK 21 from the repository root. Check `java -version` and `mvn --version`.
   Confirm Maven reports Java 21 when multiple JDKs are installed.
-- Launch the desktop app with `mvn javafx:run`. Run the full JUnit 5 suite after
+- Launch the desktop app with `mvn -pl daymark-desktop -am -DskipTests install`
+  followed by `mvn -f daymark-desktop/pom.xml javafx:run`. Run the full JUnit suite after
   code, test, or build changes with `mvn --batch-mode --no-transfer-progress test`.
   For a focused persistence run in PowerShell, use
-  `mvn '-Dtest=DatabaseManagerTest,DatabaseStartupTest,SQLiteTaskRepositoryTest' test`.
+  `mvn -pl daymark-desktop -am '-Dtest=DatabaseManagerTest,DatabaseStartupTest,SQLiteTaskRepositoryTest' -Dsurefire.failIfNoSpecifiedTests=false test`.
 - Use `Clock.fixed` and `InMemoryTaskRepository` for service tests that depend on
   time and storage. TestFX requires a display and a window manager. CI uses Xvfb
   and Openbox on Ubuntu 24.04. On Windows, use an interactive desktop session.
-  Check `target/surefire-reports/` and diagnose display or focus failures.
+  Check `<module>/target/surefire-reports/` and diagnose display or focus failures.
   Never disable tests merely to make a build pass.
+
+The root reactor contains `daymark-core`, `daymark-desktop`, and `daymark-server`.
+`mvn verify` writes each module's JaCoCo report to `target/site/jacoco/index.html`
+and dependency tree to `target/dependency-tree.txt` under that module. The Spring Boot
+server listens on loopback. Use authenticated test principals and synthetic fixtures
+when verifying its task listing. Public authentication and persistence are future work.
 
 ## Architecture and code style
 

@@ -44,26 +44,41 @@ jobs:
             wmctrl -m
             mvn --batch-mode --no-transfer-progress verify
           '
+      - name: Collect dependency trees after failure
+        if: failure()
+        run: |
+          if ! mvn --batch-mode --no-transfer-progress --fail-at-end org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree -DoutputFile=target/dependency-tree.txt; then
+            echo "::warning::Dependency tree collection or resolution failed; reports may be incomplete."
+          fi
+          for module in daymark-core daymark-desktop daymark-server; do
+            if [ ! -s "$module/target/dependency-tree.txt" ]; then
+              echo "::warning::Dependency tree report missing or empty for $module."
+            fi
+          done
       - name: Verify JaCoCo coverage report
-        run: test -s target/site/jacoco/index.html
+        run: |
+          for module in daymark-core daymark-desktop daymark-server; do
+            test -s "$module/target/site/jacoco/index.html"
+          done
       - name: Upload JaCoCo coverage report
+        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: jacoco-coverage-report
-          path: target/site/jacoco/
-          if-no-files-found: error
+          path: |
+            daymark-core/target/site/jacoco/
+            daymark-desktop/target/site/jacoco/
+            daymark-server/target/site/jacoco/
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
           retention-days: 14
-      - name: Capture dependency tree
-        if: always()
-        run: mvn --batch-mode --no-transfer-progress org.apache.maven.plugins:maven-dependency-plugin:3.8.1:tree -DoutputFile=target/dependency-tree.txt
       - name: Upload test reports and desktop diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: ubuntu-test-reports
           path: |
-            target/surefire-reports/**
-            target/dependency-tree.txt
+            */target/surefire-reports/**
+            */target/dependency-tree.txt
             target/openbox.log
             target/xvfb.log
           if-no-files-found: warn
