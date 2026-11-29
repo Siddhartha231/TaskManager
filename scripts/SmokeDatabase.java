@@ -1,24 +1,62 @@
-import java.sql.*;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 
 /** SQLite fixture operations for the Windows packaged-application smoke test. */
 class SmokeDatabase {
+    private static final String LEGACY_TASK = "Synthetic legacy task";
+    private static final String RESTART_TASK = "Synthetic restart task";
+    private static final String SECOND_RESTART_TASK = "Synthetic second restart task";
+
     public static void main(String[] args) throws Exception {
         Class.forName("org.sqlite.JDBC");
-        try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + args[1]);
-             Statement s = c.createStatement()) {
-            switch (args[0]) {
+        String action = args[0];
+        String mode = switch (action) {
+            case "legacy" -> "rwc";
+            case "insert" -> "rw";
+            case "check-legacy", "check-restart", "check-legacy-restart" -> "ro";
+            default -> throw new IllegalArgumentException(action);
+        };
+        var database = Path.of(args[1]).toAbsolutePath().toUri();
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + database + "?mode=" + mode)) {
+            switch (action) {
                 case "legacy" -> {
-                    s.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT, due_date TEXT, priority TEXT, done INTEGER DEFAULT 0, created_at TEXT)");
-                    s.execute("INSERT INTO tasks (title, priority, done) VALUES ('Synthetic legacy task', 'MEDIUM', 0)");
-                }
-                case "insert" -> s.execute("INSERT INTO tasks (title, priority, done, recurrence) VALUES ('Synthetic restart task', 'MEDIUM', 0, 'NONE')");
-                case "check-legacy", "check-restart" -> {
-                    String title = args[0].equals("check-legacy") ? "Synthetic legacy task" : "Synthetic restart task";
-                    try (ResultSet rs = s.executeQuery("SELECT title, recurrence FROM tasks WHERE title = '" + title + "'")) {
-                        if (!rs.next() || !"NONE".equals(rs.getString("recurrence")) || rs.next()) throw new IllegalStateException("Missing or invalid fixture: " + title);
+                    try (var statement = connection.createStatement()) {
+                        statement.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, "
+                                + "description TEXT, due_date TEXT, priority TEXT, done INTEGER DEFAULT 0, created_at TEXT)");
                     }
+                    insertTask(connection, LEGACY_TASK);
                 }
-                default -> throw new IllegalArgumentException(args[0]);
+                case "insert" -> {
+                    insertTask(connection, RESTART_TASK);
+                    insertTask(connection, SECOND_RESTART_TASK);
+                }
+                case "check-legacy" -> checkTasks(connection, LEGACY_TASK);
+                case "check-restart" -> checkTasks(connection, RESTART_TASK, SECOND_RESTART_TASK);
+                case "check-legacy-restart" -> checkTasks(connection, LEGACY_TASK, RESTART_TASK, SECOND_RESTART_TASK);
+            }
+        }
+    }
+
+    private static void insertTask(Connection connection, String title) throws SQLException {
+        try (var statement = connection.prepareStatement(
+                "INSERT INTO tasks (title, priority, done) VALUES (?, 'MEDIUM', 0)")) {
+            statement.setString(1, title);
+            statement.executeUpdate();
+        }
+    }
+
+    private static void checkTasks(Connection connection, String... expectedTitles) throws SQLException {
+        try (var statement = connection.createStatement();
+             var rows = statement.executeQuery("SELECT title, recurrence FROM tasks ORDER BY id")) {
+            for (String title : expectedTitles) {
+                if (!rows.next() || !title.equals(rows.getString("title")) || !"NONE".equals(rows.getString("recurrence"))) {
+                    throw new IllegalStateException("Missing or invalid fixture: " + title);
+                }
+            }
+            if (rows.next()) {
+                throw new IllegalStateException("Unexpected additional task: " + rows.getString("title"));
             }
         }
     }

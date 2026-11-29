@@ -13,14 +13,18 @@ import javafx.stage.Stage;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
+
+import static java.nio.file.StandardOpenOption.CREATE_NEW;
 
 public class DaymarkApplication extends Application {
 
     private DatabaseManager db;
     private Path startupMarker;
+    private String startupDatabasePath;
 
     @Override
-    public void start(Stage stage) {
+    public void start(Stage stage) throws SQLException {
         String startupCheck = getParameters().getNamed().get("startup-check");
         try {
             db = new DatabaseManager();
@@ -48,7 +52,14 @@ public class DaymarkApplication extends Application {
         stage.setScene(scene);
         stage.show();
         if (startupCheck != null) {
-            // The packaged smoke test can verify startup on desktops without foreground access.
+            // Report the file opened by SQLite to the packaged smoke test.
+            try (var statement = db.getConnection().createStatement();
+                 var row = statement.executeQuery("SELECT file FROM pragma_database_list WHERE name = 'main'")) {
+                if (!row.next()) {
+                    throw new SQLException("Startup check could not identify the open database.");
+                }
+                startupDatabasePath = row.getString(1);
+            }
             startupMarker = Path.of(startupCheck);
             Platform.runLater(Platform::exit);
         }
@@ -60,7 +71,7 @@ public class DaymarkApplication extends Application {
             db.close();
         }
         if (startupMarker != null) {
-            Files.createFile(startupMarker);
+            Files.writeString(startupMarker, startupDatabasePath, CREATE_NEW);
         }
     }
 
