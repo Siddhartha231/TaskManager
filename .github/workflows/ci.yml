@@ -4,8 +4,6 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -38,7 +36,7 @@ jobs:
               sleep 1
             done
             wmctrl -m
-            mvn --batch-mode --no-transfer-progress test
+            mvn --batch-mode --no-transfer-progress verify
           '
       - name: Capture dependency tree
         if: always()
