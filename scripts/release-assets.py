@@ -49,7 +49,7 @@ def plan():
     publish = bool(tag and os.environ["GITHUB_REPOSITORY"] == REPOSITORY)
     print(f"Packaging version {version} from commit {commit}.")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-        output.write(f"version={version}\ncommit={commit}\npublish={str(publish).lower()}\n")
+        output.write(f"version={version}\npublish={str(publish).lower()}\n")
 
 
 def sha256(path):

@@ -17,7 +17,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
-      commit: ${{ steps.version.outputs.commit }}
       publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v6
@@ -59,15 +58,16 @@ jobs:
       IMAGE: ${{ matrix.image }}
       EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}
     steps:
+      # Use the triggering event's commit, just as the plan job does.
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
+      # PRs and manually selected refs run project code. Keep Maven's repository
+      # on the ephemeral runner so those runs share no dependency cache with tags.
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
@@ -131,7 +131,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
