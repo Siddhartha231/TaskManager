@@ -7,12 +7,15 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 
 REPOSITORY = "Siddhartha231/TaskManager"
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORMS = ("windows-x64", "macos-arm64", "linux-x64")
-RELEASE_CANDIDATE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*")
+SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+RELEASE_TAG = re.compile(rf"v(?P<version>{SEMVER_NUMBER}\.{SEMVER_NUMBER}\.{SEMVER_NUMBER})"
+                         r"(?P<candidate>-rc\.[1-9][0-9]*)?")
 PACKAGE_VERSION = re.compile(r"[0-9][A-Za-z0-9.-]*")
 
 
@@ -26,26 +29,40 @@ def release_tag():
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     if event.get("deleted"):
         return None
-    tag = os.environ["GITHUB_REF_NAME"]
-    if not RELEASE_CANDIDATE.fullmatch(tag):
-        raise ValueError("Step 6 accepts release candidate tags in the form vX.Y.Z-rc.N.")
+    tag = RELEASE_TAG.fullmatch(os.environ["GITHUB_REF_NAME"])
+    if not tag:
+        raise ValueError("Release tags must have the form vX.Y.Z or vX.Y.Z-rc.N.")
     return tag
+
+
+def archive_version(tag, maven_version):
+    if not PACKAGE_VERSION.fullmatch(maven_version):
+        raise ValueError("The Maven project version is unsuitable for an archive filename.")
+    if tag is None:
+        return maven_version
+
+    packaged_version = maven_version
+    if tag["candidate"]:
+        # The platform packagers strip Maven qualifiers and fill in a missing patch.
+        packaged_version = maven_version.split("-", 1)[0]
+        if packaged_version.count(".") == 1:
+            packaged_version += ".0"
+    if packaged_version != tag["version"]:
+        raise ValueError(f"Tag {tag[0]} does not match Maven project version {maven_version}.")
+    return tag[0]
 
 
 def plan():
     commit = git("rev-parse", "HEAD")
     tag = release_tag()
+    maven_version = ET.parse(ROOT / "pom.xml").getroot().findtext("{*}version", default="")
+    version = archive_version(tag, maven_version)
     if tag:
         subprocess.run(
             ["git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"],
             cwd=ROOT,
             check=True,
         )
-        version = tag
-    else:
-        version = ET.parse(ROOT / "pom.xml").getroot().findtext("{*}version", default="")
-        if not PACKAGE_VERSION.fullmatch(version):
-            raise ValueError("The Maven project version is unsuitable for an archive filename.")
     publish = bool(tag and os.environ["GITHUB_REPOSITORY"] == REPOSITORY)
     print(f"Packaging version {version} from commit {commit}.")
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
@@ -125,9 +142,15 @@ def uploaded_assets(release, expected_digests):
 
 
 def publish(directory):
-    tag = release_tag()
-    if not tag or os.environ["GITHUB_REPOSITORY"] != REPOSITORY:
-        raise ValueError("Only a release candidate tag push in the source repository can publish.")
+    match = release_tag()
+    if not match or os.environ["GITHUB_REPOSITORY"] != REPOSITORY:
+        raise ValueError("Only a release tag push in the source repository can publish.")
+    if (os.environ.get("MAVEN_VERIFICATION_RESULT") != "success"
+            or os.environ.get("NATIVE_PACKAGING_RESULT") != "success"):
+        raise ValueError("Publication requires successful Maven verification and native packaging.")
+    tag = match[0]
+    prerelease = bool(match["candidate"])
+    prerelease_flag = f"--prerelease={str(prerelease).lower()}"
     files = validated_artifacts(directory, tag)
     expected_digests = {path.name: f"sha256:{sha256(path)}" for path in files}
     commit = git("rev-parse", "HEAD")
@@ -139,12 +162,21 @@ def publish(directory):
     marker = f"<!-- Daymark Actions run {os.environ['GITHUB_RUN_ID']} for {commit} -->"
     release = find_release(tag)
     if release is None:
+        description = "Daymark release candidate" if prerelease else "Daymark stable release"
         release_command(
-            "create", tag, "--verify-tag", "--draft", "--prerelease", "--latest=false",
-            "--title", f"Daymark {tag}", "--notes", f"Daymark release candidate.\n\n{marker}",
+            "create", tag, "--verify-tag", "--draft", prerelease_flag, "--latest=false",
+            "--title", f"Daymark {tag}", "--notes", f"{description}.\n\n{marker}",
         )
         release = find_release(tag)
-    if not release or not release["draft"] or not release["prerelease"] or marker not in (release["body"] or ""):
+        # A successful creation can take a moment to appear in the releases list.
+        for delay in (1, 2, 4, 8):
+            if release is not None:
+                break
+            time.sleep(delay)
+            release = find_release(tag)
+    if release is None:
+        raise ValueError(f"Draft release {tag} is not visible yet. Retry this workflow run.")
+    if not release["draft"] or release["prerelease"] != prerelease or marker not in (release["body"] or ""):
         raise ValueError(f"{tag} already has a release outside this run's draft.")
 
     already_uploaded = uploaded_assets(release, expected_digests)
@@ -154,7 +186,8 @@ def publish(directory):
     if set(uploaded_assets(release, expected_digests)) != set(expected_digests):
         raise ValueError(f"Draft release {tag} is missing validated assets.")
     require_current_tag(tag, commit)
-    release_command("edit", tag, "--draft=false", "--prerelease", "--latest=false")
+    latest_flag = "--latest=false" if prerelease else "--latest"
+    release_command("edit", tag, "--verify-tag", "--draft=false", prerelease_flag, latest_flag)
     print(f"Published https://github.com/{REPOSITORY}/releases/tag/{tag}")
 
 

@@ -23,9 +23,19 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Test release validation and publication rules
+        run: python3 -B -m unittest discover -b -s scripts -p test_release_assets.py
       - name: Verify tag and resolve build inputs
         id: version
         run: python3 scripts/release-assets.py plan
+
+  verify:
+    name: Verify release with Maven
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    uses: ./.github/workflows/ci.yml
+    with:
+      release-verification: true
 
   package:
     name: Package and smoke-test ${{ matrix.platform }} ${{ matrix.arch }}
@@ -115,13 +125,13 @@ jobs:
           overwrite: true
 
   publish:
-    name: Publish validated release candidate
+    name: Publish validated release
     if: >-
       github.event_name == 'push' &&
       github.ref_type == 'tag' &&
       github.repository == 'Siddhartha231/TaskManager' &&
       needs.plan.outputs.publish == 'true'
-    needs: [plan, package]
+    needs: [plan, verify, package]
     runs-on: ubuntu-24.04
     concurrency:
       group: daymark-release-${{ github.ref }}
@@ -139,4 +149,6 @@ jobs:
       - name: Verify and publish all release assets
         env:
           GH_TOKEN: ${{ github.token }}
+          MAVEN_VERIFICATION_RESULT: ${{ needs.verify.result }}
+          NATIVE_PACKAGING_RESULT: ${{ needs.package.result }}
         run: python3 scripts/release-assets.py publish release-artifacts

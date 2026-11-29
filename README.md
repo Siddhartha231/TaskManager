@@ -8,6 +8,36 @@ architecture inspired by a systems design class.
 
 Built with Java 21, JavaFX, SQLite (JDBC), Maven, JUnit 5 and TestFX.
 
+## Download
+
+Stable packages, once published, are listed on the [latest release page](https://github.com/Siddhartha231/TaskManager/releases/latest).
+The [release candidate](https://github.com/Siddhartha231/TaskManager/releases/tag/v1.0.0-rc.1) is available for preview.
+Each ZIP includes Daymark, its dependencies, and Java 21. Maven is only needed
+when building from source. Download the ZIP and its matching `.zip.sha256` file
+for your system, verify the checksum, then extract the entire ZIP locally.
+
+| Target OS | ZIP filename ends in | Launch after extraction |
+|---|---|---|
+| Windows 11 x64 | `-windows-x64.zip` | Open `Daymark\Daymark.exe`. |
+| macOS 15 Apple Silicon (arm64) | `-macos-arm64.zip` | Open `Daymark.app` in Finder. |
+| Ubuntu 24.04 x64 | `-linux-x64.zip` | Run `./Daymark/bin/Daymark` from a graphical session. |
+
+Intel Macs and ARM PCs running Windows or Linux are outside this release matrix.
+On Ubuntu, use an extractor such as `unzip` that preserves executable
+permissions and links. Daymark needs a graphical desktop and the native
+GTK 3, OpenGL, ALSA, and X11 libraries. On a minimal Ubuntu 24.04 installation,
+install `libgtk-3-0t64 libgl1 libasound2t64 libxtst6 libxrender1 libxi6`
+from the system package manager.
+
+On Windows, run `Get-FileHash -Algorithm SHA256 <zip-file>` in PowerShell
+and compare the printed hash with the value in the matching checksum file.
+On macOS, run `shasum -a 256 -c <checksum-file>` from the directory containing
+both files. On Ubuntu, run `sha256sum -c <checksum-file>` from that directory.
+Windows may show a SmartScreen warning for the unsigned package. macOS may
+show a Gatekeeper warning because the app lacks Developer ID signing and
+notarization. If the hash differs or your operating system blocks the app,
+stop and check with the maintainer. Keep operating-system protections enabled.
+
 | Light | Dark |
 |---|---|
 | ![Daymark in light mode](docs/screenshots/light.png) | ![Daymark in dark mode](docs/screenshots/dark.png) |
@@ -74,7 +104,7 @@ On a Mac use Cmd instead of Ctrl.
   can import. Unfinished tasks with a due date become all-day events, and repeating
   tasks become repeating events. It's a one-time copy, not a live sync.
 
-## Running it
+## Running from source
 
 To run from source, use JDK 21 and Maven.
 
@@ -98,35 +128,7 @@ problem and relaunch from the same directory to retry. The app-data filesystem m
 support hard links for migration so a completed snapshot can be published without
 overwriting a database already there.
 
-## Portable application images
-
-Each ZIP includes Daymark, its dependencies, and a Java 21 runtime. Extract the
-entire ZIP to a local directory before launching it. Choose the ZIP for your OS
-and processor.
-
-| Target OS | Processor | Launch after extraction |
-|---|---|---|
-| Windows 11 | x64 | Open `Daymark\Daymark.exe`. |
-| macOS 15 | Apple Silicon (arm64) | Open `Daymark.app` in Finder. |
-| Ubuntu 24.04 | x64 | Run `./Daymark/bin/Daymark` from a graphical session. |
-
-Intel Macs and ARM PCs running Windows or Linux are outside this release matrix.
-On Ubuntu, use an extractor such as `unzip` that preserves executable
-permissions and links. Daymark needs a graphical desktop and the native
-GTK 3, OpenGL, ALSA, and X11 libraries. On a minimal Ubuntu 24.04 installation,
-install `libgtk-3-0t64 libgl1 libasound2t64 libxtst6 libxrender1 libxi6`
-from the system package manager.
-
-Use the release assets from the [Daymark GitHub repository](https://github.com/Siddhartha231/TaskManager/releases).
-Compare the ZIP's SHA-256 with its matching `.zip.sha256` asset before
-extracting it. On Windows, run `Get-FileHash -Algorithm SHA256 <zip-file>`
-in PowerShell and compare the printed hash. On macOS, run
-`shasum -a 256 -c <checksum-file>` from the directory containing both files.
-On Ubuntu, run `sha256sum -c <checksum-file>` from that directory.
-Windows may show a SmartScreen warning for the unsigned package, and macOS
-may show a Gatekeeper warning because the app lacks Developer ID signing and
-notarization. If the hash differs or your operating system blocks the app,
-stop and check with the maintainer. Keep operating-system protections enabled.
+## Building application images from source
 
 Developers can use `mvn package` to stage the application JAR and runtime
 dependencies in `target/package-input/`. On a native macOS or Linux build
