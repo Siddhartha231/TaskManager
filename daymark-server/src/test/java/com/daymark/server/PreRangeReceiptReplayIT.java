@@ -268,6 +268,33 @@ class PreRangeReceiptReplayIT {
             assertEquals(expectedTasks, count(c, "SELECT count(*) FROM tasks WHERE account_id = ?", account));
             assertEquals(expectedEvents, count(c, "SELECT count(*) FROM change_events WHERE account_id = ?", account));
             assertEquals(expectedReceipts, count(c, "SELECT count(*) FROM operation_receipts WHERE account_id = ?", account));
+            // When no write is expected between two checks, every committed row must be byte-for-byte unchanged.
+            String rows = committedRows(c, account);
+            var previous = lastCommittedRows.put(account, java.util.Map.entry(expectedCounter, rows));
+            if (previous != null && previous.getKey() == expectedCounter) {
+                assertEquals(previous.getValue(), rows, "committed rows changed without a new version");
+            }
+        }
+    }
+
+    private final java.util.Map<UUID, java.util.Map.Entry<Long, String>> lastCommittedRows = new java.util.HashMap<>();
+
+    private static String committedRows(Connection c, UUID account) throws Exception {
+        try (PreparedStatement s = c.prepareStatement("""
+                SELECT string_agg(line, E'\\n' ORDER BY line) FROM (
+                    SELECT 'counter ' || a::text AS line FROM account_change_counters a WHERE a.account_id = ?
+                    UNION ALL SELECT 'task ' || t::text FROM tasks t WHERE t.account_id = ?
+                    UNION ALL SELECT 'event ' || e::text FROM change_events e WHERE e.account_id = ?
+                    UNION ALL SELECT 'receipt ' || r::text FROM operation_receipts r WHERE r.account_id = ?
+                ) rows
+                """)) {
+            for (int i = 1; i <= 4; i++) {
+                s.setObject(i, account);
+            }
+            try (ResultSet rs = s.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
         }
     }
 
