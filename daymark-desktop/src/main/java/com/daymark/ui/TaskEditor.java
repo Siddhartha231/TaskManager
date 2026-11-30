@@ -3,7 +3,10 @@ package com.daymark.ui;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
+import com.daymark.domain.TaskValidation;
+import javafx.event.ActionEvent;
 import javafx.geometry.Insets;
+import javafx.scene.Node;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.DatePicker;
@@ -15,13 +18,16 @@ import javafx.scene.layout.GridPane;
 
 /**
  * Dialog for adding or editing a task. Returns a Task object with whatever
- * the user typed - validation happens in TaskService, not here.
+ * the user typed - validation happens in TaskService, not here. The one
+ * exception is a due date outside the shared range: the dialog keeps itself
+ * open and explains, so the user can fix the date instead of losing the form.
  */
 public class TaskEditor extends Dialog<Task> {
 
     private final TextField titleField = new TextField();
     private final TextArea descriptionArea = new TextArea();
     private final DatePicker dueDatePicker = new DatePicker();
+    private final Label dueDateError = new Label();
     private final ComboBox<Priority> priorityBox = new ComboBox<>();
     private final ComboBox<Recurrence> repeatBox = new ComboBox<>();
 
@@ -44,6 +50,14 @@ public class TaskEditor extends Dialog<Task> {
         repeatBox.setId("repeatBox");
         titleField.setPrefWidth(300);
 
+        // shown under the date when the picked date is outside the shared range
+        dueDateError.setId("dueDateError");
+        dueDateError.getStyleClass().add("field-error");
+        dueDateError.setWrapText(true);
+        dueDateError.setVisible(false);
+        dueDateError.setManaged(false);
+        dueDatePicker.valueProperty().addListener((obs, oldDate, newDate) -> hideDueDateError());
+
         if (existing != null) {
             titleField.setText(existing.title());
             descriptionArea.setText(existing.description());
@@ -63,13 +77,27 @@ public class TaskEditor extends Dialog<Task> {
         grid.add(descriptionArea, 1, 1);
         grid.add(new Label("Due date:"), 0, 2);
         grid.add(dueDatePicker, 1, 2);
-        grid.add(new Label("Priority:"), 0, 3);
-        grid.add(priorityBox, 1, 3);
-        grid.add(new Label("Repeats:"), 0, 4);
-        grid.add(repeatBox, 1, 4);
+        grid.add(dueDateError, 1, 3);
+        grid.add(new Label("Priority:"), 0, 4);
+        grid.add(priorityBox, 1, 4);
+        grid.add(new Label("Repeats:"), 0, 5);
+        grid.add(repeatBox, 1, 5);
 
         getDialogPane().setContent(grid);
         getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+
+        // The same rule TaskService applies, checked before the dialog closes so the
+        // user keeps what they typed and can simply change or clear the date.
+        Node okButton = getDialogPane().lookupButton(ButtonType.OK);
+        okButton.addEventFilter(ActionEvent.ACTION, event -> {
+            String problem = dueDateProblem();
+            if (problem != null) {
+                event.consume();
+                dueDateError.setText(problem + " Clear the date or pick one in that range.");
+                dueDateError.setVisible(true);
+                dueDateError.setManaged(true);
+            }
+        });
 
         setResultConverter(button -> {
             if (button != ButtonType.OK) {
@@ -87,5 +115,20 @@ public class TaskEditor extends Dialog<Task> {
                     .withPriority(priorityBox.getValue())
                     .withRecurrence(repeatBox.getValue());
         });
+    }
+
+    // null when there is no date or it is inside the shared range, otherwise the shared message
+    private String dueDateProblem() {
+        try {
+            TaskValidation.checkDueDate(dueDatePicker.getValue());
+            return null;
+        } catch (IllegalArgumentException ex) {
+            return ex.getMessage();
+        }
+    }
+
+    private void hideDueDateError() {
+        dueDateError.setVisible(false);
+        dueDateError.setManaged(false);
     }
 }

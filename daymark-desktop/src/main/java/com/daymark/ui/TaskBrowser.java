@@ -20,6 +20,7 @@ import javafx.scene.control.Menu;
 import javafx.scene.control.MenuBar;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.SeparatorMenuItem;
+import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
@@ -47,9 +48,19 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
+import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
+import static com.daymark.domain.TaskValidation.hasUnsupportedDueDate;
+
 public class TaskBrowser extends BorderPane {
 
-    private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/yyyy");
+    // "uuuu" is the year as stored, so a legacy year 0 shows as 0000 rather than as 0001
+    private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/uuuu");
+
+    // marks a row whose stored due date is outside the shared range (see the cell factory below)
+    private static final String UNSUPPORTED_DATE_MARKER = " \u26a0";
+
+    // how many skipped rows the import status line names before saying "and N more"
+    private static final int MAX_LISTED_SKIPPED_ROWS = 3;
 
     private final TaskService service;
     private final AccountController accountController;
@@ -217,6 +228,24 @@ public class TaskBrowser extends BorderPane {
         dueCol.setCellValueFactory(data -> {
             LocalDate due = data.getValue().dueDate();
             return new SimpleStringProperty(due == null ? "" : DATE_FORMAT.format(due));
+        });
+        // a stored date outside the shared range can only come from a row written by an earlier
+        // version. It is kept and shown as stored, with a marker so the user can find and fix it.
+        dueCol.setCellFactory(column -> new TableCell<>() {
+            @Override
+            protected void updateItem(String text, boolean empty) {
+                super.updateItem(text, empty);
+                TableRow<?> row = getTableRow();
+                Object item = row == null ? null : row.getItem();
+                if (empty || text == null || !(item instanceof Task task) || !hasUnsupportedDueDate(task)) {
+                    setText(text);
+                    setTooltip(null);
+                    return;
+                }
+                setText(text + UNSUPPORTED_DATE_MARKER);
+                setTooltip(new Tooltip("This due date is outside " + DUE_DATE_RANGE + ". Daymark keeps it as stored, "
+                        + "but the task cannot be changed or synced until you edit it and change or clear the date."));
+            }
         });
         dueCol.setPrefWidth(120);
 
@@ -432,13 +461,19 @@ public class TaskBrowser extends BorderPane {
         if (selected == null) {
             return;
         }
-        if (selected.done()) {
-            service.markUndone(selected.id());
-        } else {
-            service.markDone(selected.id());
-            if (selected.recurrence() != Recurrence.NONE) {
-                showStatus("Done - the next \"" + selected.title() + "\" has been added");
+        try {
+            if (selected.done()) {
+                service.markUndone(selected.id());
+            } else {
+                service.markDone(selected.id());
+                if (selected.recurrence() != Recurrence.NONE) {
+                    showStatus("Done - the next \"" + selected.title() + "\" has been added");
+                }
             }
+        } catch (IllegalArgumentException ex) {
+            // a stored date outside the shared range, or a completion whose next occurrence
+            // would fall beyond 9999-12-31: explain and leave the task as it was
+            showError(ex.getMessage());
         }
         loadTasks();
     }
@@ -509,19 +544,32 @@ public class TaskBrowser extends BorderPane {
     void importCsv(File file) {
         try {
             List<Task> tasks = CsvTasks.fromCsv(Files.readString(file.toPath(), StandardCharsets.UTF_8));
-            int imported = service.importTasks(tasks);
+            TaskService.ImportResult result = service.importTasks(tasks);
             loadTasks();
-            int skipped = tasks.size() - imported;
-            if (skipped == 0) {
-                showStatus("Imported " + imported + " tasks");
-            } else {
-                showStatus("Imported " + imported + " tasks, skipped " + skipped + " with a missing or too long title");
-            }
+            showStatus(describeImport(result));
         } catch (IOException ex) {
             showError("Could not read " + file.getName() + ": " + ex.getMessage());
         } catch (IllegalArgumentException ex) {
             showError(ex.getMessage());
         }
+    }
+
+    // "Imported 2 tasks", or "Imported 2 tasks, skipped 1: row 3 ("Year zero"): Due date must be
+    // from 0001-01-01 through 9999-12-31" - every skipped row is named with the reason it was refused
+    private static String describeImport(TaskService.ImportResult result) {
+        String summary = "Imported " + result.imported() + " tasks";
+        if (result.skipped() == 0) {
+            return summary;
+        }
+        List<String> problems = new ArrayList<>();
+        for (TaskService.ImportResult.RejectedRow row : result.rejected()) {
+            if (problems.size() == MAX_LISTED_SKIPPED_ROWS) {
+                problems.add("and " + (result.skipped() - MAX_LISTED_SKIPPED_ROWS) + " more");
+                break;
+            }
+            problems.add("row " + row.row() + " (\"" + row.title() + "\"): " + row.reason());
+        }
+        return summary + ", skipped " + result.skipped() + ": " + String.join("; ", problems);
     }
 
     void exportCsv(File file) {
