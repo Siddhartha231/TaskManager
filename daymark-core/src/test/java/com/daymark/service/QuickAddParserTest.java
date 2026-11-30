@@ -3,9 +3,11 @@ package com.daymark.service;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
+import com.daymark.domain.TaskValidation;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -125,5 +127,52 @@ class QuickAddParserTest {
         Task task = parser.parse("  essay    due   fri  ", today);
         assertEquals("essay", task.title());
         assertEquals(LocalDate.of(2025, 3, 14), task.dueDate());
+    }
+
+    // ---- the shared due-date range (0001-01-01 through 9999-12-31) ----
+
+    @Test
+    void testDatesAtTheBoundariesAndLeapDaysAreAccepted() {
+        assertEquals(LocalDate.of(1, 1, 1), parser.parse("essay due 0001-01-01", today).dueDate());
+        assertEquals(LocalDate.of(4, 2, 29), parser.parse("essay due 0004-02-29", today).dueDate());
+        assertEquals(LocalDate.of(9996, 2, 29), parser.parse("essay due 9996-02-29", today).dueDate());
+        assertEquals(LocalDate.of(9999, 12, 31), parser.parse("essay due 9999-12-31", today).dueDate());
+        assertEquals(LocalDate.of(9999, 12, 31), parser.parse("essay due 12/31/9999", today).dueDate());
+    }
+
+    @Test
+    void testTypedDatesOutsideTheRangeAreRefusedWithTheSharedMessage() {
+        // year 0 is a real day in java.time but not in the range, five-digit years are past it
+        for (String line : List.of("essay due 0000-01-01", "essay due 0000-02-29", "essay due 0000-12-31",
+                "essay due 10000-01-01", "essay due 1/1/10000")) {
+            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> parser.parse(line, today), line);
+            assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, ex.getMessage(), line);
+        }
+    }
+
+    @Test
+    void testRelativeDatesThatWouldLeaveTheRangeAreRefusedToo() {
+        // a Friday: "tomorrow", "sat", "next week", "1/1" and "in 2 days" all land in year 10000
+        LocalDate lastDay = LocalDate.of(9999, 12, 31);
+        for (String line : List.of("essay due tomorrow", "essay due next week", "essay due next month",
+                "essay due in 3 days", "essay due sat", "essay due 1/1", "essay due feb 1")) {
+            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> parser.parse(line, lastDay), line);
+            assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, ex.getMessage(), line);
+        }
+        // the last day itself is still fine, including as the anchor of a repeating task
+        assertEquals(lastDay, parser.parse("essay due today", lastDay).dueDate());
+        assertEquals(lastDay, parser.parse("water plants every day", lastDay).dueDate());
+        assertEquals(lastDay, parser.parse("essay due fri", lastDay).dueDate());
+    }
+
+    @Test
+    void testWordsThatOnlyLookLikeDatesStillStayInTheTitle() {
+        // not a real calendar day, and a number too long to be a year: neither is a date
+        assertEquals("essay due 2/30", parser.parse("essay due 2/30", today).title());
+        assertEquals("essay due 99999999999999999999-01-01",
+                parser.parse("essay due 99999999999999999999-01-01", today).title());
+        assertNull(parser.parse("essay due 99999999999999999999-01-01", today).dueDate());
     }
 }

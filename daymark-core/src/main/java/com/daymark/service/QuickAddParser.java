@@ -3,6 +3,7 @@ package com.daymark.service;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
+import com.daymark.domain.TaskValidation;
 
 import java.time.DateTimeException;
 import java.time.DayOfWeek;
@@ -27,7 +28,10 @@ import java.util.List;
  *   every day / week / month / fri                        repeating
  *
  * Anything it doesn't recognize is left in the title, so "rent is due" or
- * "wow!" don't lose words. It only parses - the title is validated by TaskService.
+ * "wow!" don't lose words. A date it does recognize has to fall inside the shared
+ * due-date range (see TaskValidation); anything else throws IllegalArgumentException
+ * with the shared message so the caller can show it, the way a blank title is shown.
+ * Otherwise it only parses - the title is validated by TaskService.
  */
 public class QuickAddParser {
 
@@ -103,6 +107,9 @@ public class QuickAddParser {
                 dueDate = today;
             }
         }
+
+        // covers typed dates as well as "tomorrow" or "next week" near 9999-12-31
+        TaskValidation.checkDueDate(dueDate);
 
         String title = String.join(" ", titleWords);
         return new Task(title, null, dueDate, priority).withRecurrence(recurrence);
@@ -181,7 +188,9 @@ public class QuickAddParser {
     // 2026-03-14, 3/14, 3/14/26 or 3/14/2026
     private LocalDate parseNumericDate(String text, LocalDate today) {
         try {
-            if (text.matches("\\d{4}-\\d{1,2}-\\d{1,2}")) {
+            // four or more digits: a five-digit year is still a date the user typed, so it is
+            // refused by the range check in parse() rather than quietly left in the title
+            if (text.matches("\\d{4,}-\\d{1,2}-\\d{1,2}")) {
                 String[] parts = text.split("-");
                 return LocalDate.of(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]),
                         Integer.parseInt(parts[2]));
@@ -190,7 +199,7 @@ public class QuickAddParser {
                 String[] parts = text.split("/");
                 return thisYearOrNext(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]), today);
             }
-            if (text.matches("\\d{1,2}/\\d{1,2}/(\\d{2}|\\d{4})")) {
+            if (text.matches("\\d{1,2}/\\d{1,2}/(\\d{2}|\\d{4,})")) {
                 String[] parts = text.split("/");
                 int year = Integer.parseInt(parts[2]);
                 if (year < 100) {
@@ -198,8 +207,9 @@ public class QuickAddParser {
                 }
                 return LocalDate.of(year, Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
             }
-        } catch (DateTimeException e) {
-            // something like 2/30 - not a real date, so it's not a date
+        } catch (DateTimeException | NumberFormatException e) {
+            // something like 2/30 - not a real date, so it's not a date. A number too long to
+            // be a year is the same thing.
         }
         return null;
     }
