@@ -28,12 +28,12 @@ POST and PUT accept JSON objects with `Content-Type: application/json`. Reject u
 | `created_at` | Required ISO local date-time without an offset. Preserve offline or migrated creation history. | Immutable. Omit from body. |
 | `title` | Required string. Apply Java `String.trim()`, then require 1–100 UTF-16 code units. | Same. |
 | `description` | Optional string or null. Trim, storing null for blank or absent text. | Required key. Null clears it. |
-| `due_date` | Optional real calendar date in `YYYY-MM-DD` form from `0001-01-01` through `9999-12-31` inclusive, or null. Defaults to null. A real date outside that range returns 422 with field code `out_of_range`. | Required key. Null clears it. Same range. |
+| `due_date` | Optional real calendar date in `YYYY-MM-DD` form from `0001-01-01` through `9999-12-31` inclusive, or null. Defaults to null. A real date outside that range returns 422 with field code `out_of_range` for a new operation. | Required key. Null clears it. Same range. |
 | `priority` | `LOW`, `MEDIUM`, or `HIGH`. Missing or null defaults to `MEDIUM`. | Required enum value. |
 | `recurrence` | `NONE`, `DAILY`, `WEEKLY`, or `MONTHLY`. Missing or null defaults to `NONE`. | Required enum value. |
 | `done` | Optional JSON boolean. Defaults to false. | Required boolean. |
 
-The `due_date` range applies to new mutations; an identical retry of an operation committed before this rule still replays its stored response. The server returns dates stored before this rule as stored and never rewrites them on reads or deletes, with PostgreSQL `infinity` and `-infinity` (which the API never writes) returned as `+999999999-12-31` and `-999999999-01-01`, respectively.
+The `due_date` range applies to new mutations. Syntax, type and unknown-field errors are rejected first; the server then checks the operation's receipt, replaying an identical retry or returning `409 idempotency_key_reused` for a different request, and only then applies the range. An identical retry of an operation committed before this rule therefore still replays its stored response. The server returns dates stored before this rule as stored and never rewrites them on reads or deletes, with PostgreSQL `infinity` and `-infinity` (which the API never writes) returned as `+999999999-12-31` and `-999999999-01-01`, respectively.
 
 The server assigns `updated_at` and, on deletion, `deleted_at` as UTC instants. The account change number supplies the task version. Version values travel as decimal strings so a browser can compare them as integers without losing precision. A client must never derive a cursor from a version or timestamp.
 
