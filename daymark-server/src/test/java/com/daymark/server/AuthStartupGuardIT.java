@@ -4,19 +4,32 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.web.server.context.WebServerInitializedEvent;
 import org.springframework.boot.web.server.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.context.ApplicationListener;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import org.testcontainers.utility.DockerImageName;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.security.KeyPair;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
@@ -27,6 +40,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @Testcontainers
 class AuthStartupGuardIT {
@@ -34,6 +49,7 @@ class AuthStartupGuardIT {
     private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(
             "postgres@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35"));
     private static final KeyPair KEYS = DaymarkTokensTest.rsaKeys();
+    private static final String SESSIONS = DeviceLoginController.SESSIONS;
 
     private final AtomicBoolean webServerStarted = new AtomicBoolean();
     private String database;
@@ -55,6 +71,12 @@ class AuthStartupGuardIT {
     void authRejectsVersionOneBeforeListening() {
         assertStartupFailure("Daymark authentication requires Flyway schema version 2 or later",
                 "--spring.flyway.target=1");
+    }
+
+    @Test
+    void authRejectsDisabledFlywayBeforeListening() {
+        assertStartupFailure("Daymark authentication requires validated Flyway migrations",
+                "--spring.flyway.enabled=false");
     }
 
     @Test
@@ -84,6 +106,73 @@ class AuthStartupGuardIT {
             assertListening(app);
             assertEquals("1", app.getBean(Flyway.class).info().current().getVersion().getVersion());
         }
+    }
+
+    @Test
+    void trustedHopRequiresDeployedMode() {
+        assertStartupFailure("daymark.ingress.trusted-hops=1 requires daymark.auth.environment=deployed",
+                "--daymark.ingress.trusted-hops=1");
+    }
+
+    @Test
+    void rejectsUnsupportedTrustedHopCount() {
+        assertStartupFailure("daymark.ingress.trusted-hops must be 0 or 1", "--daymark.ingress.trusted-hops=2");
+    }
+
+    @Test
+    void deployedNonLoopbackRequiresTrustedHop() {
+        assertStartupFailure("Daymark requires a loopback listener unless daymark.ingress.trusted-hops=1",
+                "--daymark.auth.environment=deployed", "--server.address=0.0.0.0");
+    }
+
+    @Test
+    void trustedHopStillRequiresForwardedHeaderRewritingToBeDisabled() {
+        assertStartupFailure("Daymark requires server.forward-headers-strategy=none",
+                "--daymark.auth.environment=deployed", "--daymark.ingress.trusted-hops=1",
+                "--server.address=0.0.0.0", "--server.forward-headers-strategy=native");
+    }
+
+    @Test
+    void deployedListenerUsesTheRouterAddressForSignInLimits() throws Exception {
+        try (var app = start(true, "--daymark.auth.environment=deployed", "--daymark.ingress.trusted-hops=1",
+                "--server.address=0.0.0.0"); var http = HttpClient.newHttpClient()) {
+            assertListening(app);
+            int port = app.getWebServer().getPort();
+            JsonMapper json = app.getBean(JsonMapper.class);
+
+            var first = send(http, port, "POST", SESSIONS, "203.0.113.9, 192.0.2.1");
+            assertEquals(201, first.statusCode());
+            String session = SESSIONS + "/" + json.readTree(first.body()).path("session_id").stringValue();
+            for (int start = 0; start < 2; start++) {
+                assertEquals(201, send(http, port, "POST", SESSIONS, "192.0.2.1").statusCode());
+            }
+            assertEquals(429, send(http, port, "POST", SESSIONS, "203.0.113.10, 192.0.2.1").statusCode());
+            for (int start = 0; start < 3; start++) {
+                assertEquals(201, send(http, port, "POST", SESSIONS, "203.0.113.9, 192.0.2.2").statusCode());
+            }
+            assertEquals(429, send(http, port, "POST", SESSIONS, "192.0.2.2").statusCode());
+
+            assertInvalidClientAddress(json, send(http, port, "POST", SESSIONS, null));
+            assertInvalidClientAddress(json, send(http, port, "POST", SESSIONS, "203.0.113.9, not-an-ip"));
+            assertInvalidClientAddress(json, send(http, port, "POST", session + "/poll", null));
+            assertInvalidClientAddress(json, send(http, port, "DELETE", session, null));
+        }
+    }
+
+    private static HttpResponse<String> send(HttpClient http, int port, String method, String path, String address)
+            throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .timeout(Duration.ofSeconds(10)).method(method, HttpRequest.BodyPublishers.noBody());
+        if (address != null) {
+            request.header("X-Forwarded-For", address);
+        }
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static void assertInvalidClientAddress(JsonMapper json, HttpResponse<String> response) {
+        assertEquals(400, response.statusCode());
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+        assertEquals("invalid_client_address", json.readTree(response.body()).path("code").stringValue());
     }
 
     private void assertStartupFailure(String expectedMessage, String... overrides) {
@@ -116,15 +205,14 @@ class AuthStartupGuardIT {
                 "--daymark.cursors.keys.test=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 "--daymark.auth.enabled=" + authEnabled,
                 "--daymark.auth.github-client-id=syntheticClientId",
+                "--daymark.auth.issuer=https://auth.daymark.example",
+                "--daymark.auth.allowed-github-ids=101,202",
                 "--daymark.auth.active-key-id=local",
                 "--daymark.auth.private-key=" + DaymarkTokensTest.encoded(KEYS.getPrivate()),
                 "--daymark.auth.public-keys.local=" + DaymarkTokensTest.encoded(KEYS.getPublic())));
         settings.addAll(List.of(overrides));
-        if (settings.stream().noneMatch(setting -> setting.startsWith("--daymark.auth.issuer="))) {
-            settings.add("--daymark.auth.issuer=http://127.0.0.1:8080");
-        }
         ApplicationListener<WebServerInitializedEvent> listener = event -> webServerStarted.set(true);
-        return (ServletWebServerApplicationContext) new SpringApplicationBuilder(DaymarkServer.class)
+        return (ServletWebServerApplicationContext) new SpringApplicationBuilder(DaymarkServer.class, RoutedAuthFixtures.class)
                 .listeners(listener).run(settings.toArray(String[]::new));
     }
 
@@ -132,6 +220,25 @@ class AuthStartupGuardIT {
         try (var connection = DriverManager.getConnection(url, POSTGRES.getUsername(), POSTGRES.getPassword());
              var statement = connection.createStatement()) {
             statement.execute(sql);
+        }
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    @ConditionalOnProperty(name = "daymark.ingress.trusted-hops", havingValue = "1")
+    static class RoutedAuthFixtures {
+        @Bean
+        @Primary
+        GitHubDeviceClient stubGitHub() {
+            var github = mock(GitHubDeviceClient.class);
+            when(github.start()).thenReturn(new GitHubDeviceClient.DeviceCode(
+                    "1234567890123456789012345678901234567890", "ABCD-1234", 900, 5));
+            return github;
+        }
+
+        @Bean
+        @Primary
+        Clock fixedClock() {
+            return Clock.fixed(Instant.parse("2026-11-30T15:00:00Z"), ZoneOffset.UTC);
         }
     }
 }

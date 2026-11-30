@@ -4,7 +4,9 @@ import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 import org.springframework.boot.flyway.autoconfigure.FlywayMigrationInitializer;
 import org.springframework.boot.web.server.WebServerFactoryCustomizer;
 import org.springframework.boot.web.server.servlet.ConfigurableServletWebServerFactory;
@@ -30,8 +32,11 @@ import java.time.Clock;
 import java.util.UUID;
 
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties({PageTokens.Keys.class, AuthSettings.class})
+@EnableConfigurationProperties({PageTokens.Keys.class, AuthSettings.class, ServerConfiguration.IngressSettings.class})
 class ServerConfiguration {
+    @ConfigurationProperties("daymark.ingress")
+    record IngressSettings(@DefaultValue("0") int trustedHops) { }
+
     @Bean
     Clock serverClock() {
         return Clock.systemUTC();
@@ -57,12 +62,28 @@ class ServerConfiguration {
     }
 
     @Bean
-    JwtDecoder jwtDecoder(AuthSettings settings, ObjectProvider<DaymarkTokens> tokens,
-                          @Value("${server.address:}") String address,
-                          @Value("${server.forward-headers-strategy:none}") String forwarding) {
-        if (!AuthSettings.loopback(address) || !"none".equalsIgnoreCase(forwarding)) {
-            throw new IllegalArgumentException("Daymark requires a loopback listener with forwarded headers disabled.");
-        }
+    WebServerFactoryCustomizer<ConfigurableServletWebServerFactory> ingressGuard(
+            AuthSettings settings, IngressSettings ingress, @Value("${server.address:}") String address,
+            @Value("${server.forward-headers-strategy:}") String forwarding) {
+        return factory -> {
+            int trustedHops = ingress.trustedHops();
+            if (trustedHops != 0 && trustedHops != 1) {
+                throw new IllegalStateException("daymark.ingress.trusted-hops must be 0 or 1.");
+            }
+            if (trustedHops == 1 && settings.environment() != AuthSettings.Environment.DEPLOYED) {
+                throw new IllegalStateException("daymark.ingress.trusted-hops=1 requires daymark.auth.environment=deployed.");
+            }
+            if (!"none".equalsIgnoreCase(forwarding)) {
+                throw new IllegalStateException("Daymark requires server.forward-headers-strategy=none.");
+            }
+            if (trustedHops == 0 && !AuthSettings.loopback(address)) {
+                throw new IllegalStateException("Daymark requires a loopback listener unless daymark.ingress.trusted-hops=1.");
+            }
+        };
+    }
+
+    @Bean
+    JwtDecoder jwtDecoder(AuthSettings settings, ObjectProvider<DaymarkTokens> tokens) {
         if (settings.enabled()) {
             DaymarkTokens issuer = tokens.getIfAvailable();
             if (issuer == null) {

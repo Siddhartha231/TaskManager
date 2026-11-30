@@ -17,6 +17,7 @@ Send `Authorization: DeviceSession <session_secret>` for poll and cancel. The Gi
 | Status | Client action |
 | --- | --- |
 | `400 unexpected_body` | Send an empty body. |
+| `400 invalid_client_address` | Check that the deployed router supplies a valid client IP address on every device sign-in request. |
 | `401 invalid_login_session` | Start again. Unknown IDs and missing or incorrect proof share this response and `WWW-Authenticate: DeviceSession`. |
 | `403 account_not_allowed` | Use an enrolled GitHub account. |
 | `403 browser_origin_denied` | Start the flow from the desktop client. |
@@ -58,7 +59,9 @@ For rotation, add the next public key to the verification ring before making its
 
 ## Deployment gates
 
-- The server binds only to loopback with forwarding headers disabled. Auth is disabled by default and the decoder rejects every token. Set `daymark.auth.environment=deployed` for restricted staging. That mode requires authentication, an HTTPS issuer, and a GitHub ID allowlist. Enabled authentication requires validated Flyway migrations and a working signing key pair. Keep each environment's database, GitHub OAuth app, cursor keys, and token keys separate.
-- Use one backend instance behind a restricted TLS ingress that controls access and rate limits by actual client address. The application uses the socket peer for its request limits and treats a local proxy as one source. Keep credentials and auth payloads out of proxy logs, tracing, and error reports. Require shared attempt state and shared limits before adding instances.
+- Auth is disabled by default and the decoder rejects every token. Set `daymark.auth.environment=deployed` for restricted staging. That mode requires authentication, an HTTPS issuer, and a GitHub ID allowlist. Enabled authentication requires validated Flyway migrations through at least V2, no pending migrations, the `public.accounts` table, and a working signing key pair. Keep each environment's database, GitHub OAuth app, cursor keys, and token keys separate.
+- By default, `daymark.ingress.trusted-hops=0` requires a loopback listener and uses the socket peer for sign-in limits. Set `daymark.ingress.trusted-hops=1` only in deployed mode and only when all traffic reaches the listener through a single trusted TLS router. This permits a non-loopback bind such as `server.address=0.0.0.0`. Keep `server.forward-headers-strategy=none` in both modes.
+- The Heroku router appends the IP address it sees to the right of any existing `X-Forwarded-For` entries. For sign-in limits in trusted-hop mode, Daymark uses only the right-most entry and requires an IPv4 or IPv6 literal. Missing or invalid addresses return `400 invalid_client_address`. [Heroku routing headers](https://devcenter.heroku.com/articles/http-routing#heroku-headers)
+- Run one backend instance until deployments share sign-in attempt state and rate limits. Keep credentials and auth payloads out of proxy logs, tracing, and error reports.
 - Fix the legacy year-zero receipt replay defect before deployment. [Issue #21](https://github.com/Siddhartha231/TaskManager/issues/21)
 - Share the `0001-01-01` through `9999-12-31` date rule on the desktop before enabling synchronization. [Issue #22](https://github.com/Siddhartha231/TaskManager/issues/22)
