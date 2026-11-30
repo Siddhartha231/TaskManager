@@ -64,6 +64,12 @@ when verifying its task listing. Public authentication and persistence are futur
   it passes.
 - In each pull request description, summarize the changes and report the actual
   verification commands and results. Do not merge with unresolved test failures.
+- Never open or update a pull request with an empty or placeholder section from
+  `.github/pull_request_template.md`. Replace every HTML comment with real content:
+  the reason for the change, the changes reviewers should examine, the commands
+  run with their environment and test totals (failures and skips included) and
+  any pending checks, the known limitations or "None", and the Daymark Scale-Up
+  Plan phase and step or "Not applicable".
 - When the requested changes are complete, automatically commit and push them
   to the approved development branch once verification passes and no blocking
   issues remain.
