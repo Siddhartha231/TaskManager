@@ -144,6 +144,8 @@ final class DeviceLoginService {
             if (result instanceof GitHubDeviceClient.Pending waiting) {
                 synchronized (this) {
                     Instant now = requirePending(attempt);
+                    // GitHub still reports the grant as pending, so an earlier lost response did not redeem it.
+                    attempt.ambiguousRedemption = false;
                     if (waiting.increasedInterval() > 0) {
                         attempt.interval = Math.max(waiting.increasedInterval(), attempt.interval + 5);
                         attempt.nextPoll = now.plusSeconds(attempt.interval);

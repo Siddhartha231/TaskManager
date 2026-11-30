@@ -129,6 +129,21 @@ class DeviceLoginServiceTest {
     }
 
     @Test
+    void aPendingResponseAfterAnAmbiguousTimeoutRestoresNormalExpiry() {
+        when(github.poll("device")).thenThrow(new GitHubDeviceClient.TemporaryFailure(0, true))
+                .thenReturn(new GitHubDeviceClient.Pending(0), GitHubDeviceClient.End.EXPIRED);
+        var session = startAndAdvance();
+        assertEquals("temporarily_unavailable", pollFailure(session));
+        now.updateAndGet(time -> time.plusSeconds(10));
+        assertInstanceOf(DeviceLoginService.Pending.class, poll(session));
+        now.updateAndGet(time -> time.plusSeconds(10));
+
+        // GitHub still reported the grant as pending, so the lost response cannot have redeemed it.
+        assertEquals("login_expired", pollFailure(session));
+        verifyNoInteractions(accounts, tokens);
+    }
+
+    @Test
     void anUnrecognizedOAuthErrorStillReportsInterruptionAfterADefiniteFailure() {
         when(github.poll("device")).thenThrow(new GitHubDeviceClient.TemporaryFailure(0, true),
                 new GitHubDeviceClient.TemporaryFailure(12)).thenThrow(new GitHubDeviceClient.Rejected(true));
