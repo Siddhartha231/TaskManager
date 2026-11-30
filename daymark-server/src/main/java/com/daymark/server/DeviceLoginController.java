@@ -112,9 +112,16 @@ final class ClientSource {
         }
         var headers = request.getHeaders(HEADER);
         String lastHeader = "";
+        int lines = 0;
         while (headers.hasMoreElements()) {
             String next = headers.nextElement();
             lastHeader = next == null ? "" : next;
+            lines++;
+        }
+        // The router appends to a single header line. With several lines, the line it extended is ambiguous,
+        // so a client could choose its own quota key; reject instead of guessing.
+        if (lines != 1) {
+            throw invalidAddress();
         }
         String address = lastHeader.substring(lastHeader.lastIndexOf(',') + 1).trim();
         if (IPV4.matcher(address).matches()) {

@@ -22,10 +22,20 @@ class ClientSourceTest {
     }
 
     @Test
-    void trustsOnlyTheFinalEntryAcrossHeaderLines() {
+    void rejectsSeveralHeaderLinesBecauseTheRoutersLineIsAmbiguous() {
         var request = new MockHttpServletRequest();
         request.addHeader(HEADER, "spoofed.example, 192.0.2.1");
         request.addHeader(HEADER, "198.51.100.1, \t203.0.113.1 \t");
+
+        ApiException rejected = assertThrows(ApiException.class, () -> ClientSource.resolve(request, 1));
+        assertEquals(HttpStatus.BAD_REQUEST, rejected.status);
+        assertEquals("invalid_client_address", rejected.error.code());
+    }
+
+    @Test
+    void trustsOnlyTheRightMostEntryOfASingleHeaderLine() {
+        var request = new MockHttpServletRequest();
+        request.addHeader(HEADER, "spoofed.example, 198.51.100.1, \t203.0.113.1 \t");
 
         assertEquals("203.0.113.1", ClientSource.resolve(request, 1));
     }
