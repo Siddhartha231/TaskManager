@@ -52,6 +52,7 @@ public class TaskBrowser extends BorderPane {
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/yyyy");
 
     private final TaskService service;
+    private final AccountController accountController;
 
     private final TableView<Task> table = new TableView<>();
     private final ObservableList<Task> allTasks = FXCollections.observableArrayList();
@@ -68,7 +69,12 @@ public class TaskBrowser extends BorderPane {
     private final Button undoButton = new Button("Undo");
 
     public TaskBrowser(TaskService service) {
+        this(service, null);
+    }
+
+    public TaskBrowser(TaskService service, AccountController accountController) {
         this.service = service;
+        this.accountController = accountController;
 
         // ids so the UI tests can find things
         table.setId("taskTable");
@@ -177,7 +183,12 @@ public class TaskBrowser extends BorderPane {
         Menu helpMenu = new Menu("Help");
         helpMenu.getItems().add(menuItem("Keyboard Shortcuts", new KeyCodeCombination(KeyCode.F1), this::showShortcuts));
 
-        return new MenuBar(fileMenu, taskMenu, viewMenu, helpMenu);
+        MenuBar bar = new MenuBar(fileMenu, taskMenu, viewMenu);
+        if (accountController != null) {
+            bar.getMenus().add(accountController.menu());
+        }
+        bar.getMenus().add(helpMenu);
+        return bar;
     }
 
     private MenuItem menuItem(String text, KeyCombination keys, Runnable action) {

@@ -86,11 +86,11 @@ class PostgresPersistenceIT {
     @Test
     void freshDatabaseIsInitializedByTheProductionFlywayMigration() throws SQLException {
         var result = flyway().migrate();
-        assertEquals(1, result.migrationsExecuted);
-        assertEquals("1", result.targetSchemaVersion);
+        assertEquals(2, result.migrationsExecuted);
+        assertEquals("2", result.targetSchemaVersion);
         assertTrue(flyway().validateWithResult().validationSuccessful);
 
-        assertEquals(Set.of("account_change_counters", "change_events", "tasks", "operation_receipts", "flyway_schema_history"),
+        assertEquals(Set.of("accounts", "account_change_counters", "change_events", "tasks", "operation_receipts", "flyway_schema_history"),
                 Set.copyOf(strings("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")));
         assertEquals(List.of("tasks_live_account_id_idx"),
                 strings("SELECT indexname FROM pg_indexes WHERE tablename = 'tasks' AND indexdef LIKE '%WHERE (deleted_at IS NULL)%'"));
@@ -103,6 +103,67 @@ class PostgresPersistenceIT {
                 GROUP BY c.oid, c.conrelid ORDER BY 1
                 """));
         assertEquals(0L, count("SELECT count(*) FROM tasks"));
+    }
+
+    @Test
+    void upgradePreservesLegacyRowsAndDoesNotLinkThemToGithub() throws Exception {
+        Flyway.configure().dataSource(url, POSTGRES.getUsername(), POSTGRES.getPassword())
+                .target("1").load().migrate();
+        UUID legacy = UUID.randomUUID(), task = UUID.randomUUID(), operation = UUID.randomUUID();
+        byte[] fingerprint = new byte[33], body = new byte[] {0, 1, -1, 42};
+        fingerprint[0] = 7;
+        try (Connection c = transaction()) {
+            update(c, "INSERT INTO account_change_counters(account_id, last_version) VALUES (?, 1)", legacy);
+            insertEvent(c, legacy, 1);
+            insertTask(c, legacy, task, 1, false, null);
+            update(c, "INSERT INTO operation_receipts(account_id, operation_id, method, target_id, fingerprint, status, body, event_version) VALUES (?, ?, 'POST', ?, ?, 201, ?, 1)",
+                    legacy, operation, task, fingerprint, body);
+            c.commit();
+        }
+        flyway().migrate();
+        assertEquals(1L, count("SELECT last_version FROM account_change_counters WHERE account_id = '" + legacy + "'"));
+        assertEquals(1L, count("SELECT count(*) FROM change_events WHERE account_id = '" + legacy + "'"));
+        assertEquals(task, repository().find(legacy, task).orElseThrow().id());
+        try (Connection c = transaction(); PreparedStatement q = c.prepareStatement(
+                "SELECT fingerprint, body FROM operation_receipts WHERE account_id = ? AND operation_id = ?")) {
+            q.setObject(1, legacy);
+            q.setObject(2, operation);
+            try (ResultSet rows = q.executeQuery()) {
+                assertTrue(rows.next());
+                assertArrayEquals(fingerprint, rows.getBytes(1));
+                assertArrayEquals(body, rows.getBytes(2));
+            }
+        }
+        var source = dataSource();
+        var accounts = new AccountRepository(JdbcClient.create(source), new DataSourceTransactionManager(source));
+        UUID signedIn = accounts.findOrCreate(1234567);
+        assertNotEquals(legacy, signedIn);
+        assertEquals(1L, count("SELECT count(*) FROM accounts WHERE account_id = '" + legacy + "' AND github_user_id IS NULL"));
+        assertTrue(repository().find(signedIn, task).isEmpty());
+    }
+
+    @Test
+    void concurrentFirstSigninConvergesAndRejectsInvalidGithubIds() throws Exception {
+        flyway().migrate();
+        var source = dataSource();
+        var accounts = new AccountRepository(JdbcClient.create(source), new DataSourceTransactionManager(source));
+        assertThrows(IllegalArgumentException.class, () -> accounts.findOrCreate(0));
+        assertThrows(IllegalArgumentException.class, () -> accounts.findOrCreate(-1));
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var futures = new ArrayList<java.util.concurrent.Future<UUID>>();
+            for (int i = 0; i < 8; i++) {
+                futures.add(pool.submit(() -> { start.await(); return accounts.findOrCreate(42); }));
+            }
+            start.countDown();
+            UUID first = futures.get(0).get(30, java.util.concurrent.TimeUnit.SECONDS);
+            for (var future : futures) assertEquals(first, future.get(30, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals(first, accounts.findOrCreate(42));
+            assertEquals(1L, count("SELECT count(*) FROM accounts WHERE github_user_id = 42"));
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     @Test
@@ -150,7 +211,7 @@ class PostgresPersistenceIT {
                 assertTrue(store.findEventsAfter(account, 2, 10).isEmpty());
             }
         }
-        assertEquals(1L, count("SELECT count(*) FROM flyway_schema_history WHERE success"));
+        assertEquals(2L, count("SELECT count(*) FROM flyway_schema_history WHERE success"));
     }
 
     // ---------------------------------------------------------------- repository reads
@@ -238,6 +299,7 @@ class PostgresPersistenceIT {
         flyway().migrate();
         UUID account = UUID.randomUUID(), task = UUID.randomUUID();
         var source = dataSource();
+        JdbcClient.create(source).sql("INSERT INTO accounts(account_id) VALUES (?)").param(account).update();
         PostgresTaskRepository store = repository(source);
         var transactions = new TransactionTemplate(new DataSourceTransactionManager(source));
 
@@ -479,6 +541,7 @@ class PostgresPersistenceIT {
     /** Seeds one account in a single transaction: counter, one event per row, then rows at versions 1..n. */
     private void seed(UUID account, Row... rows) throws SQLException {
         try (Connection c = transaction()) {
+            update(c, "INSERT INTO accounts(account_id) VALUES (?)", account);
             update(c, "INSERT INTO account_change_counters(account_id, last_version) VALUES (?, " + rows.length + ")", account);
             for (int i = 0; i < rows.length; i++) {
                 insertEvent(c, account, i + 1);

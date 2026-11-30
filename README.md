@@ -203,9 +203,10 @@ URL-safe unpadded Base64. For rotation, add a new key under a new key ID, set
 `active-key-id` to that ID, and retain prior keys while their cursors remain valid.
 
 The server listens on `127.0.0.1:8080` and applies Flyway migrations to the
-configured PostgreSQL database. Its default token decoder rejects requests to
-all five task and change routes. Integration tests use injected principals
-and synthetic data in a disposable PostgreSQL container. [Task API contract](docs/API-CONTRACT.md)
+configured PostgreSQL database. Enable authentication to try **Account → Sign in
+with GitHub** from the desktop. The default decoder rejects all task and change
+requests. Integration tests use signed Daymark tokens and synthetic data in
+disposable PostgreSQL. [Sign-in and configuration](docs/AUTH-CONTRACT.md) · [Task API contract](docs/API-CONTRACT.md)
 
 ## Tests
 

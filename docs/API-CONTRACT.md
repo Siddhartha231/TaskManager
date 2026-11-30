@@ -6,7 +6,7 @@ The desktop and web clients use the same task API under `/api/v1`. This is the P
 
 ## Endpoints and authentication
 
-Every endpoint requires `Authorization: Bearer <Daymark access token>`. The server derives ownership from the authenticated account and scopes every task lookup, receipt, and feed read to that account. A task UUID identifies a task within that account. Knowledge of a UUID grants no access.
+Every task and change endpoint requires `Authorization: Bearer <Daymark access token>` from [Daymark sign-in](AUTH-CONTRACT.md). The server derives ownership from the authenticated account and scopes every task lookup, receipt, and feed read to that account. A task UUID identifies a task within that account. Knowledge of a UUID grants no access.
 
 | Method and path relative to `/api/v1` | Success | Behavior |
 | --- | --- | --- |
@@ -183,7 +183,7 @@ Errors return a JSON object with a stable `code` and a human-readable `message`.
 | --- | --- |
 | `daymark-core` | `Task`, `Priority`, `Recurrence`, `QuickAddParser`, `IcsExporter`, and validation extracted from `TaskService`. Keep shared rules independent of JavaFX, Spring, HTTP, and JDBC. Map desktop integer keys locally. |
 | `daymark-desktop` | `DaymarkApplication`, `DaymarkLauncher`, `TaskBrowser`, `TaskEditor`, `Theme`, `DatabaseManager`, `SQLiteTaskRepository`, and `CsvTasks`. Initially keep the existing [integer-keyed repository interface](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java) and desktop service orchestration here, including session-local Undo. |
-| `daymark-server` | Spring Boot 4.2.0 on Java 21. PostgreSQL stores tasks, account counters, change events, and receipts under Flyway migrations. Tests exercise the five routes using injected principals and real PostgreSQL. |
+| `daymark-server` | Spring Boot 4.2.0 on Java 21. PostgreSQL stores accounts, tasks, account counters, change events, and receipts under Flyway migrations. Real PostgreSQL tests cover the five data routes with both signed Daymark tokens and injected test principals. |
 
 The wire choices above resolve the endpoint, pagination, and error-shape questions in the synchronization contract. The durable change cursor supersedes an earlier timestamp-based pull design. A transaction stamped earlier can commit after a client has advanced past that timestamp. Holding the account counter lock through commit prevents that gap.
 
@@ -207,7 +207,7 @@ The parent and successor share one event and version. A tombstoned successor sti
 
 ## Unresolved questions
 
-1. **Authentication delivery.** Phase 1 tests can inject authenticated principals. A user-facing deployment requires a real issuer and verifier for Daymark tokens.
+1. **Restricted staging.** Deployment requires verified GitHub sign-in and the ingress and release gates in the [authentication contract](AUTH-CONTRACT.md).
 2. **Linking and recovery.** Require explicit account linking before first upload. Duplicate-resolution UI for independently migrated legacy databases, log compaction, and recovery after a server restore need separate designs. Preserve pending operations on cursor rejection.
 
 ## Acceptance tests for implementation
@@ -225,7 +225,7 @@ Use two synthetic accounts and two clients, temporary SQLite fixtures, and real 
 
 ## Implementation handoff
 
-- **Implemented.** All five endpoints use account-scoped PostgreSQL persistence under Flyway migrations. Tests use injected JWT principals with lowercase canonical account UUID subjects. The server binds to loopback and its default decoder rejects credentials. A configured signing key ring keeps browse and change cursors valid across restarts.
+- **Implemented.** All five endpoints use account-scoped PostgreSQL persistence under Flyway migrations. The server binds to loopback. When enabled, GitHub device sign-in issues Daymark JWTs with canonical account UUID subjects. The default decoder rejects credentials. A separate signing key ring keeps browse and change cursors valid across restarts.
 - **Services.** [TaskQueryService](../daymark-server/src/main/java/com/daymark/server/TaskQueryService.java) and [ChangeQueryService](../daymark-server/src/main/java/com/daymark/server/ChangeQueryService.java) validate pagination and query repositories using the account UUID resolved by the controller. [TaskMutationService](../daymark-server/src/main/java/com/daymark/server/TaskMutationService.java) coordinates writes and receipt replay. Direct service tests check pagination and repository interaction order. PostgreSQL integration tests verify transactions.
-- **Next step.** Connect production token verification and build the client outboxes and pull processing described by the [synchronization contract](SYNC-CONTRACT.md).
+- **Next step.** Qualify restricted staging and build the client outboxes and pull processing described by the [synchronization contract](SYNC-CONTRACT.md).
 - **Source boundaries.** The [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java) and [task validation](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java) live in core. [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java), desktop Undo, the integer-keyed [TaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java), and [SQLiteTaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) live in desktop.

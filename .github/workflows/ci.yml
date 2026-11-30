@@ -119,6 +119,17 @@ jobs:
           $msi = '"' + $packages[0].FullName + '"'
           $process = Start-Process msiexec.exe -WindowStyle Hidden -ArgumentList @('/i', $msi, '/qn', '/norestart') -Wait -PassThru
           if ($process.ExitCode -notin @(0, 3010)) { throw "MSI installation failed with exit code $($process.ExitCode)" }
+      - name: Verify packaged runtime modules
+        shell: pwsh
+        run: |
+          $release = Join-Path $env:ProgramFiles 'Daymark\runtime\release'
+          if (-not (Test-Path -LiteralPath $release)) { throw "Runtime release file not found: $release" }
+          $modulesLine = Get-Content -LiteralPath $release | Where-Object { $_ -match '^MODULES="(.*)"$' } | Select-Object -First 1
+          if (-not $modulesLine) { throw "MODULES line missing in $release" }
+          $modules = ($modulesLine -replace '^MODULES="(.*)"$', '$1') -split '\s+'
+          foreach ($module in @('java.net.http', 'jdk.crypto.ec', 'java.desktop', 'java.sql', 'jdk.crypto.cryptoki')) {
+            if ($modules -notcontains $module) { throw "Missing runtime module: $module" }
+          }
       - name: Smoke-test installed application
         shell: pwsh
         run: |
