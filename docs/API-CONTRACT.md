@@ -33,6 +33,8 @@ POST and PUT accept JSON objects with `Content-Type: application/json`. Reject u
 | `recurrence` | `NONE`, `DAILY`, `WEEKLY`, or `MONTHLY`. Missing or null defaults to `NONE`. | Required enum value. |
 | `done` | Optional JSON boolean. Defaults to false. | Required boolean. |
 
+The `due_date` range applies to writes, and the server returns legacy dates outside it as stored without changing them on reads or deletes.
+
 The server assigns `updated_at` and, on deletion, `deleted_at` as UTC instants. The account change number supplies the task version. Version values travel as decimal strings so a browser can compare them as integers without losing precision. A client must never derive a cursor from a version or timestamp.
 
 ## Response schemas
