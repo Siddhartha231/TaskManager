@@ -28,7 +28,7 @@ POST and PUT accept JSON objects with `Content-Type: application/json`. Reject u
 | `created_at` | Required ISO local date-time without an offset. Preserve offline or migrated creation history. | Immutable. Omit from body. |
 | `title` | Required string. Apply Java `String.trim()`, then require 1–100 UTF-16 code units. | Same. |
 | `description` | Optional string or null. Trim, storing null for blank or absent text. | Required key. Null clears it. |
-| `due_date` | Optional real calendar date in `YYYY-MM-DD` form or null. Defaults to null. | Required key. Null clears it. |
+| `due_date` | Optional real calendar date in `YYYY-MM-DD` form from `0001-01-01` through `9999-12-31` inclusive, or null. Defaults to null. A real date outside that range returns 422 with field code `out_of_range`. | Required key. Null clears it. Same range. |
 | `priority` | `LOW`, `MEDIUM`, or `HIGH`. Missing or null defaults to `MEDIUM`. | Required enum value. |
 | `recurrence` | `NONE`, `DAILY`, `WEEKLY`, or `MONTHLY`. Missing or null defaults to `NONE`. | Required enum value. |
 | `done` | Optional JSON boolean. Defaults to false. | Required boolean. |
@@ -201,7 +201,7 @@ Use [RFC 9562 UUIDv5](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.5) w
 | Parent | 16e7a8dd-2166-4c2f-b2f4-dcb8060e6908 |
 | Successor | 27c52644-98bc-5bcd-941c-6da63e68750a |
 
-The parent and successor share one event and version. A tombstoned successor still counts as the one successor for that parent. If an unrelated task already uses the derived UUID in this account, the completion rolls back and returns the applicable task conflict, task_exists or task_deleted.
+The parent and successor share one event and version. A tombstoned successor still counts as the one successor for that parent. If an unrelated task already uses the derived UUID in this account, the completion rolls back and returns the applicable task conflict, task_exists or task_deleted. If the successor's due date would fall outside `0001-01-01` through `9999-12-31`, the whole completion rolls back, including the parent edit, event, receipt, and account version, and returns 422 `validation_failed` with a `due_date` field error coded `out_of_range`.
 
 ## Unresolved questions
 

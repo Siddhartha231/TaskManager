@@ -21,6 +21,12 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
             Set.of("title", "description", "due_date", "priority", "recurrence", "done");
     private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     private static final Pattern DATE_TEXT = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
+    static final LocalDate MIN_DUE_DATE = LocalDate.of(1, 1, 1);
+    static final LocalDate MAX_DUE_DATE = LocalDate.of(9999, 12, 31);
+
+    static boolean supportedDueDate(LocalDate date) {
+        return !date.isBefore(MIN_DUE_DATE) && !date.isAfter(MAX_DUE_DATE);
+    }
 
     static UUID uuid(String value) {
         return value != null && UUID_TEXT.matcher(value).matches() ? UUID.fromString(value) : null;
@@ -136,15 +142,23 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
             if (raw == null) {
                 return null;
             }
+            LocalDate date = null;
             try {
                 if (DATE_TEXT.matcher(raw).matches()) {
-                    return LocalDate.parse(raw);
+                    date = LocalDate.parse(raw);
                 }
             } catch (DateTimeParseException ignored) {
                 // The error is the same for invalid syntax and invalid dates.
             }
-            error("due_date", "invalid_date", "Use a real calendar date in YYYY-MM-DD form.");
-            return null;
+            if (date == null) {
+                error("due_date", "invalid_date", "Use a real calendar date in YYYY-MM-DD form.");
+                return null;
+            }
+            if (!supportedDueDate(date)) {
+                error("due_date", "out_of_range", "Use a date from 0001-01-01 through 9999-12-31.");
+                return null;
+            }
+            return date;
         }
 
         <E extends Enum<E>> E enumValue(String name, Class<E> type, E defaultValue) {
