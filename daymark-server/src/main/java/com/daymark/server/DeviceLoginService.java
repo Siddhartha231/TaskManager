@@ -31,6 +31,7 @@ final class DeviceLoginService {
     private static final int MAX_PENDING = 100;
     private static final int MAX_TRACKED = 180;
     private static final int MAX_UPSTREAM = 10;
+    private static final int MAX_ACCOUNT_RESOLUTIONS = 4;
     private static final int MAX_SOURCES = 256;
     private static final int STARTS_PER_SOURCE = 3;
     private static final int STARTS_GLOBAL = 20;
@@ -50,6 +51,7 @@ final class DeviceLoginService {
     private int globalStarts;
     private int startsInFlight;
     private int upstreamInFlight;
+    private int accountResolutionsInFlight;
 
     DeviceLoginService(GitHubDeviceClient github, AccountRepository accounts, DaymarkTokens tokens,
                        AuthSettings settings, Clock clock) {
@@ -127,19 +129,56 @@ final class DeviceLoginService {
             upstreamInFlight++;
         }
         try {
-            return pollUpstream(attempt, deviceCode);
+            return finishPoll(attempt, deviceCode);
         } finally {
             synchronized (this) {
                 attempt.polling = false;
-                upstreamInFlight--;
             }
         }
     }
 
-    private PollResponse pollUpstream(Attempt attempt, String deviceCode) {
-        GitHubDeviceClient.Poll result;
+    private PollResponse finishPoll(Attempt attempt, String deviceCode) {
+        GitHubDeviceClient.Identity identity;
         try {
-            result = github.poll(deviceCode);
+            var result = pollGitHub(attempt, deviceCode);
+            if (result instanceof GitHubDeviceClient.Pending waiting) {
+                synchronized (this) {
+                    Instant now = requirePending(attempt);
+                    if (waiting.increasedInterval() > 0) {
+                        attempt.interval = Math.max(waiting.increasedInterval(), attempt.interval + 5);
+                        attempt.nextPoll = now.plusSeconds(attempt.interval);
+                        throw throttled(attempt.interval);
+                    }
+                    return new Pending("pending", Math.max(1, secondsUntil(now, attempt.nextPoll)));
+                }
+            }
+            if (result instanceof GitHubDeviceClient.End upstreamEnd) {
+                synchronized (this) {
+                    Instant now = requirePending(attempt);
+                    End end = upstreamEnd == GitHubDeviceClient.End.DENIED ? End.DENIED : End.EXPIRED;
+                    attempt.finish(end, now);
+                    throw end.asError();
+                }
+            }
+            synchronized (this) {
+                requirePending(attempt);
+            }
+            try {
+                identity = github.identify((GitHubDeviceClient.Approved) result);
+            } catch (GitHubDeviceClient.TemporaryFailure | GitHubDeviceClient.Rejected failure) {
+                throw failAttempt(attempt);
+            }
+        } finally {
+            synchronized (this) {
+                upstreamInFlight--;
+            }
+        }
+        return finishSignIn(attempt, identity);
+    }
+
+    private GitHubDeviceClient.Poll pollGitHub(Attempt attempt, String deviceCode) {
+        try {
+            return github.poll(deviceCode);
         } catch (GitHubDeviceClient.TemporaryFailure failure) {
             synchronized (this) {
                 Instant now = requirePending(attempt);
@@ -149,51 +188,40 @@ final class DeviceLoginService {
         } catch (GitHubDeviceClient.Rejected failure) {
             throw failAttempt(attempt);
         }
+    }
 
-        if (result instanceof GitHubDeviceClient.Pending waiting) {
-            synchronized (this) {
-                Instant now = requirePending(attempt);
-                if (waiting.increasedInterval() > 0) {
-                    attempt.interval = Math.max(waiting.increasedInterval(), attempt.interval + 5);
-                    attempt.nextPoll = now.plusSeconds(attempt.interval);
-                    throw throttled(attempt.interval);
-                }
-                return new Pending("pending", Math.max(1, secondsUntil(now, attempt.nextPoll)));
-            }
-        }
-        if (result instanceof GitHubDeviceClient.End upstreamEnd) {
-            synchronized (this) {
-                Instant now = requirePending(attempt);
-                End end = upstreamEnd == GitHubDeviceClient.End.DENIED ? End.DENIED : End.EXPIRED;
-                attempt.finish(end, now);
-                throw end.asError();
-            }
-        }
-        synchronized (this) {
-            requirePending(attempt);
-        }
-        GitHubDeviceClient.Identity identity;
-        try {
-            identity = github.identify((GitHubDeviceClient.Approved) result);
-        } catch (GitHubDeviceClient.TemporaryFailure | GitHubDeviceClient.Rejected failure) {
-            throw failAttempt(attempt);
-        }
+    private SignedIn finishSignIn(Attempt attempt, GitHubDeviceClient.Identity identity) {
+        UUID account;
         synchronized (this) {
             Instant now = requirePending(attempt);
             if (!settings.permits(identity.id())) {
                 attempt.finish(End.DENIED, now);
                 throw new Failure(HttpStatus.FORBIDDEN, "account_not_allowed", "This account cannot sign in here.", null);
             }
+            if (accountResolutionsInFlight >= MAX_ACCOUNT_RESOLUTIONS) {
+                // GitHub has redeemed the device code, so the caller needs to start a fresh sign-in.
+                throw failAttempt(attempt);
+            }
+            accountResolutionsInFlight++;
         }
         try {
-            UUID account = accounts.findOrCreate(identity.id());
+            account = accounts.findOrCreate(identity.id());
+        } catch (DataAccessException | TransactionException failure) {
+            LOG.warn("Daymark could not complete verified sign-in.");
+            throw failAttempt(attempt);
+        } finally {
+            synchronized (this) {
+                accountResolutionsInFlight--;
+            }
+        }
+        try {
             synchronized (this) {
                 requirePending(attempt);
                 String token = tokens.issue(account);
                 attempt.finish(End.CONSUMED, requirePending(attempt));
                 return new SignedIn(token, "Bearer", DaymarkTokens.LIFETIME.toSeconds(), new Account(account, identity.login()));
             }
-        } catch (DataAccessException | TransactionException | JwtEncodingException failure) {
+        } catch (JwtEncodingException failure) {
             LOG.warn("Daymark could not complete verified sign-in.");
             throw failAttempt(attempt);
         }

@@ -3,15 +3,26 @@ package com.daymark.server;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
+import org.springframework.http.HttpStatus;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -57,6 +68,49 @@ class DeviceLoginServiceTest {
         verifyNoInteractions(tokens);
     }
 
+    @Test
+    void aFullAccountResolutionLimitRequiresAFreshSignIn() throws Exception {
+        UUID account = UUID.randomUUID();
+        var resolving = new CountDownLatch(4);
+        var release = new CountDownLatch(1);
+        when(accounts.findOrCreate(101)).thenAnswer(call -> {
+            resolving.countDown();
+            assertTrue(release.await(10, TimeUnit.SECONDS));
+            return account;
+        });
+        var sessions = new ArrayList<DeviceLoginService.Started>();
+        for (int i = 1; i <= 5; i++) {
+            sessions.add(login.start("127.0.0." + i));
+        }
+        now.updateAndGet(time -> time.plusSeconds(5));
+
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var inFlight = new ArrayList<Future<DeviceLoginService.PollResponse>>();
+            try {
+                for (var session : sessions.subList(0, 4)) {
+                    inFlight.add(executor.submit(() -> poll(session)));
+                }
+                assertTrue(resolving.await(10, TimeUnit.SECONDS));
+                assertEquals(0, ReflectionTestUtils.getField(login, "upstreamInFlight"));
+                assertEquals(4, ReflectionTestUtils.getField(login, "accountResolutionsInFlight"));
+                var rejected = sessions.get(4);
+                var failure = executor.submit(() -> assertThrows(DeviceLoginService.Failure.class,
+                        () -> poll(rejected))).get(5, TimeUnit.SECONDS);
+                assertEquals(HttpStatus.BAD_GATEWAY, failure.status);
+                assertEquals("restart_required", failure.error.code());
+                assertEquals("login_failed", pollFailure(rejected));
+                verify(accounts, times(4)).findOrCreate(101);
+                verifyNoInteractions(tokens);
+            } finally {
+                release.countDown();
+            }
+            for (var future : inFlight) {
+                var signedIn = assertInstanceOf(DeviceLoginService.SignedIn.class, future.get(5, TimeUnit.SECONDS));
+                assertEquals(account, signedIn.account().id());
+            }
+        }
+    }
+
     private DeviceLoginService.Started startAndAdvance() {
         var session = login.start(SOURCE);
         now.updateAndGet(time -> time.plusSeconds(5));
@@ -64,7 +118,10 @@ class DeviceLoginServiceTest {
     }
 
     private String pollFailure(DeviceLoginService.Started session) {
-        return assertThrows(DeviceLoginService.Failure.class,
-                () -> login.poll(SOURCE, session.sessionId().toString(), session.sessionSecret())).error.code();
+        return assertThrows(DeviceLoginService.Failure.class, () -> poll(session)).error.code();
+    }
+
+    private DeviceLoginService.PollResponse poll(DeviceLoginService.Started session) {
+        return login.poll(SOURCE, session.sessionId().toString(), session.sessionSecret());
     }
 }

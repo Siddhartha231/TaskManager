@@ -134,7 +134,8 @@ class PostgresPersistenceIT {
                 assertArrayEquals(body, rows.getBytes(2));
             }
         }
-        var accounts = new AccountRepository(JdbcClient.create(dataSource()));
+        var source = dataSource();
+        var accounts = new AccountRepository(JdbcClient.create(source), new DataSourceTransactionManager(source));
         UUID signedIn = accounts.findOrCreate(1234567);
         assertNotEquals(legacy, signedIn);
         assertEquals(1L, count("SELECT count(*) FROM accounts WHERE account_id = '" + legacy + "' AND github_user_id IS NULL"));
@@ -144,7 +145,8 @@ class PostgresPersistenceIT {
     @Test
     void concurrentFirstSigninConvergesAndRejectsInvalidGithubIds() throws Exception {
         flyway().migrate();
-        var accounts = new AccountRepository(JdbcClient.create(dataSource()));
+        var source = dataSource();
+        var accounts = new AccountRepository(JdbcClient.create(source), new DataSourceTransactionManager(source));
         assertThrows(IllegalArgumentException.class, () -> accounts.findOrCreate(0));
         assertThrows(IllegalArgumentException.class, () -> accounts.findOrCreate(-1));
         var pool = java.util.concurrent.Executors.newFixedThreadPool(8);
