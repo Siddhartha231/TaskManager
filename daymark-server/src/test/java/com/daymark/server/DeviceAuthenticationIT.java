@@ -1,7 +1,20 @@
 package com.daymark.server;
 
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JOSEObjectType;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.JWSSigner;
+import com.nimbusds.jose.PlainHeader;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.PlainJWT;
+import com.nimbusds.jwt.SignedJWT;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -20,11 +33,18 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.security.KeyPair;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Date;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -39,9 +59,14 @@ class DeviceAuthenticationIT {
     private static final String TASKS = "/api/v1/tasks";
     private static final String CHANGES = "/api/v1/changes";
     private static final String SESSIONS = DeviceLoginController.SESSIONS;
+    private static final String ISSUER = "http://127.0.0.1:8080";
+    private static final String KEY_ID = "local";
+    private static final String TOKEN_TEST_SUBJECT = "c165687a-b7c8-4212-baf1-bed585a635ec";
+    private static final String UNAUTHORIZED = "{\"code\":\"unauthorized\",\"message\":\"Authentication required.\"}";
     private static final String DEVICE_CODE = "1234567890123456789012345678901234567890";
     private static final GitHubDeviceClient.Approved APPROVED = new GitHubDeviceClient.Approved("synthetic_github_token");
     private static final KeyPair KEYS = DaymarkTokensTest.rsaKeys();
+    private static final KeyPair UNTRUSTED_KEYS = DaymarkTokensTest.rsaKeys();
     private static final HttpClient HTTP = HttpClient.newHttpClient();
 
     @LocalServerPort int port;
@@ -52,13 +77,18 @@ class DeviceAuthenticationIT {
     @DynamicPropertySource
     static void settings(DynamicPropertyRegistry properties) {
         PostgresHttpTestSupport.database(properties);
-        properties.add("daymark.auth.enabled", () -> true);
-        properties.add("daymark.auth.issuer", () -> "http://127.0.0.1:8080");
-        properties.add("daymark.auth.github-client-id", () -> "syntheticClientId");
-        properties.add("daymark.auth.active-key-id", () -> "local");
-        properties.add("daymark.auth.private-key", () -> DaymarkTokensTest.encoded(KEYS.getPrivate()));
-        properties.add("daymark.auth.public-keys.local", () -> DaymarkTokensTest.encoded(KEYS.getPublic()));
-        properties.add("daymark.auth.allowed-github-ids", () -> "101,202");
+        authSettings("101,202").forEach((key, value) -> properties.add(key, () -> value));
+    }
+
+    static Map<String, String> authSettings(String allowedGitHubIds) {
+        return Map.of(
+                "daymark.auth.enabled", "true",
+                "daymark.auth.issuer", ISSUER,
+                "daymark.auth.github-client-id", "syntheticClientId",
+                "daymark.auth.active-key-id", KEY_ID,
+                "daymark.auth.private-key", DaymarkTokensTest.encoded(KEYS.getPrivate()),
+                "daymark.auth.public-keys." + KEY_ID, DaymarkTokensTest.encoded(KEYS.getPublic()),
+                "daymark.auth.allowed-github-ids", allowedGitHubIds);
     }
 
     @BeforeEach
@@ -190,6 +220,102 @@ class DeviceAuthenticationIT {
         assertEquals("account_not_allowed", code(forbidden));
         assertFalse(forbidden.body().contains("unenrolled"));
         assertEquals("login_denied", code(expect(send("POST", session.path + "/poll", session.proof, null, null), 410)));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @EnumSource(InvalidToken.class)
+    void rejectsInvalidTokensOnEveryProtectedRouteWithoutCommittingWrites(InvalidToken invalid) throws Exception {
+        var database = PostgresHttpTestSupport.POSTGRES;
+        try (var reader = DriverManager.getConnection(database.getJdbcUrl(), database.getUsername(), database.getPassword())) {
+            try (var insert = reader.prepareStatement("INSERT INTO accounts (account_id) VALUES (?) ON CONFLICT DO NOTHING")) {
+                insert.setObject(1, UUID.fromString(TOKEN_TEST_SUBJECT));
+                insert.executeUpdate();
+            }
+
+            UUID existingTask = UUID.randomUUID();
+            Instant now = clock.instant();
+            String valid = signedToken(validClaims(now).build(), JWSAlgorithm.RS256, KEY_ID, new RSASSASigner(KEYS.getPrivate()));
+            // The valid token is the control and supplies a real target for the rejected update and delete.
+            expect(send("POST", TASKS, "Bearer " + valid, UUID.randomUUID(),
+                    PostgresHttpTestSupport.createBody(existingTask, "Original task")), 201);
+            long[] before = committedTotals(reader);
+
+            String bearer = "Bearer " + invalidToken(invalid, now);
+            String taskPath = TASKS + "/" + existingTask;
+            assertAll(
+                    () -> assertUnauthorized(send("GET", TASKS, bearer, null, null)),
+                    () -> assertUnauthorized(send("POST", TASKS, bearer, UUID.randomUUID(),
+                            PostgresHttpTestSupport.createBody(UUID.randomUUID(), "Must not be created"))),
+                    () -> assertUnauthorized(send("PUT", taskPath, bearer, UUID.randomUUID(),
+                            PostgresHttpTestSupport.updateBody("Must not be updated", false, "NONE"))),
+                    () -> assertUnauthorized(send("DELETE", taskPath, bearer, UUID.randomUUID(), null)),
+                    () -> assertUnauthorized(send("GET", CHANGES, bearer, null, null)),
+                    () -> assertArrayEquals(before, committedTotals(reader), "committed tasks, change events and receipts"));
+        }
+    }
+
+    private static void assertUnauthorized(HttpResponse<String> response) {
+        assertAll(response.request().method() + " " + response.request().uri().getPath(),
+                () -> assertEquals(401, response.statusCode()),
+                () -> assertEquals(UNAUTHORIZED, response.body()),
+                () -> assertEquals(List.of("Bearer"), response.headers().allValues("WWW-Authenticate")));
+    }
+
+    private static long[] committedTotals(Connection reader) throws SQLException {
+        try (var query = reader.createStatement();
+             var rows = query.executeQuery("""
+                     SELECT (SELECT count(*) FROM tasks), (SELECT count(*) FROM change_events),
+                            (SELECT count(*) FROM operation_receipts)
+                     """)) {
+            assertTrue(rows.next());
+            return new long[] {rows.getLong(1), rows.getLong(2), rows.getLong(3)};
+        }
+    }
+
+    private static JWTClaimsSet.Builder validClaims(Instant now) {
+        return new JWTClaimsSet.Builder().issuer(ISSUER).audience(ISSUER + "/api/v1").subject(TOKEN_TEST_SUBJECT)
+                .issueTime(Date.from(now)).notBeforeTime(Date.from(now)).expirationTime(Date.from(now.plusSeconds(900)));
+    }
+
+    private static String invalidToken(InvalidToken invalid, Instant now) throws JOSEException {
+        var claims = validClaims(now);
+        switch (invalid) {
+            case WRONG_ISSUER -> claims.issuer("https://other.example");
+            case WRONG_AUDIENCE -> claims.audience(ISSUER + "/different-api");
+            case EXPIRED -> claims.issueTime(Date.from(now.minusSeconds(900))).notBeforeTime(Date.from(now.minusSeconds(900)))
+                    .expirationTime(Date.from(now.minusSeconds(31)));
+            case NOT_YET_VALID -> claims.notBeforeTime(Date.from(now.plusSeconds(31)));
+            case MISSING_EXPIRATION -> claims.expirationTime(null);
+            case MISSING_ISSUED_AT -> claims.issueTime(null);
+            case UPPERCASE_SUBJECT -> claims.subject(TOKEN_TEST_SUBJECT.toUpperCase(Locale.ROOT));
+            case NON_UUID_SUBJECT -> claims.subject("octocat");
+            case MISSING_SUBJECT -> claims.subject(null);
+            case UNKNOWN_KEY_ID, UNTRUSTED_SIGNATURE, UNSIGNED, HMAC_WITH_RSA_PUBLIC_KEY -> { }
+        }
+        JWTClaimsSet payload = claims.build();
+        return switch (invalid) {
+            case UNSIGNED -> new PlainJWT(new PlainHeader.Builder().type(JOSEObjectType.JWT)
+                    .customParam("kid", KEY_ID).build(), payload).serialize();
+            case HMAC_WITH_RSA_PUBLIC_KEY -> signedToken(payload, JWSAlgorithm.HS256, KEY_ID,
+                    new MACSigner(KEYS.getPublic().getEncoded()));
+            case UNKNOWN_KEY_ID -> signedToken(payload, JWSAlgorithm.RS256, "unknown", new RSASSASigner(KEYS.getPrivate()));
+            case UNTRUSTED_SIGNATURE -> signedToken(payload, JWSAlgorithm.RS256, KEY_ID,
+                    new RSASSASigner(UNTRUSTED_KEYS.getPrivate()));
+            default -> signedToken(payload, JWSAlgorithm.RS256, KEY_ID, new RSASSASigner(KEYS.getPrivate()));
+        };
+    }
+
+    private static String signedToken(JWTClaimsSet payload, JWSAlgorithm algorithm, String keyId, JWSSigner signer)
+            throws JOSEException {
+        var token = new SignedJWT(new JWSHeader.Builder(algorithm).type(JOSEObjectType.JWT).keyID(keyId).build(), payload);
+        token.sign(signer);
+        return token.serialize();
+    }
+
+    private enum InvalidToken {
+        WRONG_ISSUER, WRONG_AUDIENCE, EXPIRED, NOT_YET_VALID, MISSING_EXPIRATION, MISSING_ISSUED_AT,
+        UNKNOWN_KEY_ID, UNTRUSTED_SIGNATURE, UNSIGNED, HMAC_WITH_RSA_PUBLIC_KEY,
+        UPPERCASE_SUBJECT, NON_UUID_SUBJECT, MISSING_SUBJECT
     }
 
     private Login login() throws Exception {
