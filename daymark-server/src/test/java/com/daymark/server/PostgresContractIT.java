@@ -3,6 +3,8 @@ package com.daymark.server;
 import com.jayway.jsonpath.JsonPath;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -75,7 +77,7 @@ class PostgresContractIT {
         @Bean
         @Primary
         Clock fixedClock() {
-            return Clock.fixed(Instant.parse("2026-12-01T00:30:00Z"), ZoneOffset.UTC);
+            return Clock.fixed(Instant.parse("2026-12-01T00:30:00.123456789Z"), ZoneOffset.ofHours(-8));
         }
     }
 
@@ -240,6 +242,76 @@ class PostgresContractIT {
     }
 
     @Autowired javax.sql.DataSource dataSource;
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0001-01-01", "9999-12-31", "2028-02-29"})
+    void dueDatesRoundTripThroughCreateListUpdateAndDelete(String dueDate) throws Exception {
+        UUID account = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        String request = createBody(task, "calendar date")
+                .replace("}", ",\"due_date\":\"" + dueDate + "\"}");
+        MvcResult created = create(account, UUID.randomUUID(), request);
+        assertEquals(201, created.getResponse().getStatus(), body(created));
+        assertEquals(dueDate, JsonPath.read(body(created), "$.due_date"));
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].due_date").value(dueDate));
+
+        String edit = updateBody("updated", false, "NONE").replace("2028-02-29", dueDate);
+        MvcResult updated = update(account, task, UUID.randomUUID(), edit);
+        assertEquals(200, updated.getResponse().getStatus(), body(updated));
+        assertEquals(dueDate, JsonPath.read(body(updated), "$.due_date"));
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].title").value("updated"))
+                .andExpect(jsonPath("$.items[0].due_date").value(dueDate));
+
+        MvcResult deleted = deleteTask(account, task, UUID.randomUUID());
+        assertEquals(200, deleted.getResponse().getStatus(), body(deleted));
+        assertEquals(task.toString(), JsonPath.read(body(deleted), "$.id"));
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(0));
+    }
+
+    @Test
+    void readsAndDeletesAnExistingYearZeroLeapDayWithoutRewritingIt() throws Exception {
+        UUID account = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        String creationTime = "0000-02-29T09:00:00.123456789";
+        String request = createBody(task, "legacy date").replace("2026-02-28T09:00:00", creationTime);
+        assertEquals(201, create(account, UUID.randomUUID(), request).getResponse().getStatus());
+
+        try (var connection = dataSource.getConnection();
+             var statement = connection.prepareStatement("""
+                     UPDATE tasks SET due_date = DATE '0001-02-29 BC' WHERE account_id = ? AND task_id = ?
+                     """)) {
+            statement.setObject(1, account);
+            statement.setObject(2, task);
+            assertEquals(1, statement.executeUpdate());
+        }
+
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].due_date").value("0000-02-29"))
+                .andExpect(jsonPath("$.items[0].created_at").value(creationTime));
+        assertEquals(200, deleteTask(account, task, UUID.randomUUID()).getResponse().getStatus());
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(0));
+        try (var connection = dataSource.getConnection();
+             var statement = connection.prepareStatement("""
+                     SELECT due_date = DATE '0001-02-29 BC' AS preserved FROM tasks
+                     WHERE account_id = ? AND task_id = ? AND deleted_at IS NOT NULL
+                     """)) {
+            statement.setObject(1, account);
+            statement.setObject(2, task);
+            try (var rows = statement.executeQuery()) {
+                assertTrue(rows.next());
+                assertTrue(rows.getBoolean("preserved"));
+            }
+        }
+    }
 
     @Test
     void simultaneousNormalizedRetryStoresExactlyOneOperation() throws Exception {
@@ -837,7 +909,8 @@ class PostgresContractIT {
         List<?> importChanges = JsonPath.read(feed, "$.events[0].changes");
         assertEquals(1, importChanges.size());
         assertEquals("2026-12-02", JsonPath.read(feed, "$.events[2].changes[1].task.due_date"));
-        assertEquals("2026-12-01T00:30:00Z", JsonPath.read(feed, "$.events[2].changes[1].task.updated_at"));
+        assertEquals("2026-12-01T00:30:00.123456Z", JsonPath.read(feed, "$.events[2].changes[1].task.updated_at"));
+        assertEquals("2026-12-01T00:30:00.123456", JsonPath.read(feed, "$.events[2].changes[1].task.created_at"));
     }
 
     @Test
