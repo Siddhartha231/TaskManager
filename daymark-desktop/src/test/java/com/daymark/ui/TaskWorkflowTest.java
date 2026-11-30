@@ -43,6 +43,7 @@ import java.nio.file.Path;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.temporal.TemporalAdjusters;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -310,11 +311,13 @@ class TaskWorkflowTest {
         assertEquals(2, table.getItems().size());
 
         // exactly one cell is flagged: the legacy row's Due Date, showing the stored year as 0000
-        List<TableCell<?, ?>> flagged = robot.from(table).lookup(".table-cell").queryAll().stream()
-                .filter(TableCell.class::isInstance)
-                .map(node -> (TableCell<?, ?>) node)
-                .filter(cell -> cell.getTooltip() != null)
-                .toList();
+        WaitForAsyncUtils.waitForFxEvents();
+        List<TableCell<?, ?>> flagged = new ArrayList<>();
+        for (Node cellNode : robot.from(table).lookup(".table-cell").queryAll()) {
+            if (cellNode instanceof TableCell<?, ?> cell && cell.getTooltip() != null) {
+                flagged.add(cell);
+            }
+        }
         assertEquals(1, flagged.size());
         assertEquals("02/29/0000 \u26a0", flagged.get(0).getText());
         assertTrue(flagged.get(0).getTooltip().getText().contains(TaskValidation.DUE_DATE_RANGE));
