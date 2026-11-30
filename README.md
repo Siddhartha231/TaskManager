@@ -214,6 +214,33 @@ signing in. Task and change requests still require a Daymark bearer token. Use t
 desktop client for GitHub device sign-in, which has its own session proof and
 rejects browser-origin requests.
 
+### Server error monitoring
+
+Monitoring is off by default. To enable it, set `DAYMARK_MONITORING_ENABLED=true`,
+`SENTRY_DSN` to the project's HTTPS ingest DSN, `SENTRY_ENVIRONMENT` to the
+deployment environment, and `SENTRY_RELEASE` to the deployed build identifier
+(for example, `daymark@<git-sha>`). Supply these through the host's configuration.
+Use a separate staging project and keep credentials in the host's secret settings.
+The server sends exception types and Daymark stack locations. It drops exception
+messages, request and user data, database query data, attachments, and breadcrumbs.
+Expected client and device sign-in errors are filtered. Maven's unit and integration
+test processes disable outbound monitoring even if they inherit deployment settings.
+
+After owner approval, verify a deployed staging build by running this command once
+in a one-off process on the staging host using the deployed JAR and the staging
+configuration. The command requires the `staging` environment and starts no web
+listener or database connection.
+
+```sh
+java -jar daymark-server/target/daymark-server-1.0.1.jar --verify-sentry
+```
+
+Look up the printed event ID in the staging Sentry project. Confirm that `environment`
+is `staging`, `release` matches the build, the `failure_source` tag is
+`STAGING_VERIFICATION`, and the event has no request, user, breadcrumbs or attachments.
+The printed ID identifies the queued event. Confirm receipt in Sentry before recording
+the ID or issue link in the verification report.
+
 ## Tests
 
 ```

@@ -39,8 +39,8 @@ class DeviceLoginConfiguration {
 
     @Bean
     DeviceLoginService deviceLoginService(GitHubDeviceClient github, AccountRepository accounts, DaymarkTokens tokens,
-                                          AuthSettings settings, Clock clock) {
-        return new DeviceLoginService(github, accounts, tokens, settings, clock);
+                                          AuthSettings settings, Clock clock, SentryErrorReporter reporter) {
+        return new DeviceLoginService(github, accounts, tokens, settings, clock, reporter);
     }
 
     @Bean

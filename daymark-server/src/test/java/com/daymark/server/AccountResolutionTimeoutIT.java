@@ -18,6 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -41,7 +42,8 @@ class AccountResolutionTimeoutIT extends PostgresHttpTestSupport {
         var settings = mock(AuthSettings.class);
         when(settings.permits(GITHUB_ID)).thenReturn(true);
         var tokens = mock(DaymarkTokens.class);
-        var login = new DeviceLoginService(github, accounts, tokens, settings, clock);
+        var reporter = mock(SentryErrorReporter.class);
+        var login = new DeviceLoginService(github, accounts, tokens, settings, clock, reporter);
         UUID committedId = UUID.randomUUID();
         var executor = Executors.newSingleThreadExecutor(Thread.ofVirtual().factory());
 
@@ -70,6 +72,8 @@ class AccountResolutionTimeoutIT extends PostgresHttpTestSupport {
                     assertEquals(0, ReflectionTestUtils.getField(login, "upstreamInFlight"));
                     assertEquals(0, ReflectionTestUtils.getField(login, "accountResolutionsInFlight"));
                     verifyNoInteractions(tokens);
+                    verify(reporter).report(org.mockito.ArgumentMatchers.isA(DataAccessException.class),
+                            org.mockito.ArgumentMatchers.eq(SentryErrorReporter.Source.SIGN_IN_STORAGE));
 
                     blocker.commit();
                 } finally {

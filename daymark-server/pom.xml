@@ -12,6 +12,7 @@
     <properties>
         <spring-boot.version>4.2.0</spring-boot.version>
         <springdoc.version>3.2.1</springdoc.version>
+        <sentry.version>8.66.0</sentry.version>
     </properties>
     <dependencyManagement>
         <dependencies>
@@ -72,6 +73,11 @@
             <version>${springdoc.version}</version>
         </dependency>
         <dependency>
+            <groupId>io.sentry</groupId>
+            <artifactId>sentry</artifactId>
+            <version>${sentry.version}</version>
+        </dependency>
+        <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc-test</artifactId>
             <scope>test</scope>
@@ -102,11 +108,23 @@
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <systemPropertyVariables>
+                        <daymark.test.disable-sentry>true</daymark.test.disable-sentry>
+                    </systemPropertyVariables>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
                 <version>3.2.5</version>
                 <configuration>
                     <classesDirectory>${project.build.outputDirectory}</classesDirectory>
                     <failIfNoTests>true</failIfNoTests>
+                    <systemPropertyVariables>
+                        <daymark.test.disable-sentry>true</daymark.test.disable-sentry>
+                    </systemPropertyVariables>
                 </configuration>
                 <executions>
                     <execution>
