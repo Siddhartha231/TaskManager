@@ -216,30 +216,60 @@ rejects browser-origin requests.
 
 ### Server error monitoring
 
-Monitoring is off by default. To enable it, set `DAYMARK_MONITORING_ENABLED=true`,
-`SENTRY_DSN` to the project's HTTPS ingest DSN, `SENTRY_ENVIRONMENT` to the
-deployment environment, and `SENTRY_RELEASE` to the deployed build identifier
-(for example, `daymark@<git-sha>`). Supply these through the host's configuration.
-Use a separate staging project and keep credentials in the host's secret settings.
-The server sends exception types and Daymark stack locations. It drops exception
-messages, request and user data, database query data, attachments, and breadcrumbs.
-Expected client and device sign-in errors are filtered. Maven's unit and integration
-test processes disable outbound monitoring even if they inherit deployment settings.
+The server uses the Sentry Spring Boot 4 starter. Monitoring requires both
+`DAYMARK_MONITORING_ENABLED=true` and a nonempty HTTPS `SENTRY_DSN`. Set
+`SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` externally as well. Maven's unit and
+integration test processes disable outbound Sentry events even when those settings
+are present.
 
-After owner approval, verify a deployed staging build by running this command once
-in a one-off process on the staging host using the deployed JAR and the staging
-configuration. The command requires the `staging` environment and starts no web
-listener or database connection.
+The server sends exception types, Daymark stack locations, deployment identifiers,
+and a fixed source tag. Request and user data, exception messages, credentials,
+database queries, task contents, attachments, and breadcrumbs are dropped. Sentry
+logging, tracing, metrics, and profiling are disabled. Ordinary validation, invalid
+credentials, access denial, and expected device sign-in outcomes are filtered.
 
-```sh
-java -jar daymark-server/target/daymark-server-1.0.1.jar --verify-sentry
+#### Verify locally
+
+Use Java 21, Maven, and a disposable PostgreSQL instance. From the repository root,
+build the server and start PostgreSQL. The shell variables below are for this
+disposable instance.
+
+```bash
+mvn --batch-mode --no-transfer-progress -pl daymark-server -am package
+export SPRING_DATASOURCE_USERNAME=daymark_verify
+export SPRING_DATASOURCE_PASSWORD="$(openssl rand -hex 24)"
+db=$(docker run --rm -d -p 127.0.0.1::5432 \
+  -e POSTGRES_DB=daymark_verify \
+  -e "POSTGRES_USER=$SPRING_DATASOURCE_USERNAME" \
+  -e "POSTGRES_PASSWORD=$SPRING_DATASOURCE_PASSWORD" postgres:18.7)
+until docker exec "$db" pg_isready -h 127.0.0.1 -U "$SPRING_DATASOURCE_USERNAME"; do sleep 1; done
+export SPRING_DATASOURCE_URL="jdbc:postgresql://$(docker port "$db" 5432/tcp)/daymark_verify"
+cursor_key=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+export SPRING_APPLICATION_JSON="{\"daymark\":{\"cursors\":{\"active-key-id\":\"verify\",\"keys\":{\"verify\":\"$cursor_key\"}}}}"
 ```
 
-Look up the printed event ID in the staging Sentry project. Confirm that `environment`
-is `staging`, `release` matches the build, the `failure_source` tag is
-`STAGING_VERIFICATION`, and the event has no request, user, breadcrumbs or attachments.
-The printed ID identifies the queued event. Confirm receipt in Sentry before recording
-the ID or issue link in the verification report.
+Supply the `daymark-server` project's ingest DSN through your environment or enter
+it at the shell prompt below. Keep it outside the checkout.
+
+```bash
+read -rsp 'Sentry ingest DSN: ' SENTRY_DSN; printf '\n'
+export SENTRY_DSN
+export DAYMARK_MONITORING_ENABLED=true
+export SENTRY_ENVIRONMENT=local
+export SENTRY_RELEASE="daymark@$(git rev-parse HEAD)"
+java -jar daymark-server/target/daymark-server-1.0.1.jar \
+  --server.address=127.0.0.1 --server.port=0 --daymark.auth.enabled=false \
+  --daymark.auth.environment=local --daymark.ingress.trusted-hops=0 \
+  --daymark.monitoring.verify-local=true
+```
+
+The opt-in startup check runs once per process, after the loopback server starts.
+It logs `Sentry ingest accepted synthetic Daymark event` and the event ID only
+after the ingest endpoint returns HTTP 200. In Sentry, find that event and confirm
+`environment=local`, the build's release, `failure_source=LOCAL_VERIFICATION`,
+and the absence of request data, user data, breadcrumbs, and attachments. Stop the
+server and run `docker stop "$db"` when finished. Omit the verification flag for
+ordinary runs.
 
 ## Tests
 

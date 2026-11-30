@@ -1,5 +1,7 @@
 package com.daymark.server;
 
+import io.sentry.IScopes;
+import io.sentry.spring7.SentryExceptionResolver;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -9,7 +11,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.web.filter.OncePerRequestFilter;
-import org.springframework.web.servlet.HandlerExceptionResolver;
 import org.springframework.web.servlet.ModelAndView;
 
 import java.io.IOException;
@@ -21,8 +22,8 @@ class SentryWebConfiguration {
     // Observe the original exception before MVC's order-zero resolvers map it to an HTTP response.
     // Returning null preserves ApiExceptionHandler and all of Spring's existing error handling.
     @Bean
-    HandlerExceptionResolver sentryExceptionObserver(SentryErrorReporter reporter) {
-        return new ExceptionObserver(reporter);
+    SentryExceptionResolver sentryExceptionObserver(IScopes scopes, SentryErrorReporter reporter) {
+        return new ExceptionObserver(scopes, reporter);
     }
 
     @Bean
@@ -51,10 +52,12 @@ class SentryWebConfiguration {
         }
     }
 
-    private record ExceptionObserver(SentryErrorReporter reporter) implements HandlerExceptionResolver, Ordered {
-        @Override
-        public int getOrder() {
-            return -1;
+    private static final class ExceptionObserver extends SentryExceptionResolver {
+        private final SentryErrorReporter reporter;
+
+        private ExceptionObserver(IScopes scopes, SentryErrorReporter reporter) {
+            super(scopes, request -> null, -1);
+            this.reporter = reporter;
         }
 
         @Override

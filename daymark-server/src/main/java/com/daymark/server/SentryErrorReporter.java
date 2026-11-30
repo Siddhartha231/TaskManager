@@ -4,14 +4,17 @@ import io.sentry.Hint;
 import io.sentry.ISentryClient;
 import io.sentry.SentryEvent;
 import io.sentry.SentryLevel;
+import io.sentry.hints.SubmissionResult;
 import io.sentry.protocol.SentryException;
 import io.sentry.protocol.SentryId;
 import io.sentry.protocol.SentryStackFrame;
 import io.sentry.protocol.SentryStackTrace;
+import io.sentry.util.HintUtils;
 import jakarta.servlet.ServletException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.annotation.AnnotatedElementUtils;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.authentication.AuthenticationServiceException;
 import org.springframework.security.core.AuthenticationException;
@@ -29,9 +32,10 @@ import java.util.concurrent.CompletionException;
 final class SentryErrorReporter {
     private static final Logger LOG = LoggerFactory.getLogger(SentryErrorReporter.class);
     private static final String SOURCE_TAG = "failure_source";
+    private static final String CAPTURE_HINT = SentryErrorReporter.class.getName();
 
     enum Source {
-        HTTP, SIGN_IN_STORAGE, SIGN_IN_TOKEN, STAGING_VERIFICATION
+        HTTP, SIGN_IN_STORAGE, SIGN_IN_TOKEN, LOCAL_VERIFICATION
     }
 
     private final ISentryClient client;
@@ -45,6 +49,10 @@ final class SentryErrorReporter {
     }
 
     SentryId report(Throwable failure, Source source) {
+        return report(failure, source, null);
+    }
+
+    SentryId report(Throwable failure, Source source, SubmissionResult submission) {
         if (!enabled() || expected(failure)) {
             return SentryId.EMPTY_ID;
         }
@@ -52,11 +60,21 @@ final class SentryErrorReporter {
         event.setTag(SOURCE_TAG, source.name());
         try {
             // The isolated client has no ambient request scope, trace baggage or attachments.
-            return client.captureEvent(event);
+            return client.captureEvent(event, null, captureHint(submission));
         } catch (RuntimeException captureFailure) {
             LOG.warn("Could not queue a Daymark error for monitoring.");
             return SentryId.EMPTY_ID;
         }
+    }
+
+    static Hint captureHint(SubmissionResult submission) {
+        Hint hint = submission == null ? new Hint() : HintUtils.createWithTypeCheckHint(submission);
+        hint.set(CAPTURE_HINT, Boolean.TRUE);
+        return hint;
+    }
+
+    static boolean isDaymarkCapture(Hint hint) {
+        return Boolean.TRUE.equals(hint.get(CAPTURE_HINT));
     }
 
     void close() {
@@ -86,6 +104,7 @@ final class SentryErrorReporter {
         ResponseStatus status = AnnotatedElementUtils.findMergedAnnotation(failure.getClass(), ResponseStatus.class);
         return failure instanceof AuthenticationException || failure instanceof AccessDeniedException
                 || failure instanceof BadJwtException
+                || failure instanceof HttpMessageNotReadableException
                 || failure instanceof TaskQueryService.InvalidLimitException
                 || failure instanceof PageTokens.InvalidPageException
                 || failure instanceof ChangeQueryService.InvalidCursorException

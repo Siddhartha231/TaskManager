@@ -101,6 +101,10 @@ class SentryWebTest {
                         .header("Idempotency-Key", "00000000-0000-0000-0000-000000000002")
                         .contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isUnprocessableContent()).andExpect(jsonPath("$.code").value("validation_failed"));
+        mvc.perform(post(TASKS).with(jwt().jwt(token -> token.subject(ACCOUNT)))
+                        .header("Idempotency-Key", "00000000-0000-0000-0000-000000000002")
+                        .contentType(MediaType.APPLICATION_JSON))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("malformed_json"));
         mvc.perform(get("/api/v1/verify-sentry").with(jwt().jwt(token -> token.subject(ACCOUNT))))
                 .andExpect(status().isForbidden());
         verifyNoMoreInteractions(ignoreStubs(reporter));
