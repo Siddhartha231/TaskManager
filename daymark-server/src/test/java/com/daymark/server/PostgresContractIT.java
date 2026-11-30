@@ -4,6 +4,7 @@ import com.jayway.jsonpath.JsonPath;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
@@ -311,6 +312,91 @@ class PostgresContractIT {
                 assertTrue(rows.getBoolean("preserved"));
             }
         }
+    }
+
+    @Test
+    void readsAndDeletesTheEarliestFinitePostgresDueDateWithoutRewritingIt() throws Exception {
+        UUID account = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        String storedDate = "4714-11-24 BC";
+        createWithStoredDueDate(account, task, storedDate);
+
+        // ISO proleptic years count 1 BC as year zero, so 4714 BC is year -4713.
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].due_date").value("-4713-11-24"));
+        MvcResult deleted = deleteTask(account, task, UUID.randomUUID());
+        assertEquals(200, deleted.getResponse().getStatus(), body(deleted));
+        assertEquals(storedDate, tombstonedDueDate(account, task));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"infinity, +999999999-12-31", "-infinity, -999999999-01-01"})
+    void listsStoredInfiniteDueDatesIncludingAsLookahead(String storedDate, String wireDate) throws Exception {
+        UUID account = UUID.randomUUID();
+        UUID first = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        UUID second = UUID.fromString("00000000-0000-0000-0000-000000000002");
+        assertEquals(201, create(account, UUID.randomUUID(), createBody(first, "first")).getResponse().getStatus());
+        createWithStoredDueDate(account, second, storedDate);
+
+        String page = body(mvc.perform(get("/api/v1/tasks").with(account(account)).param("limit", "1"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].id").value(first.toString()))
+                .andExpect(jsonPath("$.next_page").isString()).andReturn());
+        String nextPage = JsonPath.read(page, "$.next_page");
+        mvc.perform(get("/api/v1/tasks").with(account(account)).param("limit", "1").param("page", nextPage))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].id").value(second.toString()))
+                .andExpect(jsonPath("$.items[0].due_date").value(wireDate));
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[1].due_date").value(wireDate));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"infinity", "-infinity"})
+    void replacesAStoredInfiniteDueDateOnPut(String storedDate) throws Exception {
+        UUID account = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        createWithStoredDueDate(account, task, storedDate);
+
+        MvcResult updated = update(account, task, UUID.randomUUID(), updateBody("updated", false, "NONE"));
+        assertEquals(200, updated.getResponse().getStatus(), body(updated));
+        assertEquals("2028-02-29", JsonPath.read(body(updated), "$.due_date"));
+        // The response is built from the request, so also prove PostgreSQL stored the replacement.
+        assertEquals(1L, committedCount(
+                "SELECT count(*) FROM tasks WHERE account_id = ? AND task_id = ? AND due_date = DATE '2028-02-29'",
+                account, task));
+        mvc.perform(get("/api/v1/tasks").with(account(account)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].due_date").value("2028-02-29"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"infinity", "-infinity"})
+    void deletesATaskWithoutRewritingItsStoredInfiniteDueDate(String storedDate) throws Exception {
+        UUID account = UUID.randomUUID();
+        UUID task = UUID.randomUUID();
+        createWithStoredDueDate(account, task, storedDate);
+
+        MvcResult deleted = deleteTask(account, task, UUID.randomUUID());
+        assertEquals(200, deleted.getResponse().getStatus(), body(deleted));
+        assertEquals(storedDate, tombstonedDueDate(account, task));
+    }
+
+    private void createWithStoredDueDate(UUID account, UUID task, String storedDate) throws Exception {
+        MvcResult created = create(account, UUID.randomUUID(), createBody(task, "legacy date"));
+        assertEquals(201, created.getResponse().getStatus(), body(created));
+        assertEquals(1, new JdbcTemplate(dataSource).update("""
+                UPDATE tasks SET due_date = CAST(? AS date) WHERE account_id = ? AND task_id = ?
+                """, storedDate, account, task));
+    }
+
+    private String tombstonedDueDate(UUID account, UUID task) {
+        return new JdbcTemplate(dataSource).queryForObject("""
+                SELECT due_date::text FROM tasks WHERE account_id = ? AND task_id = ? AND deleted_at IS NOT NULL
+                """, String.class, account, task);
     }
 
     @Test

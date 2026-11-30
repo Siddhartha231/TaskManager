@@ -10,6 +10,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -38,7 +39,8 @@ class PostgresTaskRepository implements TaskRepository, ChangeRepository {
         Objects.requireNonNull(account);
         positive(maximum);
         var query = jdbc.sql("""
-                SELECT *, due_date - DATE '1970-01-01' AS due_epoch_day
+                SELECT *, CASE WHEN isfinite(due_date) THEN due_date - DATE '1970-01-01' END AS due_epoch_day,
+                due_date::text AS due_date_text
                 FROM tasks WHERE account_id = :account AND deleted_at IS NULL
                 AND (CAST(:after AS uuid) IS NULL OR task_id > CAST(:after AS uuid)) ORDER BY task_id LIMIT :maximum
                 """).param("account", account).param("after", after, java.sql.Types.OTHER).param("maximum", maximum);
@@ -47,7 +49,8 @@ class PostgresTaskRepository implements TaskRepository, ChangeRepository {
 
     Optional<TaskEntry> find(UUID account, UUID id) {
         return jdbc.sql("""
-                SELECT *, due_date - DATE '1970-01-01' AS due_epoch_day
+                SELECT *, CASE WHEN isfinite(due_date) THEN due_date - DATE '1970-01-01' END AS due_epoch_day,
+                due_date::text AS due_date_text
                 FROM tasks WHERE account_id = :account AND task_id = :id
                 """)
                 .param("account", Objects.requireNonNull(account)).param("id", Objects.requireNonNull(id))
@@ -90,6 +93,15 @@ class PostgresTaskRepository implements TaskRepository, ChangeRepository {
                 deleted_at=:deleted, version=:version WHERE account_id=:account AND task_id=:id
                 """), task).update();
         requireOne(count);
+    }
+
+    void markDeleted(UUID account, UUID id, Instant deletedAt, long version) {
+        requireOne(jdbc.sql("""
+                UPDATE tasks SET updated_at=:deleted, deleted_at=:deleted, version=:version
+                WHERE account_id=:account AND task_id=:id
+                """).param("account", Objects.requireNonNull(account)).param("id", Objects.requireNonNull(id))
+                .param("deleted", Objects.requireNonNull(deletedAt).atOffset(ZoneOffset.UTC))
+                .param("version", version).update());
     }
 
     Optional<Receipt> findReceipt(UUID account, UUID operation) {
@@ -140,9 +152,15 @@ class PostgresTaskRepository implements TaskRepository, ChangeRepository {
         OffsetDateTime deleted = rs.getObject("deleted_at", OffsetDateTime.class);
         // Read the day number to avoid pgJDBC's text-date conversion of legacy BCE leap dates.
         Integer dueEpochDay = rs.getObject("due_epoch_day", Integer.class);
+        LocalDate dueDate = dueEpochDay != null ? LocalDate.ofEpochDay(dueEpochDay) : switch (rs.getString("due_date_text")) {
+            case null -> null;
+            case "infinity" -> LocalDate.MAX;
+            case "-infinity" -> LocalDate.MIN;
+            default -> throw new SQLException("Expected an infinite or null PostgreSQL due date");
+        };
         return new TaskEntry(rs.getObject("account_id", UUID.class), rs.getObject("task_id", UUID.class),
                 json.readValue(rs.getString("title_json"), String.class), description == null ? null : json.readValue(description, String.class),
-                dueEpochDay == null ? null : LocalDate.ofEpochDay(dueEpochDay),
+                dueDate,
                 Priority.valueOf(rs.getString("priority")), Recurrence.valueOf(rs.getString("recurrence")),
                 rs.getBoolean("done"), LocalDateTime.parse(rs.getString("created_at")), rs.getObject("updated_at", OffsetDateTime.class).toInstant(),
                 deleted == null ? null : deleted.toInstant(), rs.getLong("version"));

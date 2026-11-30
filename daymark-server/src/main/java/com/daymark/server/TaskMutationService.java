@@ -95,7 +95,7 @@ class TaskMutationService {
                 TaskEntry tombstone = new TaskEntry(account, target, current.title(), current.description(),
                         current.dueDate(), current.priority(), current.recurrence(), current.done(),
                         current.createdAt(), now, now, version);
-                repository.update(tombstone);
+                repository.markDeleted(account, target, now, version);
                 TombstoneView view = TombstoneView.from(tombstone);
                 append(account, version, List.of(new Change("delete", view)));
                 yield record(account, operation, method, target, fingerprint, 200, view, version);
