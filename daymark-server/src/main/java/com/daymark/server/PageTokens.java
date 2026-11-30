@@ -62,12 +62,12 @@ final class PageTokens {
         if (version < 0) {
             throw new IllegalArgumentException("Change version must be nonnegative.");
         }
-        return encode(account, ChangeController.CHANGES_PATH,
+        return encode(account, ChangeQueryService.CHANGES_PATH,
                 ByteBuffer.allocate(Long.BYTES).putLong(version).array());
     }
 
     long readChange(String token, UUID account) {
-        long version = decode(token, account, ChangeController.CHANGES_PATH, Long.BYTES).getLong();
+        long version = decode(token, account, ChangeQueryService.CHANGES_PATH, Long.BYTES).getLong();
         if (version < 0) {
             throw new InvalidPageException();
         }

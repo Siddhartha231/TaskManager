@@ -169,7 +169,7 @@ class PostgresPersistenceIT {
         assertEquals("second copy", store.find(second, shared).orElseThrow().title());
         assertTrue(store.find(second, own).isEmpty());
         assertTrue(store.findLiveAfter(UUID.randomUUID(), null, 10).isEmpty());
-        assertEquals(List.of(2L), store.findEventsAfter(first, 1, 10).stream().map(PostgresTaskRepository.Event::version).toList());
+        assertEquals(List.of(2L), store.findEventsAfter(first, 1, 10).stream().map(ChangeRepository.Event::version).toList());
         assertTrue(store.findEventsAfter(second, 1, 10).isEmpty());
     }
 

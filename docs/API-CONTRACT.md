@@ -33,6 +33,8 @@ POST and PUT accept JSON objects with `Content-Type: application/json`. Reject u
 | `recurrence` | `NONE`, `DAILY`, `WEEKLY`, or `MONTHLY`. Missing or null defaults to `NONE`. | Required enum value. |
 | `done` | Optional JSON boolean. Defaults to false. | Required boolean. |
 
+The `due_date` range applies to writes, and the server returns dates stored before this rule as stored and never rewrites them on reads or deletes, with PostgreSQL `infinity` and `-infinity` (which the API never writes) returned as `+999999999-12-31` and `-999999999-01-01`, respectively.
+
 The server assigns `updated_at` and, on deletion, `deleted_at` as UTC instants. The account change number supplies the task version. Version values travel as decimal strings so a browser can compare them as integers without losing precision. A client must never derive a cursor from a version or timestamp.
 
 ## Response schemas
@@ -224,6 +226,6 @@ Use two synthetic accounts and two clients, temporary SQLite fixtures, and real 
 ## Implementation handoff
 
 - **Implemented.** All five endpoints use account-scoped PostgreSQL persistence under Flyway migrations. Tests use injected JWT principals with lowercase canonical account UUID subjects. The server binds to loopback and its default decoder rejects credentials. A configured signing key ring keeps browse and change cursors valid across restarts.
-- **Query service.** [TaskQueryService](../daymark-server/src/main/java/com/daymark/server/TaskQueryService.java) validates page requests and queries the repository using the account UUID resolved by the controller. Direct service tests exercise repository arguments and cursor boundaries.
+- **Services.** [TaskQueryService](../daymark-server/src/main/java/com/daymark/server/TaskQueryService.java) and [ChangeQueryService](../daymark-server/src/main/java/com/daymark/server/ChangeQueryService.java) validate pagination and query repositories using the account UUID resolved by the controller. [TaskMutationService](../daymark-server/src/main/java/com/daymark/server/TaskMutationService.java) coordinates writes and receipt replay. Direct service tests check pagination and repository interaction order. PostgreSQL integration tests verify transactions.
 - **Next step.** Connect production token verification and build the client outboxes and pull processing described by the [synchronization contract](SYNC-CONTRACT.md).
 - **Source boundaries.** The [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java) and [task validation](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java) live in core. [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java), desktop Undo, the integer-keyed [TaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java), and [SQLiteTaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) live in desktop.
