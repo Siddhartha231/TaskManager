@@ -53,8 +53,9 @@ class DeviceAuthClientTest {
             status.set(502);
             body.set("{\"code\":\"sign_in_interrupted\",\"message\":\"ignored\"}");
             assertEquals("GitHub may have completed sign-in, but the response was lost. Start sign-in again.", client.poll(session).error());
-            body.set("{\"code\":\"future_error\",\"message\":\"A future error occurred.\"}");
-            assertEquals("A future error occurred.", client.poll(session).error());
+            // Unknown codes get fixed text, so proxy or server text is never shown to the user.
+            body.set("{\"code\":\"future_error\",\"message\":\"synthetic proxy text\"}");
+            assertEquals("GitHub sign-in must be restarted. Please try again.", client.poll(session).error());
 
             status.set(410);
             body.set("{\"code\":\"login_denied\",\"message\":\"synthetic upstream text\"}");

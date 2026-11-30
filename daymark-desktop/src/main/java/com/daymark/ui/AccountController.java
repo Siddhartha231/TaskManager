@@ -43,6 +43,8 @@ public final class AccountController implements AutoCloseable {
     private volatile long generation;
     private volatile boolean closed;
     private volatile DeviceAuthClient client;
+    private String clientOrigin;
+    private final java.util.List<DeviceAuthClient> retiredClients = new java.util.ArrayList<>();
     private Session session;
     private Account account;
     private ScheduledFuture<?> pending;
@@ -133,7 +135,12 @@ public final class AccountController implements AutoCloseable {
     }
 
     private synchronized DeviceAuthClient getClient(String origin) {
-        if (client == null) client = clientFactory.apply(origin);
+        if (client == null || !origin.equals(clientOrigin)) {
+            // A queued cancel may still use the old client, so close it at shutdown instead of now.
+            if (client != null) retiredClients.add(client);
+            client = clientFactory.apply(origin);
+            clientOrigin = origin;
+        }
         return client;
     }
 
@@ -217,7 +224,11 @@ public final class AccountController implements AutoCloseable {
         Thread cleanup = new Thread(() -> {
             try {
                 while (!workers.awaitTermination(1, TimeUnit.DAYS)) { }
-                if (client != null) client.close();
+                synchronized (this) {
+                    retiredClients.forEach(DeviceAuthClient::close);
+                    retiredClients.clear();
+                    if (client != null) client.close();
+                }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
             }

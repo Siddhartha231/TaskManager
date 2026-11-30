@@ -108,11 +108,11 @@ public final class DeviceAuthClient implements AutoCloseable {
     private String restartMessage(byte[] response) {
         try {
             JsonNode body = json.readTree(response);
-            String code = required(body, "code");
-            if ("sign_in_interrupted".equals(code)) {
+            // Show fixed text only, never text from the response, which could come from a proxy.
+            if ("sign_in_interrupted".equals(required(body, "code"))) {
                 return "GitHub may have completed sign-in, but the response was lost. Start sign-in again.";
             }
-            return required(body, "message");
+            return "GitHub sign-in must be restarted. Please try again.";
         } catch (RuntimeException invalidResponse) {
             return "GitHub sign-in must be restarted. Please try again.";
         }
