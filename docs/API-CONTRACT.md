@@ -33,7 +33,7 @@ POST and PUT accept JSON objects with `Content-Type: application/json`. Reject u
 | `recurrence` | `NONE`, `DAILY`, `WEEKLY`, or `MONTHLY`. Missing or null defaults to `NONE`. | Required enum value. |
 | `done` | Optional JSON boolean. Defaults to false. | Required boolean. |
 
-The `due_date` range applies to writes, and the server returns dates stored before this rule as stored and never rewrites them on reads or deletes, with PostgreSQL `infinity` and `-infinity` (which the API never writes) returned as `+999999999-12-31` and `-999999999-01-01`, respectively.
+The `due_date` range applies to new mutations; an identical retry of an operation committed before this rule still replays its stored response. The server returns dates stored before this rule as stored and never rewrites them on reads or deletes, with PostgreSQL `infinity` and `-infinity` (which the API never writes) returned as `+999999999-12-31` and `-999999999-01-01`, respectively.
 
 The server assigns `updated_at` and, on deletion, `deleted_at` as UTC instants. The account change number supplies the task version. Version values travel as decimal strings so a browser can compare them as integers without losing precision. A client must never derive a cursor from a version or timestamp.
 
