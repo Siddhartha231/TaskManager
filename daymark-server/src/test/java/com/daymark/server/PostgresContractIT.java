@@ -10,6 +10,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.json.JsonMapper;
@@ -29,9 +30,14 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
+import java.util.stream.LongStream;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -243,18 +249,41 @@ class PostgresContractIT {
         String firstBody = createBody(task, "  same  ");
         String equivalent = json.writeValueAsString(java.util.Map.of("title", "same", "id", task.toString(),
                 "recurrence", "NONE", "priority", "MEDIUM", "done", false, "created_at", "2026-02-28T09:00"));
-        CountDownLatch start = new CountDownLatch(1);
-        try (var pool = Executors.newFixedThreadPool(2)) {
-            var first = pool.submit(() -> { await(start); return create(account, operation, firstBody); });
-            var second = pool.submit(() -> { await(start); return create(account, operation, equivalent); });
-            start.countDown();
-            MvcResult original = first.get(15, TimeUnit.SECONDS);
-            MvcResult replay = second.get(15, TimeUnit.SECONDS);
-            assertEquals(201, original.getResponse().getStatus(), body(original));
-            assertEquals(201, replay.getResponse().getStatus(), body(replay));
-            assertArrayEquals(original.getResponse().getContentAsByteArray(),
-                    replay.getResponse().getContentAsByteArray());
+        TaskWrite firstWrite = TaskWrite.parse(json.readTree(firstBody), null);
+        TaskWrite equivalentWrite = TaskWrite.parse(json.readTree(equivalent), null);
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        Writer<TaskMutationService.Result> original = null, retry = null;
+        try {
+            // The account is new, so the original holds the uncommitted counter insertion and its receipt.
+            original = new Writer<>(pool, true, () -> mutations.execute(account, operation,
+                    TaskMutationService.Method.POST, task, firstWrite));
+            original.awaitWritten();
+            retry = new Writer<>(pool, false, () -> mutations.execute(account, operation,
+                    TaskMutationService.Method.POST, task, equivalentWrite));
+            awaitBlockedOnAccountCounter(account, retry.pid(), original.pid());
+            assertEquals(0L, committedCount("SELECT count(*) FROM operation_receipts WHERE account_id = ?", account));
+            assertFalse(retry.result.isDone(), "the retry must wait before it can look up the receipt");
+
+            original.release.countDown();
+            TaskMutationService.Result stored = original.result.get(15, TimeUnit.SECONDS);
+            TaskMutationService.Result replayed = retry.result.get(15, TimeUnit.SECONDS);
+            assertEquals(201, stored.status());
+            assertEquals(201, replayed.status());
+            assertArrayEquals(stored.body(), replayed.body());
+
+            MvcResult httpReplay = create(account, operation, firstBody);
+            assertEquals(201, httpReplay.getResponse().getStatus(), body(httpReplay));
+            assertArrayEquals(stored.body(), httpReplay.getResponse().getContentAsByteArray());
+        } finally {
+            finish(pool, original, retry);
         }
+        assertEquals(1L, committedCount("SELECT count(*) FROM tasks WHERE account_id = ?", account));
+        assertEquals(1L, committedCount("SELECT count(*) FROM change_events WHERE account_id = ?", account));
+        assertEquals(1L, committedCount("SELECT count(*) FROM operation_receipts WHERE account_id = ?", account));
+        assertEquals(1L, committedCount("SELECT count(*) FROM operation_receipts WHERE account_id = ? AND operation_id = ?",
+                account, operation));
+        assertContiguousHistory(account, 1);
         code(create(account, operation, createBody(UUID.randomUUID(), "same")), 409, "idempotency_key_reused");
         code(deleteTask(account, task, operation), 409, "idempotency_key_reused");
         mvc.perform(get("/api/v1/changes").with(account(account)))
@@ -269,43 +298,29 @@ class PostgresContractIT {
 
     private void proveEditOrder(String firstTitle, String lastTitle) throws Exception {
         UUID account = UUID.randomUUID();
-        UUID other = UUID.randomUUID();
         UUID task = UUID.randomUUID();
         assertEquals(201, create(account, UUID.randomUUID(), createBody(task, "seed")).getResponse().getStatus());
-        String seed = changes(account, null);
-        String cursor = JsonPath.read(seed, "$.next_cursor");
-        CountDownLatch firstWritten = new CountDownLatch(1);
-        CountDownLatch allowCommit = new CountDownLatch(1);
+        String cursor = JsonPath.read(changes(account, null), "$.next_cursor");
         TaskWrite firstRequest = TaskWrite.parse(json.readTree(updateBody(firstTitle, false, "NONE")), task);
+        TaskWrite lastRequest = TaskWrite.parse(json.readTree(updateBody(lastTitle, false, "NONE")), task);
 
-        try (var pool = Executors.newFixedThreadPool(3)) {
-            var first = pool.submit(() -> new TransactionTemplate(transactions).execute(status -> {
-                var result = mutations.execute(account, UUID.randomUUID(), TaskMutationService.Method.PUT, task,
-                        firstRequest);
-                firstWritten.countDown();
-                await(allowCommit);
-                return result;
-            }));
-            try {
-                await(firstWritten);
-                var next = pool.submit(() -> update(account, task, UUID.randomUUID(),
-                        updateBody(lastTitle, false, "NONE")));
-                assertTrue(waitForBlockedTransaction(), "second writer did not wait on the account counter");
-                var independent = pool.submit(() -> create(other, UUID.randomUUID(),
-                        createBody(UUID.randomUUID(), "independent")));
-                assertEquals(201, independent.get(10, TimeUnit.SECONDS).getResponse().getStatus());
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        Writer<TaskMutationService.Result> first = null, next = null;
+        try {
+            first = new Writer<>(pool, true, () -> mutations.execute(account, UUID.randomUUID(),
+                    TaskMutationService.Method.PUT, task, firstRequest));
+            first.awaitWritten();
+            next = new Writer<>(pool, false, () -> mutations.execute(account, UUID.randomUUID(),
+                    TaskMutationService.Method.PUT, task, lastRequest));
+            awaitBlockedOnAccountCounter(account, next.pid(), first.pid());
+            assertOpenWriteIsIsolated(pool, account, cursor);
+            assertFalse(next.result.isDone(), "the second writer must still be waiting");
 
-                String uncommitted = changes(account, cursor);
-                List<?> before = JsonPath.read(uncommitted, "$.events");
-                assertTrue(before.isEmpty());
-                assertEquals(cursor, JsonPath.read(uncommitted, "$.next_cursor"));
-
-                allowCommit.countDown();
-                assertEquals(200, first.get(10, TimeUnit.SECONDS).status());
-                assertEquals(200, next.get(10, TimeUnit.SECONDS).getResponse().getStatus());
-            } finally {
-                allowCommit.countDown();
-            }
+            first.release.countDown();
+            assertEquals(200, first.result.get(15, TimeUnit.SECONDS).status());
+            assertEquals(200, next.result.get(15, TimeUnit.SECONDS).status());
+        } finally {
+            finish(pool, first, next);
         }
         String committed = changes(account, cursor);
         assertEquals(List.of("2", "3"), JsonPath.read(committed, "$.events[*].version"));
@@ -313,26 +328,243 @@ class PostgresContractIT {
         assertEquals(lastTitle, JsonPath.read(committed, "$.events[1].changes[0].task.title"));
         String timestamp = JsonPath.read(committed, "$.events[0].changes[0].task.updated_at");
         assertEquals(timestamp, JsonPath.read(committed, "$.events[1].changes[0].task.updated_at"));
+        assertContiguousHistory(account, 3);
         mvc.perform(get("/api/v1/tasks").with(account(account)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].title").value(lastTitle));
     }
 
-    private boolean waitForBlockedTransaction() throws Exception {
+    @Test
+    void writersOfDifferentTasksInOneAccountSerializeOnTheAccountCounter() throws Exception {
+        UUID account = UUID.randomUUID();
+        UUID firstTask = UUID.fromString("f0000000-0000-0000-0000-000000000001");
+        UUID secondTask = UUID.fromString("10000000-0000-0000-0000-000000000002");
+        assertEquals(201, create(account, UUID.randomUUID(), createBody(UUID.randomUUID(), "seed")).getResponse().getStatus());
+        String cursor = JsonPath.read(changes(account, null), "$.next_cursor");
+        TaskWrite firstRequest = TaskWrite.parse(json.readTree(createBody(firstTask, "first")), null);
+        TaskWrite secondRequest = TaskWrite.parse(json.readTree(createBody(secondTask, "second")), null);
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        Writer<TaskMutationService.Result> first = null, second = null;
+        try {
+            first = new Writer<>(pool, true, () -> mutations.execute(account, UUID.randomUUID(),
+                    TaskMutationService.Method.POST, firstTask, firstRequest));
+            first.awaitWritten();
+            second = new Writer<>(pool, false, () -> mutations.execute(account, UUID.randomUUID(),
+                    TaskMutationService.Method.POST, secondTask, secondRequest));
+            // Neither task row exists before the writers start, so only the shared counter can block the second.
+            awaitBlockedOnAccountCounter(account, second.pid(), first.pid());
+            assertOpenWriteIsIsolated(pool, account, cursor);
+            assertFalse(second.result.isDone(), "the second writer must still be waiting");
+
+            first.release.countDown();
+            assertEquals(201, first.result.get(15, TimeUnit.SECONDS).status());
+            assertEquals(201, second.result.get(15, TimeUnit.SECONDS).status());
+        } finally {
+            finish(pool, first, second);
+        }
+        String committed = changes(account, cursor);
+        assertEquals(List.of("2", "3"), JsonPath.read(committed, "$.events[*].version"));
+        assertEquals(List.of(firstTask.toString(), secondTask.toString()),
+                JsonPath.read(committed, "$.events[*].changes[0].task.id"));
+        assertContiguousHistory(account, 3);
+    }
+
+    /** While a writer holds the account counter: other accounts commit and pulls finish without uncommitted data. */
+    private void assertOpenWriteIsIsolated(ExecutorService pool, UUID account, String cursor) throws Exception {
+        UUID other = UUID.randomUUID(), otherTask = UUID.randomUUID();
+        var independent = pool.submit(() -> create(other, UUID.randomUUID(), createBody(otherTask, "independent")));
+        MvcResult committedElsewhere = independent.get(10, TimeUnit.SECONDS);
+        assertEquals(201, committedElsewhere.getResponse().getStatus(), body(committedElsewhere));
+        assertEquals(1L, committedCount("SELECT count(*) FROM tasks WHERE account_id = ? AND task_id = ?", other, otherTask));
+
+        String pulled = pool.submit(() -> changes(account, cursor)).get(5, TimeUnit.SECONDS);
+        assertTrue(((List<?>) JsonPath.read(pulled, "$.events")).isEmpty(), "uncommitted events were returned");
+        assertEquals(cursor, JsonPath.read(pulled, "$.next_cursor"), "the cursor advanced past uncommitted events");
+        assertEquals(Boolean.FALSE, JsonPath.read(pulled, "$.has_more"));
+        String fromStart = pool.submit(() -> changes(account, null)).get(5, TimeUnit.SECONDS);
+        assertEquals(List.of("1"), JsonPath.read(fromStart, "$.events[*].version"));
+    }
+
+    /**
+     * A writer whose work runs in its own bounded transaction on a pool thread. Its backend PID comes from the
+     * connection bound to that transaction. A holding writer keeps the transaction open after its work until released.
+     */
+    private final class Writer<T> {
+        final CompletableFuture<Integer> backend = new CompletableFuture<>();
+        final CountDownLatch written = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final Future<T> result;
+
+        Writer(ExecutorService pool, boolean hold, Supplier<T> work) {
+            result = pool.submit(() -> {
+                try {
+                    return boundedTransaction().execute(status -> {
+                        JdbcTemplate session = new JdbcTemplate(dataSource);
+                        session.execute("SET LOCAL lock_timeout = '20s'");
+                        session.execute("SET LOCAL statement_timeout = '30s'");
+                        backend.complete(session.queryForObject("SELECT pg_backend_pid()", Integer.class));
+                        T value;
+                        try {
+                            value = work.get();
+                        } finally {
+                            // Wakes a waiting test even on failure, so it reports this writer's real exception.
+                            written.countDown();
+                        }
+                        if (hold) {
+                            await(release, 45);
+                        }
+                        return value;
+                    });
+                } catch (RuntimeException | Error ex) {
+                    backend.completeExceptionally(ex);
+                    throw ex;
+                }
+            });
+        }
+
+        int pid() throws Exception {
+            return backend.get(10, TimeUnit.SECONDS);
+        }
+
+        /** Waits until the work has run; rethrows the writer's own failure instead of a latch timeout. */
+        void awaitWritten() throws Exception {
+            await(written);
+            if (result.isDone()) {
+                result.get(0, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    /** Matches production: TaskMutationService declares READ_COMMITTED, which is ignored when it joins this one. */
+    private TransactionTemplate boundedTransaction() {
+        TransactionTemplate template = new TransactionTemplate(transactions);
+        template.setTimeout(60);
+        template.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
+        return template;
+    }
+
+    /** Releases every holder, then waits a bounded time for all writers to finish. */
+    private static void finish(ExecutorService pool, Writer<?>... writers) throws InterruptedException {
+        for (Writer<?> writer : writers) {
+            if (writer != null) {
+                writer.release.countDown();
+            }
+        }
+        pool.shutdown();
+        if (!pool.awaitTermination(60, TimeUnit.SECONDS)) {
+            pool.shutdownNow();
+            fail("concurrent writers did not finish");
+        }
+    }
+
+    /**
+     * Waits until the blocked backend is waiting only for the blocking backend, then checks that the wait is for the
+     * blocker's transaction on the account counter and does not involve any task-row lock.
+     * Supports exactly two writers per account: a third waiter queues on a tuple lock and has two blocking PIDs.
+     */
+    private void awaitBlockedOnAccountCounter(UUID account, int blocked, int blocking) throws Exception {
+        assertNotEquals(blocked, blocking);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        String observed = "no activity row";
         while (System.nanoTime() < deadline) {
-            try (var connection = dataSource.getConnection(); var query = connection.createStatement();
-                 var rows = query.executeQuery("""
-                         SELECT EXISTS (SELECT FROM pg_stat_activity
-                         WHERE cardinality(pg_blocking_pids(pid)) > 0 AND datname = current_database())
-                         """)) {
-                rows.next();
-                if (rows.getBoolean(1)) {
-                    return true;
+            try (var connection = dataSource.getConnection(); var query = connection.prepareStatement("""
+                    SELECT pg_blocking_pids(pid) = ARRAY[?]::integer[], wait_event_type, state, query
+                    FROM pg_stat_activity WHERE pid = ?
+                    """)) {
+                query.setInt(1, blocking);
+                query.setInt(2, blocked);
+                try (var rows = query.executeQuery()) {
+                    if (rows.next()) {
+                        observed = "blocked by expected writer=" + rows.getBoolean(1) + ", wait=" + rows.getString(2)
+                                + ", state=" + rows.getString(3) + ", query=" + rows.getString(4);
+                        if (rows.getBoolean(1) && "Lock".equals(rows.getString(2))) {
+                            assertEquals("active", rows.getString(3));
+                            assertTrue(rows.getString(4).contains("account_change_counters"), observed);
+                            assertCounterLockDetails(connection, account, blocked, blocking);
+                            return;
+                        }
+                    }
                 }
             }
-            Thread.sleep(25);
+            Thread.sleep(10);
         }
-        return false;
+        fail("backend " + blocked + " was not observed waiting for backend " + blocking + ": " + observed);
+    }
+
+    private static void assertCounterLockDetails(java.sql.Connection connection, UUID account, int blocked, int blocking)
+            throws Exception {
+        try (var query = connection.prepareStatement("""
+                SELECT l.locktype, l.transactionid::text = h.backend_xid::text
+                FROM pg_locks l JOIN pg_stat_activity h ON h.pid = ?
+                WHERE l.pid = ? AND NOT l.granted
+                """)) {
+            query.setInt(1, blocking);
+            query.setInt(2, blocked);
+            try (var rows = query.executeQuery()) {
+                assertTrue(rows.next(), "the blocked backend has no ungranted lock");
+                assertEquals("transactionid", rows.getString(1));
+                assertTrue(rows.getBoolean(2), "the blocked backend waits for a different transaction");
+                assertFalse(rows.next(), "the blocked backend waits for more than one lock");
+            }
+        }
+        try (var query = connection.prepareStatement("""
+                SELECT (SELECT count(*) FROM pg_locks WHERE pid = ? AND relation = 'tasks'::regclass),
+                       (SELECT state FROM pg_stat_activity WHERE pid = ?)
+                """)) {
+            query.setInt(1, blocked);
+            query.setInt(2, blocking);
+            try (var rows = query.executeQuery()) {
+                rows.next();
+                assertEquals(0L, rows.getLong(1), "the blocked writer must not be holding or waiting on task locks");
+                assertEquals("idle in transaction", rows.getString(2), "the blocking writer must still be uncommitted");
+            }
+        }
+        // Row locks are not listed in pg_locks. For an existing counter, the committed row's xmax names the
+        // transaction that locked and updated it. A new account's counter row is still invisible here; the
+        // transaction-id wait checked above is the proof in that case.
+        try (var query = connection.prepareStatement("""
+                SELECT c.xmax::text = h.backend_xid::text
+                FROM account_change_counters c JOIN pg_stat_activity h ON h.pid = ?
+                WHERE c.account_id = ?
+                """)) {
+            query.setInt(1, blocking);
+            query.setObject(2, account);
+            try (var rows = query.executeQuery()) {
+                if (rows.next()) {
+                    assertTrue(rows.getBoolean(1), "the blocking writer must hold the account counter row");
+                }
+            }
+        }
+    }
+
+    /** Reads through a separate pooled connection, so only committed rows are visible. */
+    private long committedCount(String sql, Object... values) throws Exception {
+        try (var connection = dataSource.getConnection(); var query = connection.prepareStatement(sql)) {
+            for (int i = 0; i < values.length; i++) {
+                query.setObject(i + 1, values[i]);
+            }
+            try (var rows = query.executeQuery()) {
+                rows.next();
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    /** The committed counter equals the newest event, and events run 1..counter without gaps. */
+    private void assertContiguousHistory(UUID account, long expectedLast) throws Exception {
+        assertEquals(expectedLast, committedCount(
+                "SELECT last_version FROM account_change_counters WHERE account_id = ?", account));
+        List<Long> versions = new java.util.ArrayList<>();
+        try (var connection = dataSource.getConnection(); var query = connection.prepareStatement(
+                "SELECT version FROM change_events WHERE account_id = ? ORDER BY version")) {
+            query.setObject(1, account);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    versions.add(rows.getLong(1));
+                }
+            }
+        }
+        assertEquals(LongStream.rangeClosed(1, expectedLast).boxed().toList(), versions);
     }
 
     private String changes(UUID account, String cursor) throws Exception {
@@ -344,8 +576,12 @@ class PostgresContractIT {
     }
 
     private static void await(CountDownLatch latch) {
+        await(latch, 15);
+    }
+
+    private static void await(CountDownLatch latch, long seconds) {
         try {
-            assertTrue(latch.await(15, TimeUnit.SECONDS), "concurrent operation timed out");
+            assertTrue(latch.await(seconds, TimeUnit.SECONDS), "concurrent operation timed out");
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
             throw new AssertionError(ex);
@@ -406,35 +642,179 @@ class PostgresContractIT {
     }
 
     @Test
+    void lateFailureAfterAllFourWritesRollsBackEverything() throws Exception {
+        proveLateRollback(false);
+        proveLateRollback(true);
+    }
+
+    private record CommittedState(String titleJson, long taskVersion, String updatedAt, long counter, long events,
+                                  long receipts) { }
+
+    private CommittedState committedState(UUID account, UUID task) throws Exception {
+        try (var connection = dataSource.getConnection(); var query = connection.prepareStatement("""
+                SELECT t.title_json, t.version, t.updated_at::text, c.last_version,
+                       (SELECT count(*) FROM change_events e WHERE e.account_id = c.account_id),
+                       (SELECT count(*) FROM operation_receipts r WHERE r.account_id = c.account_id)
+                FROM tasks t JOIN account_change_counters c ON c.account_id = t.account_id
+                WHERE t.account_id = ? AND t.task_id = ?
+                """)) {
+            query.setObject(1, account);
+            query.setObject(2, task);
+            try (var rows = query.executeQuery()) {
+                assertTrue(rows.next());
+                return new CommittedState(rows.getString(1), rows.getLong(2), rows.getString(3), rows.getLong(4),
+                        rows.getLong(5), rows.getLong(6));
+            }
+        }
+    }
+
+    /**
+     * Runs a real PUT inside an outer test transaction, proves the task, counter, event and receipt are all written
+     * and visible only inside that transaction, then fails it. Both failure mechanisms live only in this test: an
+     * explicit rollback of the outer transaction, or a test-inserted row that violates a deferred reference at commit.
+     */
+    private void proveLateRollback(boolean deferredCommitFailure) throws Exception {
+        UUID account = UUID.randomUUID(), task = UUID.randomUUID(), operation = UUID.randomUUID();
+        assertEquals(201, create(account, UUID.randomUUID(), createBody(task, "before")).getResponse().getStatus());
+        CommittedState before = committedState(account, task);
+        assertEquals(new CommittedState("\"before\"", 1, before.updatedAt(), 1, 1, 1), before);
+        String edit = updateBody("partial", false, "NONE");
+        TaskWrite request = TaskWrite.parse(json.readTree(edit), task);
+
+        TransactionTemplate outer = boundedTransaction();
+        var callbackFinished = new java.util.concurrent.atomic.AtomicBoolean();
+        Runnable failingTransaction = () -> outer.executeWithoutResult(status -> {
+            JdbcTemplate inside = new JdbcTemplate(dataSource);
+            inside.execute("SET LOCAL statement_timeout = '30s'");
+            assertEquals(200, mutations.execute(account, operation, TaskMutationService.Method.PUT, task, request).status());
+
+            assertEquals("\"partial\"", inside.queryForObject(
+                    "SELECT title_json FROM tasks WHERE account_id = ? AND task_id = ? AND version = 2", String.class, account, task));
+            assertEquals(2L, inside.queryForObject(
+                    "SELECT last_version FROM account_change_counters WHERE account_id = ?", Long.class, account));
+            assertEquals(1L, inside.queryForObject(
+                    "SELECT count(*) FROM change_events WHERE account_id = ? AND version = 2", Long.class, account));
+            assertEquals(2L, inside.queryForObject(
+                    "SELECT event_version FROM operation_receipts WHERE account_id = ? AND operation_id = ?", Long.class,
+                    account, operation));
+            try {
+                assertEquals(before, committedState(account, task), "uncommitted writes leaked to another connection");
+            } catch (Exception ex) {
+                throw new AssertionError(ex);
+            }
+
+            if (deferredCommitFailure) {
+                inside.update("""
+                        INSERT INTO operation_receipts(account_id, operation_id, method, target_id, fingerprint, status, body, event_version)
+                        VALUES (?, ?, 'POST', ?, ?, 201, ?, 999)
+                        """, account, UUID.randomUUID(), UUID.randomUUID(), new byte[33], new byte[] {1});
+            } else {
+                status.setRollbackOnly();
+            }
+            callbackFinished.set(true);
+        });
+        if (deferredCommitFailure) {
+            RuntimeException failure = assertThrows(RuntimeException.class, failingTransaction::run);
+            assertEquals("23503", sqlState(failure), String.valueOf(failure));
+            assertTrue(callbackFinished.get(), "the deferred reference must fail at commit, not at the insert");
+        } else {
+            failingTransaction.run();
+            assertTrue(callbackFinished.get());
+        }
+
+        assertEquals(before, committedState(account, task), "a partial write survived the rollback");
+        assertEquals(0L, committedCount("SELECT count(*) FROM operation_receipts WHERE account_id = ? AND operation_id = ?",
+                account, operation));
+        assertContiguousHistory(account, 1);
+
+        MvcResult retried = update(account, task, operation, edit);
+        assertEquals(200, retried.getResponse().getStatus(), body(retried));
+        assertEquals("2", JsonPath.read(body(retried), "$.version"));
+        MvcResult replayed = update(account, task, operation, edit);
+        assertArrayEquals(retried.getResponse().getContentAsByteArray(), replayed.getResponse().getContentAsByteArray());
+        CommittedState after = committedState(account, task);
+        assertEquals("\"partial\"", after.titleJson());
+        assertEquals(2L, after.taskVersion());
+        assertEquals(2L, after.events(), "the retry committed exactly one event");
+        assertEquals(2L, after.receipts());
+        assertContiguousHistory(account, 2);
+    }
+
+    private static String sqlState(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause()) {
+            if (t instanceof java.sql.SQLException sql) {
+                return sql.getSQLState();
+            }
+        }
+        return null;
+    }
+
+    @Test
     void recurringCompletionIsOneEventWithStableSuccessorAcrossUndoAndRedo() throws Exception {
         UUID a = UUID.randomUUID(), parent = UUID.fromString("16e7a8dd-2166-4c2f-b2f4-dcb8060e6908");
         String expectedChild = "27c52644-98bc-5bcd-941c-6da63e68750a";
         String request = "{\"id\":\"" + parent + "\",\"created_at\":\"2026-02-28T09:00:00\",\"title\":\"recurring\",\"due_date\":\"2028-02-29\",\"recurrence\":\"DAILY\"}";
         assertEquals(201, create(a, UUID.randomUUID(), request).getResponse().getStatus());
-        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        TaskWrite complete = TaskWrite.parse(json.readTree(updateBody("recurring", true, "DAILY")), parent);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        Writer<TaskMutationService.Result> first = null, second = null;
         try {
-            var start = new java.util.concurrent.CountDownLatch(1);
-            var first = pool.submit(() -> { start.await(); return update(a, parent, UUID.randomUUID(), updateBody("recurring", true, "DAILY")); });
-            var second = pool.submit(() -> { start.await(); return update(a, parent, UUID.randomUUID(), updateBody("recurring", true, "DAILY")); });
-            start.countDown();
-            assertEquals(200, first.get(15, java.util.concurrent.TimeUnit.SECONDS).getResponse().getStatus());
-            assertEquals(200, second.get(15, java.util.concurrent.TimeUnit.SECONDS).getResponse().getStatus());
-        } finally { pool.shutdownNow(); }
+            // The first completion has written the parent and its successor; the second overlaps at the counter.
+            first = new Writer<>(pool, true, () -> mutations.execute(a, UUID.randomUUID(),
+                    TaskMutationService.Method.PUT, parent, complete));
+            first.awaitWritten();
+            second = new Writer<>(pool, false, () -> mutations.execute(a, UUID.randomUUID(),
+                    TaskMutationService.Method.PUT, parent, complete));
+            awaitBlockedOnAccountCounter(a, second.pid(), first.pid());
+            assertEquals(0L, committedCount("SELECT count(*) FROM tasks WHERE account_id = ? AND parent_id = ?", a, parent));
+
+            first.release.countDown();
+            assertEquals(200, first.result.get(15, TimeUnit.SECONDS).status());
+            assertEquals(200, second.result.get(15, TimeUnit.SECONDS).status());
+        } finally {
+            finish(pool, first, second);
+        }
+        assertEquals(1L, committedCount("SELECT count(*) FROM tasks WHERE account_id = ? AND parent_id = ?", a, parent));
+        assertContiguousHistory(a, 3);
         String feed = body(mvc.perform(get("/api/v1/changes").with(account(a)).param("limit", "1")).andExpect(status().isOk()).andReturn());
         String cursor = JsonPath.read(feed, "$.next_cursor");
         String completion = body(mvc.perform(get("/api/v1/changes").with(account(a)).param("after", cursor).param("limit", "1")).andExpect(status().isOk()).andReturn());
         assertEquals(2, ((List<?>) JsonPath.read(completion, "$.events[0].changes")).size());
+        assertEquals(parent.toString(), JsonPath.read(completion, "$.events[0].changes[0].task.id"));
+        assertEquals(Boolean.TRUE, JsonPath.read(completion, "$.events[0].changes[0].task.done"));
         assertEquals(expectedChild, JsonPath.read(completion, "$.events[0].changes[1].task.id"));
         assertEquals("2028-03-01", JsonPath.read(completion, "$.events[0].changes[1].task.due_date"));
+        assertEquals("2", JsonPath.read(completion, "$.events[0].changes[1].task.version"),
+                "parent and successor share one event version");
+        String overlap = changes(a, JsonPath.read(completion, "$.next_cursor"));
+        assertEquals(List.of("3"), JsonPath.read(overlap, "$.events[*].version"));
+        assertEquals(1, ((List<?>) JsonPath.read(overlap, "$.events[0].changes")).size(),
+                "the overlapping completion found the task already done and created no successor");
+        UUID child = UUID.fromString(expectedChild);
+        String childVersion = "SELECT version FROM tasks WHERE account_id = ? AND task_id = ?";
         assertEquals(200, update(a, parent, UUID.randomUUID(), updateBody("recurring", false, "DAILY")).getResponse().getStatus());
         assertEquals(200, update(a, parent, UUID.randomUUID(), updateBody("recurring", true, "DAILY")).getResponse().getStatus());
+        assertEquals(1, lastEventChangeCount(a), "redo of a completed occurrence must not emit another successor");
+        assertEquals(2L, committedCount(childVersion, a, child), "the existing successor must not be rewritten");
         String tasks = body(mvc.perform(get("/api/v1/tasks").with(account(a))).andExpect(status().isOk()).andReturn());
         assertEquals(2, ((List<?>) JsonPath.read(tasks, "$.items")).size());
-        assertEquals(200, deleteTask(a, UUID.fromString(expectedChild), UUID.randomUUID()).getResponse().getStatus());
+        assertEquals(200, deleteTask(a, child, UUID.randomUUID()).getResponse().getStatus());
+        long tombstoneVersion = committedCount(childVersion, a, child);
         assertEquals(200, update(a, parent, UUID.randomUUID(), updateBody("recurring", false, "DAILY")).getResponse().getStatus());
         assertEquals(200, update(a, parent, UUID.randomUUID(), updateBody("recurring", true, "DAILY")).getResponse().getStatus());
+        assertEquals(1, lastEventChangeCount(a), "a tombstoned successor still counts as the one successor");
         tasks = body(mvc.perform(get("/api/v1/tasks").with(account(a))).andExpect(status().isOk()).andReturn());
         assertEquals(1, ((List<?>) JsonPath.read(tasks, "$.items")).size());
+        assertEquals(1L, committedCount("SELECT count(*) FROM tasks WHERE account_id = ? AND parent_id = ?", a, parent));
+        assertEquals(1L, committedCount(
+                "SELECT count(*) FROM tasks WHERE account_id = ? AND parent_id = ? AND deleted_at IS NOT NULL", a, parent));
+        assertEquals(tombstoneVersion, committedCount(childVersion, a, child), "the tombstone must stay unchanged");
+        assertContiguousHistory(a, 8);
+    }
+
+    private int lastEventChangeCount(UUID account) throws Exception {
+        List<List<?>> changeLists = JsonPath.read(changes(account, null), "$.events[*].changes");
+        return changeLists.get(changeLists.size() - 1).size();
     }
 
     @Test
@@ -476,5 +856,80 @@ class PostgresContractIT {
         code(update(a, parent, UUID.randomUUID(), updateBody("parent", true, "DAILY")), 409, "task_deleted");
         List<?> finalEvents = JsonPath.read(changes(a, null), "$.events");
         assertEquals(3, finalEvents.size());
+    }
+
+    private static String dueBody(UUID id, String dueDate, String recurrence) {
+        return "{\"id\":\"" + id + "\",\"created_at\":\"2026-02-28T09:00:00\",\"title\":\"bounded\",\"due_date\":\""
+                + dueDate + "\",\"recurrence\":\"" + recurrence + "\"}";
+    }
+
+    @Test
+    void dueDatesAreAcceptedOnlyFromYearOneThroughYear9999Inclusive() throws Exception {
+        UUID a = UUID.randomUUID(), early = UUID.randomUUID(), late = UUID.randomUUID();
+        MvcResult first = create(a, UUID.randomUUID(), dueBody(early, "0001-01-01", "NONE"));
+        assertEquals(201, first.getResponse().getStatus(), body(first));
+        assertEquals("0001-01-01", JsonPath.read(body(first), "$.due_date"));
+        MvcResult last = create(a, UUID.randomUUID(), dueBody(late, "9999-12-31", "NONE"));
+        assertEquals(201, last.getResponse().getStatus(), body(last));
+        assertEquals("9999-12-31", JsonPath.read(body(last), "$.due_date"));
+
+        MvcResult tooEarly = create(a, UUID.randomUUID(), dueBody(UUID.randomUUID(), "0000-12-31", "NONE"));
+        code(tooEarly, 422, "validation_failed");
+        assertEquals("out_of_range", JsonPath.read(body(tooEarly), "$.errors[0].code"));
+        code(create(a, UUID.randomUUID(), dueBody(UUID.randomUUID(), "10000-01-01", "NONE")), 422, "validation_failed");
+        code(update(a, early, UUID.randomUUID(), updateBody("bounded", false, "NONE").replace("2028-02-29", "0000-12-31")),
+                422, "validation_failed");
+        code(update(a, late, UUID.randomUUID(), updateBody("bounded", false, "NONE").replace("2028-02-29", "+10000-01-01")),
+                422, "validation_failed");
+
+        String listing = body(mvc.perform(get("/api/v1/tasks").with(account(a))).andExpect(status().isOk()).andReturn());
+        assertEquals(2, ((List<?>) JsonPath.read(listing, "$.items")).size());
+        assertEquals(2, ((List<?>) JsonPath.read(changes(a, null), "$.events")).size());
+    }
+
+    @Test
+    void completionReachingTheLastSupportedDateCreatesItsSuccessor() throws Exception {
+        UUID a = UUID.randomUUID(), parent = UUID.randomUUID();
+        assertEquals(201, create(a, UUID.randomUUID(), dueBody(parent, "9999-12-30", "DAILY")).getResponse().getStatus());
+        MvcResult done = update(a, parent, UUID.randomUUID(),
+                updateBody("bounded", true, "DAILY").replace("2028-02-29", "9999-12-30"));
+        assertEquals(200, done.getResponse().getStatus(), body(done));
+        assertEquals("9999-12-31", JsonPath.read(changes(a, null), "$.events[1].changes[1].task.due_date"));
+    }
+
+    @Test
+    void completionWhoseSuccessorWouldPassTheLastSupportedDateRollsBackEntirely() throws Exception {
+        for (String[] occurrence : List.of(new String[] {"9999-12-31", "DAILY"}, new String[] {"9999-12-25", "WEEKLY"},
+                new String[] {"9999-12-01", "MONTHLY"})) {
+            UUID a = UUID.randomUUID(), parent = UUID.randomUUID(), op = UUID.randomUUID();
+            String due = occurrence[0], recurrence = occurrence[1];
+            assertEquals(201, create(a, UUID.randomUUID(), dueBody(parent, due, recurrence)).getResponse().getStatus());
+            String completion = updateBody("edited", true, recurrence).replace("2028-02-29", due);
+
+            MvcResult rejected = update(a, parent, op, completion);
+            code(rejected, 422, "validation_failed");
+            assertEquals("due_date", JsonPath.read(body(rejected), "$.errors[0].field"));
+            assertEquals("out_of_range", JsonPath.read(body(rejected), "$.errors[0].code"));
+
+            // Parent edit, successor, change event, receipt, and account version all roll back together.
+            String listing = body(mvc.perform(get("/api/v1/tasks").with(account(a))).andExpect(status().isOk()).andReturn());
+            assertEquals(1, ((List<?>) JsonPath.read(listing, "$.items")).size(), recurrence);
+            assertEquals("bounded", JsonPath.read(listing, "$.items[0].title"));
+            assertEquals(Boolean.FALSE, JsonPath.read(listing, "$.items[0].done"));
+            assertEquals("1", JsonPath.read(listing, "$.items[0].version"));
+            assertEquals(1, ((List<?>) JsonPath.read(changes(a, null), "$.events")).size(), recurrence);
+            try (java.sql.Connection c = dataSource.getConnection(); java.sql.PreparedStatement q = c.prepareStatement(
+                    "SELECT count(*) FROM operation_receipts WHERE account_id = ? AND operation_id = ?")) {
+                q.setObject(1, a);
+                q.setObject(2, op);
+                try (java.sql.ResultSet rows = q.executeQuery()) { rows.next(); assertEquals(0, rows.getInt(1)); }
+            }
+
+            // No receipt was kept, so a retry is evaluated again rather than replayed, with the same result.
+            code(update(a, parent, op, completion), 422, "validation_failed");
+            MvcResult next = update(a, parent, UUID.randomUUID(), updateBody("edited", false, recurrence).replace("2028-02-29", due));
+            assertEquals(200, next.getResponse().getStatus(), body(next));
+            assertEquals("2", JsonPath.read(body(next), "$.version"), recurrence);
+        }
     }
 }

@@ -115,9 +115,10 @@ class TaskMutationService {
         }
         LocalDateTime local = LocalDateTime.ofInstant(now, ZoneOffset.UTC);
         LocalDate due = edited.recurrence().nextDueDate(edited.dueDate(), local.toLocalDate());
-        if (due.getYear() < 0 || due.getYear() > 9999) {
-            throw ApiException.validation(List.of(new ApiError.FieldError(
-                    "due_date", "invalid_date", "The successor due date is outside the supported calendar range.")));
+        // Thrown before any task row is written; the transaction also rolls back the advanced account version.
+        if (!TaskWrite.supportedDueDate(due)) {
+            throw ApiException.validation(List.of(new ApiError.FieldError("due_date", "out_of_range",
+                    "Completing this task would schedule its next occurrence outside 0001-01-01 through 9999-12-31.")));
         }
         return new TaskEntry(edited.accountId(), child, edited.title(), edited.description(), due,
                 edited.priority(), edited.recurrence(), false, local, now, null, edited.version());
