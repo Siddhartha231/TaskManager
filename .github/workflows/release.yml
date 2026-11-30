@@ -92,6 +92,20 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: bash scripts/package-unix.sh
+      - name: Verify packaged runtime modules
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            release="target/dist/$IMAGE/Contents/runtime/Contents/Home/release"
+          elif [[ "$RUNNER_OS" == Linux ]]; then
+            release="target/dist/$IMAGE/lib/runtime/release"
+          else
+            release="target/dist/$IMAGE/runtime/release"
+          fi
+          modules=$(sed -n 's/^MODULES="\(.*\)"$/\1/p' "$release")
+          for module in java.net.http jdk.crypto.ec java.desktop java.sql jdk.crypto.cryptoki; do
+            [[ " $modules " == *" $module "* ]] || { echo "Missing runtime module: $module" >&2; exit 1; }
+          done
       - name: Prepare synthetic SQLite fixture and create archive
         shell: bash
         run: |
