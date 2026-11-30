@@ -1,14 +1,20 @@
 package com.daymark.server;
 
+import org.flywaydb.core.Flyway;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.flyway.autoconfigure.FlywayMigrationInitializer;
+import org.springframework.boot.web.server.WebServerFactoryCustomizer;
+import org.springframework.boot.web.server.servlet.ConfigurableServletWebServerFactory;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -37,18 +43,27 @@ class ServerConfiguration {
     }
 
     @Bean
+    @ConditionalOnProperty(name = "daymark.auth.enabled", havingValue = "true")
+    WebServerFactoryCustomizer<ConfigurableServletWebServerFactory> authSchemaGuard(
+            ObjectProvider<FlywayMigrationInitializer> initializer, ObjectProvider<Flyway> flyway,
+            ObjectProvider<JdbcClient> jdbc, @Value("${spring.flyway.enabled:true}") boolean migrate,
+            @Value("${spring.flyway.validate-on-migrate:true}") boolean validateMigrations) {
+        return factory -> {
+            if (!migrate || !validateMigrations || initializer.getIfAvailable() == null) {
+                throw new IllegalStateException("Daymark authentication requires validated Flyway migrations.");
+            }
+            AuthSchemaGuard.verify(flyway.getObject(), jdbc.getObject());
+        };
+    }
+
+    @Bean
     JwtDecoder jwtDecoder(AuthSettings settings, ObjectProvider<DaymarkTokens> tokens,
                           @Value("${server.address:}") String address,
-                          @Value("${server.forward-headers-strategy:none}") String forwarding,
-                          @Value("${spring.flyway.enabled:true}") boolean migrate,
-                          @Value("${spring.flyway.validate-on-migrate:true}") boolean validateMigrations) {
+                          @Value("${server.forward-headers-strategy:none}") String forwarding) {
         if (!AuthSettings.loopback(address) || !"none".equalsIgnoreCase(forwarding)) {
             throw new IllegalArgumentException("Daymark requires a loopback listener with forwarded headers disabled.");
         }
         if (settings.enabled()) {
-            if (!migrate || !validateMigrations) {
-                throw new IllegalArgumentException("Daymark authentication requires validated Flyway migrations.");
-            }
             DaymarkTokens issuer = tokens.getIfAvailable();
             if (issuer == null) {
                 throw new IllegalArgumentException("Set daymark.auth.enabled to true to enable Daymark authentication.");
