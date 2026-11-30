@@ -88,7 +88,8 @@ class PostgresContractIT {
     @Autowired JsonMapper json;
     @Autowired Flyway flyway;
 
-    private static RequestPostProcessor account(UUID id) {
+    private RequestPostProcessor account(UUID id) {
+        new JdbcTemplate(dataSource).update("INSERT INTO accounts(account_id) VALUES (?) ON CONFLICT DO NOTHING", id);
         return jwt().jwt(token -> token.subject(id.toString()));
     }
     private static String createBody(UUID id, String title) {
@@ -402,6 +403,7 @@ class PostgresContractIT {
     @Test
     void simultaneousNormalizedRetryStoresExactlyOneOperation() throws Exception {
         UUID account = UUID.randomUUID();
+        account(account);
         UUID task = UUID.randomUUID();
         UUID operation = UUID.randomUUID();
         String firstBody = createBody(task, "  same  ");

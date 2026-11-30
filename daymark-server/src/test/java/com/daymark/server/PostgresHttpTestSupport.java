@@ -92,7 +92,9 @@ abstract class PostgresHttpTestSupport {
     @Autowired JsonMapper json;
     @Autowired DataSource dataSource;
 
-    static RequestPostProcessor account(UUID id) {
+    RequestPostProcessor account(UUID id) {
+        org.springframework.jdbc.core.simple.JdbcClient.create(dataSource)
+                .sql("INSERT INTO accounts(account_id) VALUES (?) ON CONFLICT DO NOTHING").param(id).update();
         return jwt().jwt(token -> token.subject(id.toString()));
     }
 

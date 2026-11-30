@@ -3,6 +3,7 @@ package com.daymark.app;
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.SQLiteTaskRepository;
 import com.daymark.service.TaskService;
+import com.daymark.ui.AccountController;
 import com.daymark.ui.TaskBrowser;
 import javafx.application.Application;
 import javafx.application.Platform;
@@ -20,6 +21,7 @@ import static java.nio.file.StandardOpenOption.CREATE_NEW;
 public class DaymarkApplication extends Application {
 
     private DatabaseManager db;
+    private AccountController accountController;
     private Path startupMarker;
     private Path startupRuntimeMarker;
     private String startupDatabasePath;
@@ -45,7 +47,8 @@ public class DaymarkApplication extends Application {
         SQLiteTaskRepository repo = new SQLiteTaskRepository(db);
         TaskService service = new TaskService(repo);
 
-        TaskBrowser browser = new TaskBrowser(service);
+        accountController = new AccountController(getHostServices()::showDocument);
+        TaskBrowser browser = new TaskBrowser(service, accountController);
         Scene scene = new Scene(browser, 900, 600);
         scene.getStylesheets().add(getClass().getResource("/com/daymark/ui/daymark.css").toExternalForm());
 
@@ -72,6 +75,9 @@ public class DaymarkApplication extends Application {
 
     @Override
     public void stop() throws IOException {
+        if (accountController != null) {
+            accountController.close();
+        }
         if (db != null) {
             db.close();
         }

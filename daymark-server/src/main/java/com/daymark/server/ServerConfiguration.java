@@ -1,5 +1,7 @@
 package com.daymark.server;
 
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -22,7 +24,7 @@ import java.time.Clock;
 import java.util.UUID;
 
 @Configuration(proxyBeanMethods = false)
-@EnableConfigurationProperties(PageTokens.Keys.class)
+@EnableConfigurationProperties({PageTokens.Keys.class, AuthSettings.class})
 class ServerConfiguration {
     @Bean
     Clock serverClock() {
@@ -35,7 +37,24 @@ class ServerConfiguration {
     }
 
     @Bean
-    JwtDecoder rejectingDecoder() {
+    JwtDecoder jwtDecoder(AuthSettings settings, ObjectProvider<DaymarkTokens> tokens,
+                          @Value("${server.address:}") String address,
+                          @Value("${server.forward-headers-strategy:none}") String forwarding,
+                          @Value("${spring.flyway.enabled:true}") boolean migrate,
+                          @Value("${spring.flyway.validate-on-migrate:true}") boolean validateMigrations) {
+        if (!AuthSettings.loopback(address) || !"none".equalsIgnoreCase(forwarding)) {
+            throw new IllegalArgumentException("Daymark requires a loopback listener with forwarded headers disabled.");
+        }
+        if (settings.enabled()) {
+            if (!migrate || !validateMigrations) {
+                throw new IllegalArgumentException("Daymark authentication requires validated Flyway migrations.");
+            }
+            DaymarkTokens issuer = tokens.getIfAvailable();
+            if (issuer == null) {
+                throw new IllegalArgumentException("Set daymark.auth.enabled to true to enable Daymark authentication.");
+            }
+            return issuer.decoder();
+        }
         return token -> {
             throw new BadJwtException("Token verification is not configured");
         };
