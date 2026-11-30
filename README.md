@@ -45,6 +45,10 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 ## What it does
 
 - Add, edit and delete tasks (title, description, due date, priority)
+- Due dates anywhere from `0001-01-01` through `9999-12-31`, the same range the Daymark API
+  accepts, so a task saved here can always be synced later. An older database that already holds
+  a date outside that range keeps it: the row is marked with ⚠, and you change or clear the date
+  before anything else about that task can be changed.
 - Mark tasks done / undone
 - Switch between Today (due today or overdue), All Tasks and Completed
 - Filter by priority and search by text
@@ -99,7 +103,8 @@ On a Mac use Cmd instead of Ctrl.
 - **Export CSV** writes every task to a file you can open in Excel or Google Sheets.
 - **Import CSV** adds tasks from a file. It needs a header row with a `title` column;
   `description`, `due_date`, `priority`, `repeats`, `done` and `created_at` are optional.
-  Rows with a missing title are skipped, and importing never removes existing tasks.
+  Rows with a missing title or a due date outside `0001-01-01` through `9999-12-31` are skipped
+  and the status line names each skipped row and why; importing never removes existing tasks.
 - **Export Calendar** writes a `.ics` file that Google Calendar, Outlook and Apple Calendar
   can import. Unfinished tasks with a due date become all-day events, and repeating
   tasks become repeating events. It's a one-time copy, not a live sync.
@@ -290,14 +295,17 @@ There are tests for every layer:
 
 - **Domain** - `TaskTest` and `RecurrenceTest` check overdue logic, that the `with...()`
   methods return copies, and next-due-date math (including a monthly task on the 31st).
+  `TaskValidationTest` covers the shared due-date range, `0001-01-01` through `9999-12-31`,
+  including both boundaries, leap days and the dates just outside it.
 - **Persistence** - `SQLiteTaskRepositoryTest` runs against a real in-memory SQLite
   database, including rows with malformed dates written straight into the table.
   `DatabaseManagerTest` covers fresh installs, legacy migration and restart, committed WAL
   rows, and preserving the original when migration fails.
 - **Service** - `TaskServiceTest` runs on `InMemoryTaskRepository` instead of SQLite,
-  with the date pinned so "today" and "this Friday" always mean the same thing.
-  `QuickAddParserTest` covers the quick add syntax, including words that only look like
-  keywords.
+  with the date pinned so "today" and "this Friday" always mean the same thing, including a
+  clock pinned to `9999-12-31` for completing a repeating task at the end of the supported range
+  and rows with legacy out-of-range dates. `QuickAddParserTest` covers the quick add syntax,
+  including words that only look like keywords and typed dates outside the range.
 - **Import / export** - `CsvTasksTest` and `IcsExporterTest` check round trips, escaping,
   and that the calendar file follows the format's rules.
 - **UI** - `TaskWorkflowTest` uses TestFX to open the real window and click and type
@@ -316,7 +324,7 @@ I split the code into layers on purpose to get some practice with it:
   database files that are missing newer columns,
   `SQLiteTaskRepository` implements the interface and does the actual SQL. If a stored
   date is malformed the task still loads (without the date) instead of crashing.
-- `service` - `TaskService` has the validation rules (empty title, max length etc.)
+- `service` - `TaskService` has the validation rules (empty title, max length, due-date range etc.)
   and the mark done / undone logic, repeating tasks and undo. The UI only ever talks to
   this layer, and this layer only knows about `TaskRepository`, not SQLite.
   `QuickAddParser` turns a line of text into a task.
