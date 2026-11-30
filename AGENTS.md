@@ -2,7 +2,7 @@
 
 ## Build and test
 
-- Use Codex Desktop or Codex Cloud as available. Use an appropriate Java 21 and
+-  Use an appropriate Java 21 and
   TestFX environment; use native GitHub-hosted runners for cross-platform release
   packaging and smoke-test verification. Local automated verification is permitted.
 - Use JDK 21 from the repository root. Check `java -version` and `mvn --version`.
@@ -80,11 +80,31 @@ when verifying its task listing. Public authentication and persistence are futur
   once you verify the worktree is clean and its commits are recoverable from
   GitHub. Keep the primary checkout and preserve unpublished work.
 
-## Parallel agent work
+## Multi-Agent Orchestration & Model Routing
 
-- Automatically parallelize independent work when it saves time or usage. Use the
-  same model for comparable work and a lower-cost model for bounded checks.
-  Assign distinct files or build directories and run one TestFX suite per desktop.
-- Consult a higher-capability model for a focused second opinion on data-loss risks,
-  difficult design choices, or persistent failures. The primary agent integrates
-  changes, reviews the diff, and verifies the combined result.
+### 1. Primary Orchestrator (Current Session Model — Default: `gpt-6.2-sol`)
+- Own task decomposition, cross-file context, user clarification, and final integration.
+- Default to `medium` reasoning effort for planning; escalate to `high` only for ambiguous architecture or multi-service refactors.
+- Never delegate vague prompts to subagents. Every subagent prompt must specify: (a) exact target files, (b) expected output/interface, and (c) verification command.
+
+### 2. Subagent Routing Matrix
+Explicitly set both `model` and `reasoning_effort` whenever spawning subagents:
+
+- **Fast Discovery & Narrow Edits (`gpt-6-luna`)**
+  - **Use when:** Read-only codebase search (`explorer`), dependency checks, docstrings, boilerplate, or single-file edits under ~80 lines with zero architectural ambiguity.
+  - **Effort:** `medium`
+- **Computer Use & Standard Implementation (`gpt-6.1-terra`)**
+  - **Use when:** Any GUI/browser/visual verification (Computer Use), multi-file feature work (`worker`), standard bug fixes, or retrying any task where `gpt-6-luna` failed once.
+  - **Effort:** `medium` by default; `high` if debugging state/UI mismatches.
+- **High-Level Review & Hard Architecture (`gpt-6.2-astra`)**
+  - **Use when:** Pre-PR security/correctness audits, subtle concurrency/memory bugs, or high-risk architectural sign-off. Do not use for routine code writing.
+  - **Effort:** `high` (never spawn Astra at `low` effort). Set `sandbox_mode` to read-only during reviews so it outputs concrete, line-anchored critiques without mutating files.
+
+### 3. Parallelization Guardrails
+- **Parallelize freely for reads:** Spawn multiple `explorer` subagents (`gpt-6-luna`, `medium` effort) in parallel to map unfamiliar directories, trace callers, or inspect logs.
+- **Isolate parallel writes:** Only spawn parallel `worker` subagents if their target file sets are 100% disjoint. If tasks share types, schemas, or utility files, update the shared contract sequentially in the main orchestrator first, then fan out.
+- **Consolidate & Verify:** Wait for all parallel workers to return summaries, then run the project lint/test suite once from the orchestrator before reporting completion.
+
+For Daymark, use Astra for focused reviews of data-loss risks, difficult design
+choices, or persistent failures. Use separate build directories for parallel
+verification and run one TestFX suite per desktop.
