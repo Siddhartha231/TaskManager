@@ -208,6 +208,69 @@ with GitHub** from the desktop. The default decoder rejects all task and change
 requests. Integration tests use signed Daymark tokens and synthetic data in
 disposable PostgreSQL. [Sign-in and configuration](docs/AUTH-CONTRACT.md) · [Task API contract](docs/API-CONTRACT.md)
 
+Open Swagger UI at `http://127.0.0.1:8080/swagger-ui.html` or fetch the OpenAPI 3.1
+JSON at `http://127.0.0.1:8080/v3/api-docs`. The documentation is readable without
+signing in. Task and change requests still require a Daymark bearer token. Use the
+desktop client for GitHub device sign-in, which has its own session proof and
+rejects browser-origin requests.
+
+### Server error monitoring
+
+The server uses the Sentry Spring Boot 4 starter. Monitoring requires both
+`DAYMARK_MONITORING_ENABLED=true` and a nonempty HTTPS `SENTRY_DSN`. Set
+`SENTRY_ENVIRONMENT` and `SENTRY_RELEASE` externally as well. Maven's unit and
+integration test processes disable outbound Sentry events even when those settings
+are present.
+
+The server sends exception types, Daymark stack locations, deployment identifiers,
+and a fixed source tag. Request and user data, exception messages, credentials,
+database queries, task contents, attachments, and breadcrumbs are dropped. Sentry
+logging, tracing, metrics, and profiling are disabled. Ordinary validation, invalid
+credentials, access denial, and expected device sign-in outcomes are filtered.
+
+#### Verify locally
+
+Use Java 21, Maven, and a disposable PostgreSQL instance. From the repository root,
+build the server and start PostgreSQL. The shell variables below are for this
+disposable instance.
+
+```bash
+mvn --batch-mode --no-transfer-progress -pl daymark-server -am package
+export SPRING_DATASOURCE_USERNAME=daymark_verify
+export SPRING_DATASOURCE_PASSWORD="$(openssl rand -hex 24)"
+db=$(docker run --rm -d -p 127.0.0.1::5432 \
+  -e POSTGRES_DB=daymark_verify \
+  -e "POSTGRES_USER=$SPRING_DATASOURCE_USERNAME" \
+  -e "POSTGRES_PASSWORD=$SPRING_DATASOURCE_PASSWORD" postgres:18.7)
+until docker exec "$db" pg_isready -h 127.0.0.1 -U "$SPRING_DATASOURCE_USERNAME"; do sleep 1; done
+export SPRING_DATASOURCE_URL="jdbc:postgresql://$(docker port "$db" 5432/tcp)/daymark_verify"
+cursor_key=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+export SPRING_APPLICATION_JSON="{\"daymark\":{\"cursors\":{\"active-key-id\":\"verify\",\"keys\":{\"verify\":\"$cursor_key\"}}}}"
+```
+
+Supply the `daymark-server` project's ingest DSN through your environment or enter
+it at the shell prompt below. Keep it outside the checkout.
+
+```bash
+read -rsp 'Sentry ingest DSN: ' SENTRY_DSN; printf '\n'
+export SENTRY_DSN
+export DAYMARK_MONITORING_ENABLED=true
+export SENTRY_ENVIRONMENT=local
+export SENTRY_RELEASE="daymark@$(git rev-parse HEAD)"
+java -jar daymark-server/target/daymark-server-1.0.1.jar \
+  --server.address=127.0.0.1 --server.port=0 --daymark.auth.enabled=false \
+  --daymark.auth.environment=local --daymark.ingress.trusted-hops=0 \
+  --daymark.monitoring.verify-local=true
+```
+
+The opt-in startup check runs once per process, after the loopback server starts.
+It logs `Sentry ingest accepted synthetic Daymark event` and the event ID only
+after the ingest endpoint returns HTTP 200. In Sentry, find that event and confirm
+`environment=local`, the build's release, `failure_source=LOCAL_VERIFICATION`,
+and the absence of request data, user data, breadcrumbs, and attachments. Stop the
+server and run `docker stop "$db"` when finished. Omit the verification flag for
+ordinary runs.
+
 ## Tests
 
 ```

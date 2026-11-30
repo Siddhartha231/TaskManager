@@ -44,6 +44,7 @@ final class DeviceLoginService {
     private final DaymarkTokens tokens;
     private final AuthSettings settings;
     private final Clock clock;
+    private final SentryErrorReporter reporter;
     private final SecureRandom random = new SecureRandom();
     private final Map<UUID, Attempt> attempts = new HashMap<>();
     private final Map<String, Rate> rates = new HashMap<>();
@@ -54,12 +55,13 @@ final class DeviceLoginService {
     private int accountResolutionsInFlight;
 
     DeviceLoginService(GitHubDeviceClient github, AccountRepository accounts, DaymarkTokens tokens,
-                       AuthSettings settings, Clock clock) {
+                       AuthSettings settings, Clock clock, SentryErrorReporter reporter) {
         this.github = github;
         this.accounts = accounts;
         this.tokens = tokens;
         this.settings = settings;
         this.clock = clock;
+        this.reporter = reporter;
     }
 
     Started start(String source) {
@@ -214,6 +216,7 @@ final class DeviceLoginService {
             account = accounts.findOrCreate(identity.id());
         } catch (DataAccessException | TransactionException failure) {
             LOG.warn("Daymark could not complete verified sign-in.");
+            reporter.report(failure, SentryErrorReporter.Source.SIGN_IN_STORAGE);
             throw failAttempt(attempt);
         } finally {
             synchronized (this) {
@@ -229,6 +232,7 @@ final class DeviceLoginService {
             }
         } catch (JwtEncodingException failure) {
             LOG.warn("Daymark could not complete verified sign-in.");
+            reporter.report(failure, SentryErrorReporter.Source.SIGN_IN_TOKEN);
             throw failAttempt(attempt);
         }
     }

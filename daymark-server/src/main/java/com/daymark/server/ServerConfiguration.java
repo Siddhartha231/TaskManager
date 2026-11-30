@@ -113,6 +113,7 @@ class ServerConfiguration {
                 // The API uses explicit bearer headers and does not authenticate with cookies.
                 .csrf(csrf -> csrf.ignoringRequestMatchers("/api/v1/**"))
                 .authorizeHttpRequests(auth -> auth
+                        .requestMatchers(HttpMethod.GET, OpenApiDocumentation.PUBLIC_RESOURCES).permitAll()
                         .requestMatchers(HttpMethod.GET, TaskController.TASKS_PATH, ChangeController.CHANGES_PATH)
                         .authenticated()
                         .requestMatchers(HttpMethod.POST, TaskController.TASKS_PATH).authenticated()

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.oauth2.jwt.JwtEncodingException;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Clock;
@@ -32,6 +33,7 @@ class DeviceLoginServiceTest {
     private final GitHubDeviceClient github = mock(GitHubDeviceClient.class);
     private final AccountRepository accounts = mock(AccountRepository.class);
     private final DaymarkTokens tokens = mock(DaymarkTokens.class);
+    private final SentryErrorReporter reporter = mock(SentryErrorReporter.class);
     private DeviceLoginService login;
 
     @BeforeEach
@@ -44,7 +46,7 @@ class DeviceLoginServiceTest {
         when(github.start()).thenReturn(new GitHubDeviceClient.DeviceCode("device", "ABCD-1234", 900, 5));
         when(github.poll("device")).thenReturn(approval);
         when(github.identify(approval)).thenReturn(new GitHubDeviceClient.Identity(101, "alice"));
-        login = new DeviceLoginService(github, accounts, tokens, settings, clock);
+        login = new DeviceLoginService(github, accounts, tokens, settings, clock, reporter);
     }
 
     @Test
@@ -61,11 +63,25 @@ class DeviceLoginServiceTest {
 
     @Test
     void databaseFailureEndsAConsumedGitHubGrantWithoutReplayingAToken() {
-        when(accounts.findOrCreate(101)).thenThrow(new DataAccessResourceFailureException("synthetic failure"));
+        var failure = new DataAccessResourceFailureException("synthetic failure");
+        when(accounts.findOrCreate(101)).thenThrow(failure);
         var session = startAndAdvance();
         assertEquals("restart_required", pollFailure(session));
         assertEquals("login_failed", pollFailure(session));
+        verify(reporter).report(failure, SentryErrorReporter.Source.SIGN_IN_STORAGE);
         verifyNoInteractions(tokens);
+    }
+
+    @Test
+    void signingFailureIsReportedOnceAndTheAttemptKeepsItsTerminalResult() {
+        UUID account = UUID.randomUUID();
+        var failure = new JwtEncodingException("synthetic signing failure");
+        when(accounts.findOrCreate(101)).thenReturn(account);
+        when(tokens.issue(account)).thenThrow(failure);
+        var session = startAndAdvance();
+        assertEquals("restart_required", pollFailure(session));
+        assertEquals("login_failed", pollFailure(session));
+        verify(reporter).report(failure, SentryErrorReporter.Source.SIGN_IN_TOKEN);
     }
 
     @Test
@@ -201,6 +217,7 @@ class DeviceLoginServiceTest {
         assertEquals("alice", signedIn.account().githubLogin());
         verify(github, times(2)).poll("device");
         verify(tokens).issue(account);
+        verifyNoInteractions(reporter);
     }
 
     private DeviceLoginService.Started startAndAdvance() {
