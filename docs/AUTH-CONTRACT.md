@@ -65,3 +65,13 @@ For rotation, add the next public key to the verification ring before making its
 - Run one backend instance until deployments share sign-in attempt state and rate limits. Keep credentials and auth payloads out of proxy logs, tracing, and error reports.
 - Fix the legacy year-zero receipt replay defect before deployment. [Issue #21](https://github.com/Siddhartha231/TaskManager/issues/21)
 - Share the `0001-01-01` through `9999-12-31` date rule on the desktop before enabling synchronization. [Issue #22](https://github.com/Siddhartha231/TaskManager/issues/22)
+
+## Manual verification before staging
+
+Run these checks manually before promoting to restricted staging and record the results in the PR without user codes, tokens, or secrets:
+
+- [ ] On loopback with the real GitHub OAuth app and a test GitHub account, confirm the GitHub consent screen displays the expected app name and zero requested scopes.
+- [ ] Sign in with two distinct GitHub accounts and confirm they receive distinct Daymark account UUIDs.
+- [ ] Restart the server, sign in again with the same GitHub account, and confirm it receives the same Daymark account UUID.
+- [ ] Deny authorization on GitHub and let a user code expire; confirm both flows end cleanly with the expected terminal state.
+- [ ] Sign in from the installed desktop app against an HTTPS origin and confirm the session completes cleanly.
