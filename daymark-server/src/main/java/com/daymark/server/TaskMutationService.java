@@ -1,6 +1,7 @@
 package com.daymark.server;
 
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.TaskValidation;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
@@ -121,7 +122,8 @@ class TaskMutationService {
         // Thrown before any task row is written; the transaction also rolls back the advanced account version.
         if (!TaskWrite.supportedDueDate(due)) {
             throw ApiException.validation(List.of(new ApiError.FieldError("due_date", "out_of_range",
-                    "Completing this task would schedule its next occurrence outside 0001-01-01 through 9999-12-31.")));
+                    "Completing this task would schedule its next occurrence outside "
+                            + TaskValidation.DUE_DATE_RANGE + ".")));
         }
         return new TaskEntry(edited.accountId(), child, edited.title(), edited.description(), due,
                 edited.priority(), edited.recurrence(), false, local, now, null, edited.version());

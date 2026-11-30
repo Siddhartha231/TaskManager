@@ -191,6 +191,36 @@ class TaskMutationServiceTest {
         verifyReceiptOnly();
     }
 
+    // The successor check uses the same shared range as the desktop, so both clients refuse the
+    // same completion instead of the desktop queuing one the server rejects.
+    @Test
+    void recurringCompletionWhoseSuccessorWouldLeaveTheRangeRollsBackBeforeAnyWrite() {
+        when(repository.find(ACCOUNT, TASK)).thenReturn(Optional.of(new TaskEntry(ACCOUNT, TASK, "Last day", null,
+                LocalDate.parse("9999-12-31"), Priority.HIGH, Recurrence.DAILY, false, CREATED, NOW, null, 7)));
+        TaskWrite completion = TaskWrite.parse(json.readTree("""
+                {"title":"Last day","description":null,"due_date":"9999-12-31","priority":"HIGH",
+                 "recurrence":"DAILY","done":true}
+                """), TASK);
+
+        var error = assertThrows(ApiException.class, () -> service.execute(ACCOUNT, OPERATION, PUT, TASK, completion));
+
+        assertEquals(HttpStatus.UNPROCESSABLE_CONTENT, error.status);
+        assertEquals("validation_failed", error.error.code());
+        assertEquals(List.of("due_date"), error.error.errors().stream().map(ApiError.FieldError::field).toList());
+        assertEquals(List.of("out_of_range"), error.error.errors().stream().map(ApiError.FieldError::code).toList());
+        assertEquals("Completing this task would schedule its next occurrence outside 0001-01-01 through 9999-12-31.",
+                error.error.errors().get(0).message());
+        // the parent edit, the successor, the event and the receipt are all left unwritten
+        var order = inOrder(repository);
+        order.verify(repository).lockAccount(ACCOUNT);
+        order.verify(repository).findReceipt(ACCOUNT, OPERATION);
+        order.verify(repository).find(ACCOUNT, TASK);
+        order.verify(repository).advanceVersion(ACCOUNT);
+        order.verify(repository).hasSuccessor(ACCOUNT, TASK);
+        order.verify(repository).find(ACCOUNT, SUCCESSOR);
+        verifyNoMoreInteractions(repository);
+    }
+
     @Test
     void replaysStoredReceiptForOutOfRangeWriteWithoutValidatingRange() {
         byte[] storedBody = "{\"id\":\"%s\",\"due_date\":\"0000-02-29\"}".formatted(TASK)
