@@ -44,6 +44,19 @@ Create, update, and delete are explicit operations. A create for an existing tas
 
 The UI reads and writes local storage. Each local mutation and its queued operation commit together before the UI reports that the edit was saved locally. The outbox survives application restarts, and related operations such as a create followed by an edit keep their order when sent. Pending edits remain separate from the last confirmed server state, so pulls do not erase pending work. Acknowledgments clear the matching pending operation. Applying a remote change never creates an outbox entry. Tasks, pending operations, and cursors are scoped to the account on both clients.
 
+### 9. Due-date write range and legacy rows
+
+Both clients accept a `due_date` only from `0001-01-01` through `9999-12-31`, inclusive; no date (`null`) stays allowed. The range is defined once, in [`TaskValidation`](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java) in `daymark-core`, and the desktop (`TaskService`, `QuickAddParser`, the `TaskEditor` dialog, CSV import) and the server ([`TaskWrite`](../daymark-server/src/main/java/com/daymark/server/TaskWrite.java)) apply that one definition, so a date the desktop stores can always be uploaded. The server contract does not change: a new operation outside the range gets `422 validation_failed` with field `due_date` and code `out_of_range`, an identical retry of an operation committed before the rule replays its stored response, and a completion whose successor would fall outside the range rolls back as a whole.
+
+Desktop rules that follow from it:
+
+- **New writes.** Creating, editing, quick add and CSV import refuse an out-of-range date with the shared message, the way they refuse a blank title. CSV import keeps its policy of skipping invalid rows and importing the rest; the status line names every skipped row and the reason instead of failing silently.
+- **Recurring completion.** The service computes the successor before writing the completion. When the next occurrence would fall after `9999-12-31`, the completion is refused with a message and the task stays undone, matching the server, which rejects the whole completion. A parent is never left completed without its required successor.
+- **Legacy rows.** A desktop database can already hold out-of-range dates from earlier versions. They are read, listed and exported exactly as stored; startup is never blocked and nothing is rewritten or deleted. The task list marks them with ⚠ and a tooltip. No new write may carry such a date: editing, marking done or undone, or re-importing a legacy row is refused until the user changes or clears its date in the editor, which is the explicit correction step. Undoing a delete re-creates the row exactly as it was stored, so it stays a legacy row.
+- **Linking and first upload.** After explicit account linking, legacy rows with an out-of-range date are excluded from the first upload and never enter the outbox, so no queued operation can be one the server permanently rejects with 422. They are flagged for the user and upload normally once their date is corrected or cleared. Nothing is uploaded, corrected or removed automatically.
+
+The upload preview and the sync flag belong to the Phase 2 client work; the desktop already shows the row marker.
+
 ## Examples
 
 The examples use `T` for one task UUID and begin with both clients at pull cursor `40`.
@@ -60,7 +73,7 @@ The [Phase 1 task API contract](API-CONTRACT.md) defines the endpoint paths, req
 
 ## Unresolved questions
 
-- How should the UI show an initial upload preview, help users handle independently migrated duplicates, and present terminal conflicts or blocked follow-up edits?
+- How should the UI show an initial upload preview, help users handle independently migrated duplicates and the legacy out-of-range rows that decision 9 keeps out of the first upload, and present terminal conflicts or blocked follow-up edits?
 - When should a later release compact history, and how will clients resynchronize after an expired cursor or a server restore while preserving pending work?
 
 ## Verification for future implementation
