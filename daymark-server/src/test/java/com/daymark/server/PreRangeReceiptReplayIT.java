@@ -1,21 +1,23 @@
 package com.daymark.server;
 
 import com.jayway.jsonpath.JsonPath;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.web.context.WebApplicationContext;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.testcontainers.junit.jupiter.Container;
@@ -43,26 +45,20 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 
-@SpringBootTest
-@AutoConfigureMockMvc
+/**
+ * Upgrade regression for receipts written by the pre-range implementation (09a0b77). Each test gets its own
+ * disposable database: migrated to V1 only, loaded with the historical rows exactly as that code committed them,
+ * then upgraded by the application's own Flyway run (V2 backfills accounts) before the identical retries.
+ */
 @Testcontainers
-@Import(PreRangeReceiptReplayIT.FixedClock.class)
 class PreRangeReceiptReplayIT {
     @Container
     private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer(DockerImageName.parse(
             "postgres@sha256:e742a2668255221388004f3a42b6150a2103f5054ab3a4a93ae9e4f01e551c35"));
 
-    @DynamicPropertySource
-    static void database(DynamicPropertyRegistry properties) {
-        properties.add("spring.datasource.url", POSTGRES::getJdbcUrl);
-        properties.add("spring.datasource.username", POSTGRES::getUsername);
-        properties.add("spring.datasource.password", POSTGRES::getPassword);
-        properties.add("spring.flyway.url", POSTGRES::getJdbcUrl);
-        properties.add("spring.flyway.user", POSTGRES::getUsername);
-        properties.add("spring.flyway.password", POSTGRES::getPassword);
-        properties.add("daymark.cursors.active-key-id", () -> "test");
-        properties.add("daymark.cursors.keys.test", () -> "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-    }
+    private String database;
+    private String url;
+    private ConfigurableApplicationContext app;
 
     @TestConfiguration(proxyBeanMethods = false)
     static class FixedClock {
@@ -112,14 +108,59 @@ class PreRangeReceiptReplayIT {
                     + "2264656c657465645f6174223a6e756c6c2c"
                     + "2276657273696f6e223a2233227d");
 
-    @Autowired MockMvc mvc;
-    @Autowired DataSource dataSource;
+    private MockMvc mvc;
+    private DataSource dataSource;
 
     @BeforeEach
-    void loadHistoricalFixture() throws Exception {
+    void upgradeHistoricalDatabase() throws Exception {
+        database = "replay_" + UUID.randomUUID().toString().replace("-", "");
+        try (Connection admin = java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             Statement s = admin.createStatement()) {
+            s.execute("CREATE DATABASE " + database);
+        }
+        url = "jdbc:postgresql://" + POSTGRES.getHost() + ":"
+                + POSTGRES.getMappedPort(PostgreSQLContainer.POSTGRESQL_PORT) + "/" + database;
+        dataSource = new DriverManagerDataSource(url, POSTGRES.getUsername(), POSTGRES.getPassword());
+
+        // The schema the pre-range implementation ran against.
+        Flyway.configure().dataSource(dataSource).locations("classpath:db/migration").target("1").load().migrate();
         try (Connection c = dataSource.getConnection(); Statement s = c.createStatement()) {
-            s.execute("TRUNCATE account_change_counters, change_events, tasks, operation_receipts");
             ScriptUtils.executeSqlScript(c, new ClassPathResource("fixtures/pre-range-year-zero-receipts.sql"));
+            try (ResultSet rs = s.executeQuery("SELECT to_regclass('public.accounts') IS NULL")) {
+                rs.next();
+                assertEquals(true, rs.getBoolean(1), "the fixture must be loaded before the accounts migration");
+            }
+        }
+
+        // Starting the application applies the remaining migrations to the historical data.
+        app = new SpringApplicationBuilder(DaymarkServer.class, FixedClock.class).run(
+                "--spring.datasource.url=" + url,
+                "--spring.datasource.username=" + POSTGRES.getUsername(),
+                "--spring.datasource.password=" + POSTGRES.getPassword(),
+                "--spring.flyway.url=" + url,
+                "--spring.flyway.user=" + POSTGRES.getUsername(),
+                "--spring.flyway.password=" + POSTGRES.getPassword(),
+                "--daymark.cursors.active-key-id=test",
+                "--daymark.cursors.keys.test=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "--server.port=0");
+        mvc = MockMvcBuilders.webAppContextSetup((WebApplicationContext) app)
+                .apply(SecurityMockMvcConfigurers.springSecurity()).build();
+        try (Connection c = dataSource.getConnection()) {
+            assertEquals(1L, count(c, "SELECT count(*) FROM accounts WHERE account_id = ?", ACCOUNT),
+                    "the accounts migration must backfill the historical account");
+        }
+    }
+
+    @AfterEach
+    void dropDatabase() throws Exception {
+        if (app != null) {
+            app.close();
+        }
+        try (Connection admin = java.sql.DriverManager.getConnection(
+                POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+             Statement s = admin.createStatement()) {
+            s.execute("DROP DATABASE IF EXISTS " + database + " WITH (FORCE)");
         }
     }
 
@@ -238,7 +279,10 @@ class PreRangeReceiptReplayIT {
                 .andReturn();
     }
 
-    private static RequestPostProcessor account(UUID id) {
+    /** A signed-in principal: like the other HTTP suites, make sure the account row exists first. */
+    private RequestPostProcessor account(UUID id) {
+        org.springframework.jdbc.core.simple.JdbcClient.create(dataSource)
+                .sql("INSERT INTO accounts(account_id) VALUES (?) ON CONFLICT DO NOTHING").param(id).update();
         return jwt().jwt(token -> token.subject(id.toString()));
     }
 
