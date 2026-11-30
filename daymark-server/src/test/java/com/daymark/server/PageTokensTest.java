@@ -36,6 +36,22 @@ class PageTokensTest {
     }
 
     @Test
+    void signatureBindsSameLengthTokensToTheirEndpointAndAccount() {
+        // Both reads use a 16-byte boundary, so only the HMAC's endpoint and account binding can reject them.
+        PageTokens tokens = fixedTokens();
+        String browse = tokens.issue(ACCOUNT, TaskQueryService.TASKS_PATH, TASK);
+        assertEquals(TASK, tokens.read(browse, ACCOUNT, TaskQueryService.TASKS_PATH));
+        assertThrows(PageTokens.InvalidPageException.class,
+                () -> tokens.read(browse, ACCOUNT, ChangeController.CHANGES_PATH));
+        assertThrows(PageTokens.InvalidPageException.class,
+                () -> tokens.read(browse, ACCOUNT, TaskQueryService.TASKS_PATH + "/"));
+        assertThrows(PageTokens.InvalidPageException.class,
+                () -> tokens.read(browse, new UUID(3, 8), TaskQueryService.TASKS_PATH));
+        assertThrows(PageTokens.InvalidPageException.class,
+                () -> otherTokens().read(browse, ACCOUNT, TaskQueryService.TASKS_PATH));
+    }
+
+    @Test
     void rejectsMalformedKeyConfiguration() {
         assertThrows(IllegalArgumentException.class, () -> tokens("missing", Map.of("test", TEST_KEY)));
         assertThrows(IllegalArgumentException.class, () -> tokens("test", Map.of("test", "short")));
