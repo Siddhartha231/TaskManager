@@ -3,6 +3,7 @@ package com.daymark.ui;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
+import com.daymark.domain.TaskValidation;
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.SQLiteTaskRepository;
 import com.daymark.service.TaskService;
@@ -15,8 +16,10 @@ import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.DatePicker;
 import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
+import javafx.scene.control.TableCell;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
@@ -40,6 +43,7 @@ import java.nio.file.Path;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.temporal.TemporalAdjusters;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -239,6 +243,95 @@ class TaskWorkflowTest {
         assertEquals(LocalDate.now().plusDays(1), next.dueDate());
     }
 
+    // ---- due dates: the shared range, 0001-01-01 through 9999-12-31 ----
+
+    @Test
+    void testEditorKeepsTheDialogOpenWhenTheDueDateIsOutsideTheRange(FxRobot robot) {
+        robot.clickOn("Add Task");
+        robot.clickOn(waitFor(robot, "#titleField").point()).write("Beyond the calendar");
+        DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
+        robot.interact(() -> picker.setValue(LocalDate.of(10000, 1, 1)));
+        clickDialogButton(robot, ButtonType.OK);
+
+        // the dialog stays open, explains, and nothing is saved
+        Label error = (Label) waitFor(robot, "#dueDateError").node();
+        assertTrue(error.isVisible());
+        assertTrue(error.getText().contains(TaskValidation.DUE_DATE_RANGE), error.getText());
+        assertTrue(service.getAllTasks().isEmpty());
+
+        // fixing the date in the same form saves it
+        robot.interact(() -> picker.setValue(LocalDate.of(9999, 12, 31)));
+        clickDialogButton(robot, ButtonType.OK);
+
+        assertEquals(1, service.getAllTasks().size());
+        assertEquals("Beyond the calendar", service.getAllTasks().get(0).title());
+        assertEquals(LocalDate.of(9999, 12, 31), service.getAllTasks().get(0).dueDate());
+    }
+
+    @Test
+    void testEditorAcceptsTheFirstDayOfTheRange(FxRobot robot) {
+        robot.clickOn("Add Task");
+        robot.clickOn(waitFor(robot, "#titleField").point()).write("First day");
+        DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
+        robot.interact(() -> picker.setValue(LocalDate.of(1, 1, 1)));
+        clickDialogButton(robot, ButtonType.OK);
+
+        assertEquals(1, service.getAllTasks().size());
+        assertEquals(LocalDate.of(1, 1, 1), service.getAllTasks().get(0).dueDate());
+    }
+
+    @Test
+    void testQuickAddWithADateOutsideTheRangeShowsTheMessageAndSavesNothing(FxRobot robot) {
+        robot.clickOn("#quickAddField").write("essay due 0000-01-01");
+        robot.push(KeyCode.ENTER);
+
+        waitFor(robot, TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE);
+        clickDialogButton(robot, ButtonType.OK);
+        assertTrue(service.getAllTasks().isEmpty());
+        // the line is still there to be corrected
+        assertEquals("essay due 0000-01-01", robot.lookup("#quickAddField").queryAs(TextField.class).getText());
+    }
+
+    @Test
+    void testLegacyRowWithAnOutOfRangeDateIsListedWithAWarningMarker(FxRobot robot) throws Exception {
+        // a row written by an earlier version, straight into the table
+        try (var statement = db.getConnection().createStatement()) {
+            statement.execute("INSERT INTO tasks (title, description, due_date, priority, done, created_at, recurrence) "
+                    + "VALUES ('Year zero', NULL, '0000-02-29', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+        }
+        // quick add reloads the list, so the legacy row shows up next to the new one
+        robot.clickOn("#quickAddField").write("Fresh task");
+        robot.push(KeyCode.ENTER);
+
+        List<Task> all = service.getAllTasks();
+        assertEquals(2, all.size());
+        assertEquals(LocalDate.of(0, 2, 29), all.get(0).dueDate(), "the stored date is kept as stored");
+        TableView<Task> table = table(robot);
+        assertEquals(2, table.getItems().size());
+
+        // exactly one cell is flagged: the legacy row's Due Date, showing the stored year as 0000
+        List<TableCell<?, ?>> flagged = robot.from(table).lookup(".table-cell").queryAll().stream()
+                .filter(TableCell.class::isInstance)
+                .map(node -> (TableCell<?, ?>) node)
+                .filter(cell -> cell.getTooltip() != null)
+                .toList();
+        assertEquals(1, flagged.size());
+        assertEquals("02/29/0000 \u26a0", flagged.get(0).getText());
+        assertTrue(flagged.get(0).getTooltip().getText().contains(TaskValidation.DUE_DATE_RANGE));
+
+        // marking it done is refused with the explanation and the row is untouched
+        robot.clickOn("Year zero");
+        robot.clickOn("#doneButton");
+        Label message = (Label) waitFor(robot, ".content").node();
+        assertTrue(message.getText().contains("0000-02-29"), message.getText());
+        assertTrue(message.getText().contains("cannot be changed yet"), message.getText());
+        clickDialogButton(robot, ButtonType.OK);
+        all = service.getAllTasks();
+        assertEquals(2, all.size());
+        assertFalse(all.get(0).done());
+        assertEquals(LocalDate.of(0, 2, 29), all.get(0).dueDate());
+    }
+
     // ---- keyboard shortcuts ----
 
     @Test
@@ -392,6 +485,27 @@ class TaskWorkflowTest {
         waitFor(robot, "The file needs a header row with a \"title\" column");
         clickDialogButton(robot, ButtonType.OK);
         assertTrue(service.getAllTasks().isEmpty());
+    }
+
+    @Test
+    void testImportSkipsRowsWithDatesOutsideTheRangeAndReportsThem(FxRobot robot, @TempDir Path folder)
+            throws IOException {
+        File file = folder.resolve("dates.csv").toFile();
+        Files.writeString(file.toPath(), "title,due_date\n"
+                + "Finish lab 4,2026-03-14\n"
+                + "Year zero,0000-02-29\n"
+                + "Last day,9999-12-31\n"
+                + "Far future,+10000-01-01\n");
+
+        robot.interact(() -> browser.importCsv(file));
+
+        // the valid rows are in, each refused row is named with the reason
+        assertEquals(List.of("Finish lab 4", "Last day"),
+                service.getAllTasks().stream().map(Task::title).toList());
+        String status = robot.lookup("#statusLabel").queryAs(Label.class).getText();
+        assertTrue(status.startsWith("Imported 2 tasks, skipped 2: "), status);
+        assertTrue(status.contains("row 2 (\"Year zero\"): " + TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), status);
+        assertTrue(status.contains("row 4 (\"Far future\"): " + TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), status);
     }
 
     @Test

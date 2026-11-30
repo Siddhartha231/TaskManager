@@ -96,4 +96,48 @@ class CsvTasksTest {
         assertTrue(CsvTasks.fromCsv("").isEmpty());
         assertTrue(CsvTasks.fromCsv("title,priority\n").isEmpty());
     }
+
+    // ---- due dates: the parser reads them, the shared range is applied by TaskService ----
+
+    @Test
+    void testDueDatesAtTheRangeBoundariesAndLeapDaysAreRead() {
+        String csv = "title,due_date\n"
+                + "Earliest,0001-01-01\n"
+                + "Latest,9999-12-31\n"
+                + "Leap day,2024-02-29\n"
+                + "Century leap day,2000-02-29\n"
+                + "Not a leap day,2023-02-29\n";
+
+        List<Task> tasks = CsvTasks.fromCsv(csv);
+
+        assertEquals(LocalDate.of(1, 1, 1), tasks.get(0).dueDate());
+        assertEquals(LocalDate.of(9999, 12, 31), tasks.get(1).dueDate());
+        assertEquals(LocalDate.of(2024, 2, 29), tasks.get(2).dueDate());
+        assertEquals(LocalDate.of(2000, 2, 29), tasks.get(3).dueDate());
+        // a day that doesn't exist is not a date: it falls back to no due date, as before
+        assertNull(tasks.get(4).dueDate());
+    }
+
+    @Test
+    void testOutOfRangeDatesAreKeptForTheServiceToRejectInsteadOfBeingDropped() {
+        // the file layer only reads; quietly turning an unsupported date into "no date" would
+        // change the user's data, so the value is passed on and TaskService refuses that row
+        String csv = "title,due_date\n"
+                + "Year zero,0000-02-29\n"
+                + "Signed beyond the range,+10000-01-01\n"
+                + "Unsigned five-digit year,10000-01-01\n";
+
+        List<Task> tasks = CsvTasks.fromCsv(csv);
+
+        assertEquals(3, tasks.size());
+        assertEquals(LocalDate.of(0, 2, 29), tasks.get(0).dueDate());
+        assertEquals(LocalDate.of(10000, 1, 1), tasks.get(1).dueDate());
+        // ISO dates need a sign in front of a five-digit year; without one it is not a date form
+        // the parser knows, so it falls back to no due date like any other unparseable text
+        assertNull(tasks.get(2).dueDate());
+        // a stored legacy date also survives a CSV round trip unchanged
+        assertEquals(LocalDate.of(0, 2, 29), CsvTasks.fromCsv(CsvTasks.toCsv(List.of(tasks.get(0)))).get(0).dueDate());
+        assertEquals(LocalDate.of(10000, 1, 1),
+                CsvTasks.fromCsv(CsvTasks.toCsv(List.of(tasks.get(1)))).get(0).dueDate());
+    }
 }
