@@ -6,6 +6,9 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -15,6 +18,49 @@ class DeviceAuthClientTest {
         assertDoesNotThrow(() -> DeviceAuthClient.validateOrigin("https://example.com"));
         for (String invalid : new String[] {"http://localhost:8080", "http://127.0.0.2", "https://example.com/path", "https://user@example.com", "https://example.com?x=y"}) {
             assertThrows(IllegalArgumentException.class, () -> DeviceAuthClient.validateOrigin(invalid), invalid);
+        }
+    }
+
+    @Test
+    void usesServerPollingDelaysAndDistinguishesDenialExpiryAndCancellation() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var status = new AtomicInteger(202);
+        var body = new AtomicReference<>("{\"status\":\"pending\",\"poll_after_seconds\":7}");
+        server.createContext("/api/v1/auth/github/device/sessions", exchange -> {
+            try (exchange) {
+                int responseStatus = status.get();
+                if (responseStatus == 429 || responseStatus == 503) {
+                    exchange.getResponseHeaders().set("Retry-After", "12");
+                    exchange.sendResponseHeaders(responseStatus, -1);
+                } else {
+                    byte[] response = body.get().getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(responseStatus, response.length);
+                    exchange.getResponseBody().write(response);
+                }
+            }
+        });
+        server.start();
+        try {
+            var client = new DeviceAuthClient("http://127.0.0.1:" + server.getAddress().getPort());
+            var session = new DeviceAuthClient.Session(UUID.randomUUID(), "synthetic-proof", "ABCD-1234",
+                    Instant.now().plusSeconds(600), 5);
+            assertEquals(new DeviceAuthClient.PollResult(null, 7, null), client.poll(session));
+            for (int retryable : new int[] {429, 503}) {
+                status.set(retryable);
+                assertEquals(new DeviceAuthClient.PollResult(null, 12, null), client.poll(session));
+            }
+
+            status.set(410);
+            body.set("{\"code\":\"login_denied\",\"message\":\"synthetic upstream text\"}");
+            assertEquals("GitHub authorization was denied. Please try again.", client.poll(session).error());
+            body.set("{\"code\":\"login_expired\"}");
+            assertEquals("Sign-in expired. Please try again.", client.poll(session).error());
+            body.set("{\"code\":\"login_cancelled\"}");
+            assertEquals("Sign-in was cancelled. Please try again.", client.poll(session).error());
+            body.set("invalid response");
+            assertEquals("This sign-in attempt ended. Please try again.", client.poll(session).error());
+        } finally {
+            server.stop(0);
         }
     }
 

@@ -65,8 +65,10 @@ public final class AccountController implements AutoCloseable {
         dialog.setTitle("Sign in with GitHub");
         dialog.initModality(Modality.NONE);
         message = new Label();
+        message.setId("device-sign-in-message");
         message.setWrapText(true);
         browserButton = new Button("Open GitHub in browser");
+        browserButton.setId("device-open-browser");
         browserButton.setDisable(true);
         browserButton.setOnAction(event -> openBrowser.accept(DeviceAuthClient.VERIFICATION_URI));
         retryButton = new Button("Try again");
@@ -105,7 +107,7 @@ public final class AccountController implements AutoCloseable {
                 Platform.runLater(() -> {
                     if (!active(attempt)) { cancelRemote(activeClient, created); return; }
                     session = created;
-                    message.setText("Enter this code on GitHub: " + created.code()
+                    message.setText("Enter " + created.code() + " at\n" + DeviceAuthClient.VERIFICATION_URI
                             + "\n\nApprove only the code shown on the device in front of you. Waiting for authorization.");
                     browserButton.setDisable(false);
                     schedulePoll(attempt, created.pollSeconds());

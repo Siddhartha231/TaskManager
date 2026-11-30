@@ -84,7 +84,7 @@ public final class DeviceAuthClient {
             return new PollResult(null, 0, switch (status) {
                 case 401 -> "Sign-in session is no longer valid. Please try again.";
                 case 403 -> "This GitHub account is not allowed to sign in.";
-                case 410 -> "Sign-in expired or was cancelled. Please try again.";
+                case 410 -> endedMessage(response.body());
                 case 502 -> "GitHub sign-in must be restarted. Please try again.";
                 default -> "Sign-in failed (HTTP " + status + "). Please try again.";
             });
@@ -103,6 +103,21 @@ public final class DeviceAuthClient {
         } catch (RuntimeException invalidResponse) {
             throw new IOException("Invalid sign-in response.");
         }
+    }
+
+    private String endedMessage(byte[] response) {
+        String code;
+        try {
+            code = required(json.readTree(response), "code");
+        } catch (RuntimeException invalidResponse) {
+            return "This sign-in attempt ended. Please try again.";
+        }
+        return switch (code) {
+            case "login_denied" -> "GitHub authorization was denied. Please try again.";
+            case "login_cancelled" -> "Sign-in was cancelled. Please try again.";
+            case "login_expired" -> "Sign-in expired. Please try again.";
+            default -> "This sign-in attempt ended. Please try again.";
+        };
     }
 
     public void cancel(Session session) throws IOException, InterruptedException {
