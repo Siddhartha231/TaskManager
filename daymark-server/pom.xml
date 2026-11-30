@@ -11,6 +11,7 @@
     <artifactId>daymark-server</artifactId>
     <properties>
         <spring-boot.version>4.2.0</spring-boot.version>
+        <springdoc.version>3.2.1</springdoc.version>
     </properties>
     <dependencyManagement>
         <dependencies>
@@ -64,6 +65,11 @@
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-security-oauth2-resource-server</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+            <version>${springdoc.version}</version>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>

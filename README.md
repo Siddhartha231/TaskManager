@@ -208,6 +208,12 @@ with GitHub** from the desktop. The default decoder rejects all task and change
 requests. Integration tests use signed Daymark tokens and synthetic data in
 disposable PostgreSQL. [Sign-in and configuration](docs/AUTH-CONTRACT.md) · [Task API contract](docs/API-CONTRACT.md)
 
+Open Swagger UI at `http://127.0.0.1:8080/swagger-ui.html` or fetch the OpenAPI 3.1
+JSON at `http://127.0.0.1:8080/v3/api-docs`. The documentation is readable without
+signing in. Task and change requests still require a Daymark bearer token. Use the
+desktop client for GitHub device sign-in, which has its own session proof and
+rejects browser-origin requests.
+
 ## Tests
 
 ```

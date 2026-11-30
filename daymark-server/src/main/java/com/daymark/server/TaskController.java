@@ -29,7 +29,7 @@ import java.util.UUID;
 class TaskController {
     static final String TASKS_PATH = TaskQueryService.TASKS_PATH;
     static final String TASK_PATH = TASKS_PATH + "/{id}";
-    private static final String IDEMPOTENCY_KEY = "Idempotency-Key";
+    static final String IDEMPOTENCY_KEY = "Idempotency-Key";
 
     private final TaskQueryService queryService;
     private final TaskMutationService mutationService;
