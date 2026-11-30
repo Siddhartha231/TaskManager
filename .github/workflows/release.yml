@@ -102,7 +102,7 @@ jobs:
           else
             release="target/dist/$IMAGE/runtime/release"
           fi
-          modules=$(sed -n 's/^MODULES="\(.*\)"$/\1/p' "$release")
+          modules=$(tr -d '\r' < "$release" | sed -n 's/^MODULES="\(.*\)"$/\1/p')
           for module in java.net.http jdk.crypto.ec java.desktop java.sql jdk.crypto.cryptoki; do
             [[ " $modules " == *" $module "* ]] || { echo "Missing runtime module: $module" >&2; exit 1; }
           done
