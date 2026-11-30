@@ -23,10 +23,13 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /** Owns in-memory account state and the lifetime of the sign-in dialog. */
 public final class AccountController implements AutoCloseable {
     private final Consumer<String> openBrowser;
+    private final Function<String, DeviceAuthClient> clientFactory;
+    private final Object attemptLock = new Object();
     private final ScheduledExecutorService workers = Executors.newScheduledThreadPool(2, runnable -> {
         Thread thread = new Thread(runnable, "daymark-device-auth");
         thread.setDaemon(true);
@@ -39,7 +42,7 @@ public final class AccountController implements AutoCloseable {
     private final PauseTransition expiry = new PauseTransition();
     private volatile long generation;
     private volatile boolean closed;
-    private DeviceAuthClient client;
+    private volatile DeviceAuthClient client;
     private Session session;
     private Account account;
     private ScheduledFuture<?> pending;
@@ -49,7 +52,12 @@ public final class AccountController implements AutoCloseable {
     private Button retryButton;
 
     public AccountController(Consumer<String> openBrowser) {
+        this(openBrowser, DeviceAuthClient::new);
+    }
+
+    AccountController(Consumer<String> openBrowser, Function<String, DeviceAuthClient> clientFactory) {
         this.openBrowser = openBrowser;
+        this.clientFactory = clientFactory;
         status.setDisable(true);
         signOut.setDisable(true);
         signIn.setOnAction(event -> showSignIn());
@@ -91,22 +99,28 @@ public final class AccountController implements AutoCloseable {
         message.setText("Starting GitHub sign-in...\n\nYour tasks are stored on this device.");
         retryButton.setVisible(false);
         browserButton.setDisable(true);
+        String origin = System.getProperty("daymark.api-origin", "http://127.0.0.1:8080");
         try {
-            client = new DeviceAuthClient(System.getProperty("daymark.api-origin", "http://127.0.0.1:8080"));
+            DeviceAuthClient.validateOrigin(origin);
         } catch (IllegalArgumentException ex) {
             fail("Invalid daymark.api-origin. Use an HTTPS origin or literal HTTP loopback origin.");
             return;
         }
-        DeviceAuthClient activeClient = client;
         // Once a start is sent, let it return the proof needed to cancel even if the dialog closes.
         workers.execute(() -> {
             if (closed || generation != attempt) return;
             try {
+                DeviceAuthClient activeClient = getClient(origin);
+                if (closed || generation != attempt) return;
                 Session created = activeClient.start();
-                if (closed || generation != attempt) { cancelRemote(activeClient, created); return; }
+                boolean cancelled;
+                synchronized (attemptLock) {
+                    cancelled = closed || generation != attempt;
+                    if (!cancelled) session = created;
+                }
+                if (cancelled) { cancelRemote(activeClient, created); return; }
                 Platform.runLater(() -> {
-                    if (!active(attempt)) { cancelRemote(activeClient, created); return; }
-                    session = created;
+                    if (!active(attempt)) return;
                     message.setText("Enter " + created.code() + " at\n" + DeviceAuthClient.VERIFICATION_URI
                             + "\n\nApprove only the code shown on the device in front of you. Waiting for authorization.");
                     browserButton.setDisable(false);
@@ -116,6 +130,11 @@ public final class AccountController implements AutoCloseable {
                 Platform.runLater(() -> { if (active(attempt)) fail("Could not start sign-in. Check the API connection and try again."); });
             }
         });
+    }
+
+    private synchronized DeviceAuthClient getClient(String origin) {
+        if (client == null) client = clientFactory.apply(origin);
+        return client;
     }
 
     private boolean active(long attempt) { return !closed && dialog != null && generation == attempt; }
@@ -170,24 +189,23 @@ public final class AccountController implements AutoCloseable {
         signOut.setDisable(true);
     }
     private void cancelAttempt() {
-        generation++;
+        Session previous;
+        synchronized (attemptLock) {
+            generation++;
+            previous = session;
+            session = null;
+        }
         if (pending != null) pending.cancel(true);
         pending = null;
-        Session previous = session;
         DeviceAuthClient previousClient = client;
-        session = null;
         if (previous != null && previousClient != null) cancelRemote(previousClient, previous);
     }
     private void cancelRemote(DeviceAuthClient activeClient, Session previous) {
         try {
             workers.execute(() -> { try { activeClient.cancel(previous); } catch (Exception ignored) { } });
         } catch (java.util.concurrent.RejectedExecutionException ignored) {
-            // A start response may arrive after shutdown; still try to cancel it.
-            Thread cleanup = new Thread(() -> {
-                try { activeClient.cancel(previous); } catch (Exception ignoredFailure) { }
-            }, "daymark-device-auth-cleanup");
-            cleanup.setDaemon(true);
-            cleanup.start();
+            // A start response may arrive after shutdown, on a worker thread.
+            try { activeClient.cancel(previous); } catch (Exception ignoredFailure) { }
         }
     }
     @Override public void close() {
@@ -196,5 +214,15 @@ public final class AccountController implements AutoCloseable {
         expiry.stop();
         account = null;
         workers.shutdown();
+        Thread cleanup = new Thread(() -> {
+            try {
+                while (!workers.awaitTermination(1, TimeUnit.DAYS)) { }
+                if (client != null) client.close();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }, "daymark-device-auth-cleanup");
+        cleanup.setDaemon(true);
+        cleanup.start();
     }
 }

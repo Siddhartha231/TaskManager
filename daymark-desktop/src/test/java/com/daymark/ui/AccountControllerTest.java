@@ -3,6 +3,8 @@ package com.daymark.ui;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import javafx.application.Platform;
+import com.daymark.auth.DeviceAuthClient;
 import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
@@ -37,13 +39,17 @@ class AccountControllerTest {
     private static final String VERIFICATION_URI = "https://github.com/login/device";
     private static final String API_ORIGIN = "daymark.api-origin";
     private final AtomicReference<String> openedUri = new AtomicReference<>();
+    private final AtomicReference<Boolean> factoryOnFxThread = new AtomicReference<>();
     private AccountController accounts;
     private HttpServer server;
     private String previousOrigin;
 
     @Start
     void start(Stage stage) {
-        accounts = new AccountController(openedUri::set);
+        accounts = new AccountController(openedUri::set, origin -> {
+            factoryOnFxThread.set(Platform.isFxApplicationThread());
+            return new DeviceAuthClient(origin);
+        });
         stage.setScene(new Scene(new MenuBar(accounts.menu()), 320, 80));
         stage.show();
     }
@@ -97,6 +103,7 @@ class AccountControllerTest {
         try {
             robot.interact(() -> accounts.menu().getItems().get(2).fire());
             assertTrue(receivedStart.await(10, TimeUnit.SECONDS));
+            assertEquals(Boolean.FALSE, factoryOnFxThread.get());
             robot.interact(() -> signInDialog().close());
             releaseStart.countDown();
             assertTrue(receivedCancel.await(10, TimeUnit.SECONDS));

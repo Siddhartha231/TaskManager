@@ -50,6 +50,12 @@ class DeviceAuthClientTest {
                 assertEquals(new DeviceAuthClient.PollResult(null, 12, null), client.poll(session));
             }
 
+            status.set(502);
+            body.set("{\"code\":\"sign_in_interrupted\",\"message\":\"ignored\"}");
+            assertEquals("GitHub may have completed sign-in, but the response was lost. Start sign-in again.", client.poll(session).error());
+            body.set("{\"code\":\"future_error\",\"message\":\"A future error occurred.\"}");
+            assertEquals("A future error occurred.", client.poll(session).error());
+
             status.set(410);
             body.set("{\"code\":\"login_denied\",\"message\":\"synthetic upstream text\"}");
             assertEquals("GitHub authorization was denied. Please try again.", client.poll(session).error());

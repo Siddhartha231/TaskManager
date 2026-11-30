@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 /** Client for the device session endpoints. No credentials are written to disk. */
-public final class DeviceAuthClient {
+public final class DeviceAuthClient implements AutoCloseable {
     public static final String VERIFICATION_URI = "https://github.com/login/device";
     private static final String PATH = "/api/v1/auth/github/device/sessions";
     private static final Duration TIMEOUT = Duration.ofSeconds(20);
@@ -85,7 +85,7 @@ public final class DeviceAuthClient {
                 case 401 -> "Sign-in session is no longer valid. Please try again.";
                 case 403 -> "This GitHub account is not allowed to sign in.";
                 case 410 -> endedMessage(response.body());
-                case 502 -> "GitHub sign-in must be restarted. Please try again.";
+                case 502 -> restartMessage(response.body());
                 default -> "Sign-in failed (HTTP " + status + "). Please try again.";
             });
         }
@@ -104,6 +104,21 @@ public final class DeviceAuthClient {
             throw new IOException("Invalid sign-in response.");
         }
     }
+
+    private String restartMessage(byte[] response) {
+        try {
+            JsonNode body = json.readTree(response);
+            String code = required(body, "code");
+            if ("sign_in_interrupted".equals(code)) {
+                return "GitHub may have completed sign-in, but the response was lost. Start sign-in again.";
+            }
+            return required(body, "message");
+        } catch (RuntimeException invalidResponse) {
+            return "GitHub sign-in must be restarted. Please try again.";
+        }
+    }
+
+    @Override public void close() { http.close(); }
 
     private String endedMessage(byte[] response) {
         String code;
