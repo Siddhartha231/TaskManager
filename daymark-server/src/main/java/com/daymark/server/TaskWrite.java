@@ -16,13 +16,15 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 record TaskWrite(UUID id, LocalDateTime createdAt, String title, String description, LocalDate dueDate,
-                 Priority priority, Recurrence recurrence, boolean done) {
+                 Priority priority, Recurrence recurrence, boolean done, boolean dueDateOutOfRange) {
     private static final Set<String> EDITABLE =
             Set.of("title", "description", "due_date", "priority", "recurrence", "done");
     private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     private static final Pattern DATE_TEXT = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
     static final LocalDate MIN_DUE_DATE = LocalDate.of(1, 1, 1);
     static final LocalDate MAX_DUE_DATE = LocalDate.of(9999, 12, 31);
+    static final ApiError.FieldError DUE_DATE_OUT_OF_RANGE = new ApiError.FieldError(
+            "due_date", "out_of_range", "Use a date from 0001-01-01 through 9999-12-31.");
 
     static boolean supportedDueDate(LocalDate date) {
         return !date.isBefore(MIN_DUE_DATE) && !date.isAfter(MAX_DUE_DATE);
@@ -57,16 +59,17 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
         Recurrence recurrence = fields.enumValue("recurrence", Recurrence.class, Recurrence.NONE);
         boolean done = fields.done();
 
-        if (!fields.errors.isEmpty()) {
+        if (fields.errors.size() > (fields.dueDateOutOfRange ? 1 : 0)) {
             throw ApiException.validation(fields.errors);
         }
-        return new TaskWrite(id, created, title, description, due, priority, recurrence, done);
+        return new TaskWrite(id, created, title, description, due, priority, recurrence, done, fields.dueDateOutOfRange);
     }
 
     private static final class Fields {
         private final JsonNode body;
         private final boolean create;
         private final List<ApiError.FieldError> errors = new ArrayList<>();
+        private boolean dueDateOutOfRange;
 
         Fields(JsonNode body, boolean create) {
             this.body = body;
@@ -155,8 +158,8 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
                 return null;
             }
             if (!supportedDueDate(date)) {
-                error("due_date", "out_of_range", "Use a date from 0001-01-01 through 9999-12-31.");
-                return null;
+                dueDateOutOfRange = true;
+                errors.add(DUE_DATE_OUT_OF_RANGE);
             }
             return date;
         }

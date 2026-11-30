@@ -31,17 +31,51 @@ class TaskWriteTest {
     @Test
     void acceptsTheInclusiveDueDateBoundsOnCreateAndUpdate() {
         for (String bound : List.of("0001-01-01", "9999-12-31")) {
-            assertEquals(LocalDate.parse(bound), TaskWrite.parse(create(bound), null).dueDate());
-            assertEquals(LocalDate.parse(bound), TaskWrite.parse(update(bound), TARGET).dueDate());
+            TaskWrite created = TaskWrite.parse(create(bound), null);
+            assertEquals(LocalDate.parse(bound), created.dueDate());
+            assertFalse(created.dueDateOutOfRange());
+
+            TaskWrite updated = TaskWrite.parse(update(bound), TARGET);
+            assertEquals(LocalDate.parse(bound), updated.dueDate());
+            assertFalse(updated.dueDateOutOfRange());
         }
     }
 
     @Test
-    void rejectsRealDatesBeforeTheMinimumAsOutOfRange() {
+    void defersOutOfRangeCheckForRealYearZeroDatesWhilePreservingParsedDate() {
         for (String early : List.of("0000-12-31", "0000-01-01", "0000-02-29")) {
-            assertDueDateError(create(early), null, "out_of_range");
-            assertDueDateError(update(early), TARGET, "out_of_range");
+            TaskWrite created = TaskWrite.parse(create(early), null);
+            assertEquals(LocalDate.parse(early), created.dueDate());
+            assertTrue(created.dueDateOutOfRange());
+
+            TaskWrite updated = TaskWrite.parse(update(early), TARGET);
+            assertEquals(LocalDate.parse(early), updated.dueDate());
+            assertTrue(updated.dueDateOutOfRange());
         }
+    }
+
+    @Test
+    void throwsOutOfRangeTogetherWithOtherValidationErrors() {
+        JsonNode createWithBlankTitle = JSON.readTree("{\"id\":\"" + TARGET + "\",\"created_at\":\"2026-02-28T09:00:00\","
+                + "\"title\":\"   \",\"due_date\":\"0000-02-29\"}");
+        ApiException createEx = assertThrows(ApiException.class, () -> TaskWrite.parse(createWithBlankTitle, null));
+        assertEquals(HttpStatus.UNPROCESSABLE_CONTENT, createEx.status);
+        assertEquals("validation_failed", createEx.error.code());
+        assertEquals(List.of("title", "due_date"),
+                createEx.error.errors().stream().map(ApiError.FieldError::field).toList());
+        assertEquals(List.of("blank", "out_of_range"),
+                createEx.error.errors().stream().map(ApiError.FieldError::code).toList());
+
+        JsonNode updateWithUnknownField = JSON.readTree("{\"title\":\"t\",\"description\":null,"
+                + "\"due_date\":\"0000-12-31\",\"priority\":\"MEDIUM\",\"recurrence\":\"NONE\",\"done\":false,"
+                + "\"extra\":\"nope\"}");
+        ApiException updateEx = assertThrows(ApiException.class, () -> TaskWrite.parse(updateWithUnknownField, TARGET));
+        assertEquals(HttpStatus.UNPROCESSABLE_CONTENT, updateEx.status);
+        assertEquals("validation_failed", updateEx.error.code());
+        assertEquals(List.of("extra", "due_date"),
+                updateEx.error.errors().stream().map(ApiError.FieldError::field).toList());
+        assertEquals(List.of("unknown_field", "out_of_range"),
+                updateEx.error.errors().stream().map(ApiError.FieldError::code).toList());
     }
 
     @Test

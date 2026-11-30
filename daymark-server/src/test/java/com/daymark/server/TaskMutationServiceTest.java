@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -165,6 +166,77 @@ class TaskMutationServiceTest {
         assertEquals("8", changes.get(1).get("task").get("version").stringValue());
         assertEquals(200, result.status());
         assertArrayEquals(result.body(), receipt.getValue().body());
+    }
+
+    @Test
+    void rejectsNewYearZeroWriteBeforeReadingOrWritingTask() {
+        TaskWrite yearZeroCreate = TaskWrite.parse(json.readTree("""
+                {"id":"%s","created_at":"%s","title":"Legacy","due_date":"0000-02-29"}
+                """.formatted(TASK, CREATED)), null);
+        var createError = assertThrows(ApiException.class,
+                () -> service.execute(ACCOUNT, OPERATION, POST, TASK, yearZeroCreate));
+        assertEquals(HttpStatus.UNPROCESSABLE_CONTENT, createError.status);
+        assertEquals(List.of(TaskWrite.DUE_DATE_OUT_OF_RANGE), createError.error.errors());
+        verifyReceiptOnly();
+
+        clearInvocations(repository);
+        TaskWrite yearZeroUpdate = TaskWrite.parse(json.readTree("""
+                {"title":"Legacy","description":null,"due_date":"0000-12-31","priority":"MEDIUM",
+                 "recurrence":"NONE","done":false}
+                """), TASK);
+        var updateError = assertThrows(ApiException.class,
+                () -> service.execute(ACCOUNT, OPERATION, PUT, TASK, yearZeroUpdate));
+        assertEquals(HttpStatus.UNPROCESSABLE_CONTENT, updateError.status);
+        assertEquals(List.of(TaskWrite.DUE_DATE_OUT_OF_RANGE), updateError.error.errors());
+        verifyReceiptOnly();
+    }
+
+    @Test
+    void replaysStoredReceiptForOutOfRangeWriteWithoutValidatingRange() {
+        byte[] storedBody = "{\"id\":\"%s\",\"due_date\":\"0000-02-29\"}".formatted(TASK)
+                .getBytes(StandardCharsets.UTF_8);
+        byte[] expectedFingerprint = computeFingerprint("Outline", "0000-02-29");
+        when(repository.findReceipt(ACCOUNT, OPERATION)).thenReturn(Optional.of(
+                new Receipt("POST", TASK, expectedFingerprint, 201, storedBody)));
+
+        TaskWrite replayWrite = TaskWrite.parse(json.readTree("""
+                {"id":"%s","created_at":"%s","title":"  Outline  ","due_date":"0000-02-29"}
+                """.formatted(TASK, CREATED)), null);
+        var replay = service.execute(ACCOUNT, OPERATION, POST, TASK, replayWrite);
+        assertEquals(201, replay.status());
+        assertArrayEquals(storedBody, replay.body());
+        verifyReceiptOnly();
+    }
+
+    private byte[] computeFingerprint(String title, String dueDate) {
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            var buffer = new java.io.ByteArrayOutputStream();
+            var out = new java.io.DataOutputStream(buffer);
+            out.writeByte(1);
+            out.writeBoolean(true);
+            writeText(out, title);
+            writeText(out, null);
+            writeText(out, dueDate);
+            writeText(out, "MEDIUM");
+            writeText(out, "NONE");
+            out.writeBoolean(false);
+            writeText(out, CREATED.toString());
+            out.flush();
+            byte[] versioned = new byte[33];
+            versioned[0] = 1;
+            System.arraycopy(digest.digest(buffer.toByteArray()), 0, versioned, 1, 32);
+            return versioned;
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private static void writeText(java.io.DataOutputStream out, String text) throws java.io.IOException {
+        out.writeInt(text == null ? -1 : text.length());
+        if (text != null) {
+            out.writeChars(text);
+        }
     }
 
     private void verifyReceiptOnly() {

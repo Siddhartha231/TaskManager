@@ -52,6 +52,9 @@ class TaskMutationService {
             }
             return new Result(prior.status(), prior.body());
         }
+        if (request != null && request.dueDateOutOfRange()) {
+            throw ApiException.validation(List.of(TaskWrite.DUE_DATE_OUT_OF_RANGE));
+        }
 
         TaskEntry current = repository.find(account, target).orElse(null);
         if (method == Method.POST && current != null) {
