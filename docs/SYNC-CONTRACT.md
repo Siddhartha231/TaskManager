@@ -34,7 +34,7 @@ A timestamp query with a UUID tie-breaker needs less storage, but a write with a
 
 ### 6. Last-write-wins
 
-For edits to a live task, the last accepted write in server commit order wins for the whole task. A delayed offline edit can overwrite a newer-looking edit on another device. Fields are not merged. Deletion keeps its separate tombstone rule. Recurring completion updates the parent and creates its successor together, with a stable successor UUID derived from the parent UUID. One occurrence gets at most one successor, including when two clients complete it or when it is marked undone and done again.
+For edits to a live task, the last accepted write in server commit order wins for the whole task. A delayed offline edit can overwrite a newer-looking edit on another device. Fields are not merged. Deletion keeps its separate tombstone rule. Recurring completion updates the parent and creates its successor together, with a stable successor UUID derived from the parent UUID. One occurrence gets at most one successor, including when two clients complete it or when it is marked undone and done again. The [approved UTC and UUIDv5 rules](API-CONTRACT.md#approved-lesson-10-recurrence-interoperability) define which successor every implementation derives.
 
 ### 7. Retry and idempotency
 

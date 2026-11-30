@@ -31,7 +31,7 @@ class TaskQueryService {
         return new Page(List.copyOf(visible), nextPage);
     }
 
-    private static int pageSize(String limit) {
+    static int pageSize(String limit) {
         int count;
         try {
             count = limit == null ? DEFAULT_LIMIT : Integer.parseInt(limit);

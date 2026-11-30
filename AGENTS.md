@@ -51,6 +51,9 @@ when verifying its task listing. Public authentication and persistence are futur
 ## Git and CI
 
 - Run `git status --short --branch` before editing and preserve unrelated changes.
+- Use the exact branch name the user supplied or approved for the current task.
+  If they have yet to approve a name, ask for the exact name and wait before
+  creating or renaming a branch.
 - Use a focused development branch for each feature, fix, or documentation change.
   Make small, logically grouped commits with descriptive messages. Keep unrelated
   changes in separate commits.
@@ -61,8 +64,11 @@ when verifying its task listing. Public authentication and persistence are futur
   it passes.
 - In each pull request description, summarize the changes and report the actual
   verification commands and results. Do not merge with unresolved test failures.
-- Obtain explicit approval before creating or renaming branches, committing,
-  pushing, merging, changing repository settings, or creating release tags.
+- When the requested changes are complete, automatically commit and push them
+  to the approved development branch once verification passes and no blocking
+  issues remain.
+- Obtain explicit approval before merging, changing repository settings, or
+  creating release tags or publishing releases.
   Never rewrite published history or overwrite published release assets without
   explicit authorization.
 - Validate `.github/workflows/ci.yml` edits with `actionlint`. Keep repository
@@ -70,6 +76,9 @@ when verifying its task listing. Public authentication and persistence are futur
 - On Windows, build the MSI with `./scripts/package-windows.ps1 -Type msi` and
   smoke-test the installed launcher with `./scripts/smoke-windows.ps1 -Launcher $launcher`.
   CI uploads the installer after the smoke check succeeds.
+- After completing a task, remove its temporary local Git worktree and branch
+  once you verify the worktree is clean and its commits are recoverable from
+  GitHub. Keep the primary checkout and preserve unpublished work.
 
 ## Parallel agent work
 

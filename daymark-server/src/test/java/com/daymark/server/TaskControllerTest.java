@@ -5,11 +5,12 @@ import com.daymark.domain.Recurrence;
 import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.boot.test.context.TestConfiguration;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Primary;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.json.JsonCompareMode;
@@ -35,9 +36,14 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@SpringBootTest
-@AutoConfigureMockMvc
+@WebMvcTest(controllers = TaskController.class, properties = {
+        "daymark.cursors.active-key-id=test",
+        "daymark.cursors.keys.test=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+})
+@Import({TaskQueryService.class, ServerConfiguration.class, TaskControllerTest.Fixtures.class})
 class TaskControllerTest {
+    @MockitoBean
+    private TaskMutationService mutationService;
     private static final UUID FIRST_ACCOUNT = UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
     private static final UUID SECOND_ACCOUNT = UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
     private static final UUID EMPTY_ACCOUNT = UUID.fromString("cccccccc-cccc-cccc-cccc-cccccccccccc");
@@ -145,7 +151,7 @@ class TaskControllerTest {
             assertInvalidPage(FIRST_ACCOUNT, invalid);
         }
         assertInvalidPage(SECOND_ACCOUNT, valid);
-        assertInvalidPage(FIRST_ACCOUNT, new PageTokens().issue(FIRST_ACCOUNT, TASKS_PATH, FIRST_TASK));
+        assertInvalidPage(FIRST_ACCOUNT, PageTokensTest.otherTokens().issue(FIRST_ACCOUNT, TASKS_PATH, FIRST_TASK));
     }
 
     @Test

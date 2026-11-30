@@ -1,6 +1,6 @@
 package com.daymark.server;
 
-import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpHeaders;
@@ -11,19 +11,27 @@ import org.springframework.security.config.Customizer;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.oauth2.jwt.BadJwtException;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtClaimNames;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.security.web.SecurityFilterChain;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.util.List;
+import java.time.Clock;
+import java.util.UUID;
 
 @Configuration(proxyBeanMethods = false)
+@EnableConfigurationProperties(PageTokens.Keys.class)
 class ServerConfiguration {
     @Bean
-    @ConditionalOnMissingBean(TaskRepository.class)
-    TaskRepository emptyTaskRepository() {
-        return (account, after, maximum) -> List.of();
+    Clock serverClock() {
+        return Clock.systemUTC();
+    }
+
+    @Bean
+    PageTokens pageTokens(PageTokens.Keys keys) {
+        return new PageTokens(keys);
     }
 
     @Bean
@@ -47,13 +55,29 @@ class ServerConfiguration {
     SecurityFilterChain security(HttpSecurity http, AuthenticationEntryPoint entryPoint) throws Exception {
         return http
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                // The API uses explicit bearer headers and does not authenticate with cookies.
+                .csrf(csrf -> csrf.ignoringRequestMatchers("/api/v1/**"))
                 .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(HttpMethod.GET, TaskController.TASKS_PATH).authenticated()
+                        .requestMatchers(HttpMethod.GET, TaskController.TASKS_PATH, ChangeController.CHANGES_PATH)
+                        .authenticated()
+                        .requestMatchers(HttpMethod.POST, TaskController.TASKS_PATH).authenticated()
+                        .requestMatchers(HttpMethod.PUT, TaskController.TASK_PATH).authenticated()
+                        .requestMatchers(HttpMethod.DELETE, TaskController.TASK_PATH).authenticated()
                         .anyRequest().denyAll())
                 .exceptionHandling(errors -> errors.authenticationEntryPoint(entryPoint))
                 .oauth2ResourceServer(oauth -> oauth
                         .authenticationEntryPoint(entryPoint)
                         .jwt(Customizer.withDefaults()))
                 .build();
+    }
+
+    static UUID requireAccount(Jwt jwt) {
+        if (jwt != null && jwt.getClaims().get(JwtClaimNames.SUB) instanceof String subject) {
+            UUID account = TaskWrite.uuid(subject);
+            if (account != null && account.toString().equals(subject)) {
+                return account;
+            }
+        }
+        throw new ApiException(HttpStatus.UNAUTHORIZED, ApiError.UNAUTHORIZED);
     }
 }

@@ -71,13 +71,14 @@ jobs:
             daymark-server/target/site/jacoco/
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
           retention-days: 14
-      - name: Upload test reports and desktop diagnostics
+      - name: Upload test reports and diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: ubuntu-test-reports
           path: |
             */target/surefire-reports/**
+            */target/failsafe-reports/**
             */target/dependency-tree.txt
             target/openbox.log
             target/xvfb.log

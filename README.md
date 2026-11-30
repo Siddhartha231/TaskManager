@@ -176,17 +176,36 @@ desktop. Regular Maven verification includes the server.
 
 ## Local server
 
-Build and start the Spring Boot 4.2.0 server with Java 21.
+Build the Spring Boot 4.2.0 server with Java 21 and Maven. Unit tests do not
+require Docker; `verify` also runs PostgreSQL integration tests and requires a
+working Docker daemon for Testcontainers.
 
 ```sh
-mvn -pl daymark-server -am package
+mvn -pl daymark-server -am test
+mvn -pl daymark-server -am verify
+```
+
+To run the server, provide an external PostgreSQL database and a durable cursor
+signing key ring. Generate a fresh secret locally and store it securely:
+
+```sh
+export SPRING_DATASOURCE_URL='jdbc:postgresql://localhost:5432/daymark'
+export SPRING_DATASOURCE_USERNAME='<database-user>'
+export SPRING_DATASOURCE_PASSWORD='<database-password>'
+KEY=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')
+export SPRING_APPLICATION_JSON="{\"daymark\":{\"cursors\":{\"active-key-id\":\"local-1\",\"keys\":{\"local-1\":\"$KEY\"}}}}"
 java -jar daymark-server/target/daymark-server-1.0.1.jar
 ```
 
-The server listens on `127.0.0.1:8080`. Requests to `GET /api/v1/tasks`
-return `401` in the standalone app. Its HTTP tests exercise successful
-listings with injected principals and synthetic tasks. The API contract
-describes the response and pagination. [Task API contract](docs/API-CONTRACT.md)
+Persist the generated key securely across restarts and deployments: replacing it
+invalidates existing cursors. Keys must encode at least 32 random bytes using
+URL-safe unpadded Base64. For rotation, add a new key under a new key ID, set
+`active-key-id` to that ID, and retain prior keys while their cursors remain valid.
+
+The server listens on `127.0.0.1:8080` and applies Flyway migrations to the
+configured PostgreSQL database. Its default token decoder rejects requests to
+all five task and change routes. Integration tests use injected principals
+and synthetic data in a disposable PostgreSQL container. [Task API contract](docs/API-CONTRACT.md)
 
 ## Tests
 
@@ -199,7 +218,8 @@ they need a display server and window manager (CI runs them in Xvfb with Openbox
 The GitHub Actions workflow runs the full suite on Ubuntu 24.04 with JDK 21 and builds,
 installs, and smoke-tests a Windows MSI on a fresh Windows 2025 runner. Test and Maven
 dependency reports and the MSI are uploaded as workflow artifacts. Per-module reports are in
-`<module>/target/surefire-reports/`, `<module>/target/dependency-tree.txt`, and
+`<module>/target/surefire-reports/`, `<module>/target/failsafe-reports/`,
+`<module>/target/dependency-tree.txt`, and
 `<module>/target/site/jacoco/index.html` after `mvn verify`.
 
 There are tests for every layer:

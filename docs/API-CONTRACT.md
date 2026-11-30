@@ -181,7 +181,7 @@ Errors return a JSON object with a stable `code` and a human-readable `message`.
 | --- | --- |
 | `daymark-core` | `Task`, `Priority`, `Recurrence`, `QuickAddParser`, `IcsExporter`, and validation extracted from `TaskService`. Keep shared rules independent of JavaFX, Spring, HTTP, and JDBC. Map desktop integer keys locally. |
 | `daymark-desktop` | `DaymarkApplication`, `DaymarkLauncher`, `TaskBrowser`, `TaskEditor`, `Theme`, `DatabaseManager`, `SQLiteTaskRepository`, and `CsvTasks`. Initially keep the existing [integer-keyed repository interface](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java) and desktop service orchestration here, including session-local Undo. |
-| `daymark-server` | Spring Boot 4.2.0 on Java 21, with account-scoped task listing verified using injected principals and synthetic fixtures. Production token verification, PostgreSQL, receipts, and the change feed remain future work. |
+| `daymark-server` | Spring Boot 4.2.0 on Java 21. PostgreSQL stores tasks, account counters, change events, and receipts under Flyway migrations. Tests exercise the five routes using injected principals and real PostgreSQL. |
 
 The wire choices above resolve the endpoint, pagination, and error-shape questions in the synchronization contract. The durable change cursor supersedes an earlier timestamp-based pull design. A transaction stamped earlier can commit after a client has advanced past that timestamp. Holding the account counter lock through commit prevents that gap.
 
@@ -189,11 +189,24 @@ The wire choices above resolve the endpoint, pagination, and error-shape questio
 
 The project owner approved Spring Boot 4.2.0 on Java 21 to replace the Spring Boot 3 requirement in the original Daymark Scale-Up Plan. Spring Boot 3.5.16 was the final open-source release of the 3.5 generation. Spring Boot 4.2.0 keeps Daymark on a supported open-source release and supports Java 21. This decision applies to the server module. [Spring Boot 3.5 end of OSS support](https://spring.io/blog/2026/06/25/spring-boot-3-5-16-available-now/) · [Spring Boot 4.2 system requirements](https://docs.spring.io/spring-boot/4.2/system-requirements.html)
 
+### Approved Lesson 10 recurrence interoperability
+
+The server derives “today” in UTC from the accepted write instant and applies the existing [recurrence calculation](../daymark-core/src/main/java/com/daymark/domain/Recurrence.java). A live task moving from undone to done creates a successor when the resulting recurrence is enabled. An already-done import creates no successor. The successor inherits the resulting title, description, priority, and recurrence, starts undone, and stores the accepted UTC clock time as its local creation time.
+
+Use [RFC 9562 UUIDv5](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.5) with the fixed Daymark namespace and the lowercase, hyphenated parent UUID encoded in UTF-8. The hash input starts with the 16 namespace bytes in network order. The successor remains scoped to the same account.
+
+| Vector | UUID |
+| --- | --- |
+| Namespace | 06b42873-705a-5326-9736-67e185f60337 |
+| Parent | 16e7a8dd-2166-4c2f-b2f4-dcb8060e6908 |
+| Successor | 27c52644-98bc-5bcd-941c-6da63e68750a |
+
+The parent and successor share one event and version. A tombstoned successor still counts as the one successor for that parent. If an unrelated task already uses the derived UUID in this account, the completion rolls back and returns the applicable task conflict, task_exists or task_deleted.
+
 ## Unresolved questions
 
 1. **Authentication delivery.** Phase 1 tests can inject authenticated principals. A user-facing deployment requires a real issuer and verifier for Daymark tokens.
-2. **Recurring completion interoperability.** Agree on the timezone for “today” and a cross-language successor UUID derivation test vector. The current desktop service uses its local clock.
-3. **Linking and recovery.** Require explicit account linking before first upload. Duplicate-resolution UI for independently migrated legacy databases, log compaction, and recovery after a server restore need separate designs. Preserve pending operations on cursor rejection.
+2. **Linking and recovery.** Require explicit account linking before first upload. Duplicate-resolution UI for independently migrated legacy databases, log compaction, and recovery after a server restore need separate designs. Preserve pending operations on cursor rejection.
 
 ## Acceptance tests for implementation
 
@@ -210,7 +223,7 @@ Use two synthetic accounts and two clients, temporary SQLite fixtures, and real 
 
 ## Implementation handoff
 
-- **Completed.** The [Maven reactor](../pom.xml) separates core, desktop, and server. Tests exercise `GET /api/v1/tasks` with injected JWT principals whose `sub` is a lowercase canonical account UUID. The tests verify account isolation and signed page tokens. The standalone server binds to loopback and rejects credentials until a verifier is implemented. Page tokens are valid only for the life of the server process.
+- **Implemented.** All five endpoints use account-scoped PostgreSQL persistence under Flyway migrations. Tests use injected JWT principals with lowercase canonical account UUID subjects. The server binds to loopback and its default decoder rejects credentials. A configured signing key ring keeps browse and change cursors valid across restarts.
 - **Query service.** [TaskQueryService](../daymark-server/src/main/java/com/daymark/server/TaskQueryService.java) validates page requests and queries the repository using the account UUID resolved by the controller. Direct service tests exercise repository arguments and cursor boundaries.
-- **Next step.** Connect the task listing to production token verification and PostgreSQL. Implement the write endpoints and change feed in later slices using the [synchronization contract](SYNC-CONTRACT.md).
+- **Next step.** Connect production token verification and build the client outboxes and pull processing described by the [synchronization contract](SYNC-CONTRACT.md).
 - **Source boundaries.** The [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java) and [task validation](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java) live in core. [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java), desktop Undo, the integer-keyed [TaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java), and [SQLiteTaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) live in desktop.
