@@ -156,6 +156,38 @@ class DeviceLoginServiceTest {
         verifyNoInteractions(accounts, tokens);
     }
 
+    @Test
+    void temporaryFailureWithRetryAfterDefersPollingAndRecoversAfterWindow() {
+        UUID account = UUID.randomUUID();
+        var approval = new GitHubDeviceClient.Approved("synthetic_github_token");
+        when(github.poll("device")).thenThrow(new GitHubDeviceClient.TemporaryFailure(12))
+                .thenReturn(approval);
+        when(accounts.findOrCreate(101)).thenReturn(account);
+        when(tokens.issue(account)).thenReturn("synthetic_daymark_token");
+
+        var session = startAndAdvance();
+        var unavailable = pollError(session);
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, unavailable.status);
+        assertEquals("temporarily_unavailable", unavailable.error.code());
+        assertEquals(12, unavailable.retryAfter);
+
+        now.updateAndGet(time -> time.plusSeconds(11));
+        var throttled = pollError(session);
+        assertEquals(HttpStatus.TOO_MANY_REQUESTS, throttled.status);
+        assertEquals("poll_limited", throttled.error.code());
+        assertEquals(1, throttled.retryAfter);
+        verify(github, times(1)).poll("device");
+
+        now.updateAndGet(time -> time.plusSeconds(1));
+        var signedIn = assertInstanceOf(DeviceLoginService.SignedIn.class, poll(session));
+        assertEquals("synthetic_daymark_token", signedIn.accessToken());
+        assertEquals("Bearer", signedIn.tokenType());
+        assertEquals(account, signedIn.account().id());
+        assertEquals("alice", signedIn.account().githubLogin());
+        verify(github, times(2)).poll("device");
+        verify(tokens).issue(account);
+    }
+
     private DeviceLoginService.Started startAndAdvance() {
         var session = login.start(SOURCE);
         now.updateAndGet(time -> time.plusSeconds(5));
