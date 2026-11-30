@@ -17,6 +17,18 @@
   and Openbox on Ubuntu 24.04. On Windows, use an interactive desktop session.
   Check `<module>/target/surefire-reports/` and diagnose display or focus failures.
   Never disable tests merely to make a build pass.
+- Never run anything that takes over or disrupts the computer without the user's
+  explicit permission. This covers TestFX and other UI tests, the full Maven
+  suite, computer-use or browser automation, `javafx:run`, installer smoke tests,
+  and anything else that moves the mouse, types, steals window focus, or needs the
+  screen unlocked. Before each such run, ask for permission with the interactive
+  question popup (in Claude Code, the AskUserQuestion tool; in other agents, their
+  equivalent approval or question prompt), not with a chat message. Say what will
+  run, roughly how long it will take, and that the mouse and keyboard must not be
+  used meanwhile, and offer options to run now or to wait. Start only after the
+  user chooses to run it, then report when it has finished. A delegated or
+  background task must not start such a run itself; it hands the request back so
+  the orchestrator can ask.
 
 The root reactor contains `daymark-core`, `daymark-desktop`, and `daymark-server`.
 `mvn verify` writes each module's JaCoCo report to `target/site/jacoco/index.html`
