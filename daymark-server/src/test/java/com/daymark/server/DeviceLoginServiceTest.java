@@ -111,6 +111,51 @@ class DeviceLoginServiceTest {
         }
     }
 
+    @Test
+    void expiredGitHubGrantAfterAnAmbiguousTimeoutReportsAnInterruptedSignIn() {
+        when(github.poll("device")).thenThrow(new GitHubDeviceClient.TemporaryFailure(0, true))
+                .thenReturn(GitHubDeviceClient.End.EXPIRED);
+        var session = startAndAdvance();
+        assertEquals("temporarily_unavailable", pollFailure(session));
+        now.updateAndGet(time -> time.plusSeconds(10));
+
+        var failure = pollError(session);
+        assertEquals(HttpStatus.BAD_GATEWAY, failure.status);
+        assertEquals("sign_in_interrupted", failure.error.code());
+        assertEquals("GitHub may have completed sign-in, but the response was lost. Start sign-in again.",
+                failure.error.message());
+        assertEquals("login_failed", pollFailure(session));
+        verifyNoInteractions(accounts, tokens);
+    }
+
+    @Test
+    void anUnrecognizedOAuthErrorStillReportsInterruptionAfterADefiniteFailure() {
+        when(github.poll("device")).thenThrow(new GitHubDeviceClient.TemporaryFailure(0, true),
+                new GitHubDeviceClient.TemporaryFailure(12)).thenThrow(new GitHubDeviceClient.Rejected(true));
+        var session = startAndAdvance();
+        assertEquals("temporarily_unavailable", pollFailure(session));
+        now.updateAndGet(time -> time.plusSeconds(10));
+        assertEquals("temporarily_unavailable", pollFailure(session));
+        now.updateAndGet(time -> time.plusSeconds(12));
+
+        assertEquals("sign_in_interrupted", pollFailure(session));
+        verifyNoInteractions(accounts, tokens);
+    }
+
+    @Test
+    void expiredGitHubGrantAfterADefiniteFailureStillReportsExpiry() {
+        when(github.poll("device")).thenThrow(new GitHubDeviceClient.TemporaryFailure(12))
+                .thenReturn(GitHubDeviceClient.End.EXPIRED);
+        var session = startAndAdvance();
+        assertEquals("temporarily_unavailable", pollFailure(session));
+        now.updateAndGet(time -> time.plusSeconds(12));
+
+        var failure = pollError(session);
+        assertEquals(HttpStatus.GONE, failure.status);
+        assertEquals("login_expired", failure.error.code());
+        verifyNoInteractions(accounts, tokens);
+    }
+
     private DeviceLoginService.Started startAndAdvance() {
         var session = login.start(SOURCE);
         now.updateAndGet(time -> time.plusSeconds(5));
@@ -118,7 +163,11 @@ class DeviceLoginServiceTest {
     }
 
     private String pollFailure(DeviceLoginService.Started session) {
-        return assertThrows(DeviceLoginService.Failure.class, () -> poll(session)).error.code();
+        return pollError(session).error.code();
+    }
+
+    private DeviceLoginService.Failure pollError(DeviceLoginService.Started session) {
+        return assertThrows(DeviceLoginService.Failure.class, () -> poll(session));
     }
 
     private DeviceLoginService.PollResponse poll(DeviceLoginService.Started session) {

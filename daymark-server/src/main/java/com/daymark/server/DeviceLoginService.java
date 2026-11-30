@@ -154,6 +154,9 @@ final class DeviceLoginService {
             }
             if (result instanceof GitHubDeviceClient.End upstreamEnd) {
                 synchronized (this) {
+                    if (upstreamEnd == GitHubDeviceClient.End.EXPIRED && attempt.ambiguousRedemption) {
+                        throw failAttempt(attempt, true);
+                    }
                     Instant now = requirePending(attempt);
                     End end = upstreamEnd == GitHubDeviceClient.End.DENIED ? End.DENIED : End.EXPIRED;
                     attempt.finish(end, now);
@@ -182,11 +185,12 @@ final class DeviceLoginService {
         } catch (GitHubDeviceClient.TemporaryFailure failure) {
             synchronized (this) {
                 Instant now = requirePending(attempt);
+                attempt.ambiguousRedemption |= failure.ambiguousRedemption;
                 attempt.nextPoll = now.plusSeconds(Math.max(failure.retryAfter, Math.max(10, attempt.interval)));
                 throw unavailable(secondsUntil(now, attempt.nextPoll));
             }
         } catch (GitHubDeviceClient.Rejected failure) {
-            throw failAttempt(attempt);
+            throw failAttempt(attempt, failure.unrecognizedOAuthError);
         }
     }
 
@@ -276,8 +280,16 @@ final class DeviceLoginService {
         return now;
     }
 
-    private synchronized Failure failAttempt(Attempt attempt) {
+    private Failure failAttempt(Attempt attempt) {
+        return failAttempt(attempt, false);
+    }
+
+    private synchronized Failure failAttempt(Attempt attempt, boolean codeMayHaveBeenRedeemed) {
         attempt.finish(End.FAILED, requirePending(attempt));
+        if (codeMayHaveBeenRedeemed && attempt.ambiguousRedemption) {
+            return new Failure(HttpStatus.BAD_GATEWAY, "sign_in_interrupted",
+                    "GitHub may have completed sign-in, but the response was lost. Start sign-in again.", null);
+        }
         return restartRequired();
     }
 
@@ -339,6 +351,7 @@ final class DeviceLoginService {
         private Instant nextPoll;
         private int interval;
         private boolean polling;
+        private boolean ambiguousRedemption;
         private End end;
         private Instant keepUntil;
 

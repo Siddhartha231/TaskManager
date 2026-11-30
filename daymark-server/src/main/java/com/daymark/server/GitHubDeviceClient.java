@@ -64,7 +64,7 @@ final class GitHubDeviceClient {
                 case "slow_down" -> new Pending(seconds(body, "interval"));
                 case "expired_token", "token_expired" -> End.EXPIRED;
                 case "access_denied" -> End.DENIED;
-                default -> throw new Rejected();
+                default -> throw new Rejected(true);
             };
         }
         if (!"bearer".equalsIgnoreCase(string(body, "token_type")) || !"".equals(string(body, "scope"))) {
@@ -86,7 +86,7 @@ final class GitHubDeviceClient {
         return new Identity(id.longValue(), text(body, "login", LOGIN));
     }
 
-    private JsonNode exchange(HttpRequest request, boolean permitOAuthError) {
+    private JsonNode exchange(HttpRequest request, boolean tokenRedemption) {
         var response = http.sendAsync(request, BoundedBody.bytes(MAX_RESPONSE_BYTES));
         try {
             var result = response.get(TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
@@ -95,7 +95,7 @@ final class GitHubDeviceClient {
                 throw new TemporaryFailure(result.headers().firstValue("Retry-After")
                         .map(GitHubDeviceClient::retryAfter).orElse(0));
             }
-            if (status != 200 && (!permitOAuthError || status < 400 || status >= 500)) {
+            if (status != 200 && (!tokenRedemption || status < 400 || status >= 500)) {
                 throw new Rejected();
             }
             JsonNode body = json.readTree(result.body());
@@ -104,10 +104,10 @@ final class GitHubDeviceClient {
             }
             return body;
         } catch (TimeoutException | ExecutionException failure) {
-            throw new TemporaryFailure();
+            throw new TemporaryFailure(0, tokenRedemption);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            throw new TemporaryFailure();
+            throw new TemporaryFailure(0, tokenRedemption);
         } catch (JacksonException invalidResponse) {
             throw new Rejected();
         } finally {
@@ -162,9 +162,20 @@ final class GitHubDeviceClient {
     enum End implements Poll { EXPIRED, DENIED }
     static final class TemporaryFailure extends RuntimeException {
         final int retryAfter;
+        final boolean ambiguousRedemption;
 
-        TemporaryFailure() { this(0); }
-        TemporaryFailure(int retryAfter) { this.retryAfter = retryAfter; }
+        TemporaryFailure(int retryAfter) { this(retryAfter, false); }
+
+        TemporaryFailure(int retryAfter, boolean ambiguousRedemption) {
+            this.retryAfter = retryAfter;
+            this.ambiguousRedemption = ambiguousRedemption;
+        }
     }
-    static final class Rejected extends RuntimeException { }
+
+    static final class Rejected extends RuntimeException {
+        final boolean unrecognizedOAuthError;
+
+        Rejected() { this(false); }
+        Rejected(boolean unrecognizedOAuthError) { this.unrecognizedOAuthError = unrecognizedOAuthError; }
+    }
 }

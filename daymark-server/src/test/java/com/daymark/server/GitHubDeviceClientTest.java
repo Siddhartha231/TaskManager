@@ -1,18 +1,27 @@
 package com.daymark.server;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.IOException;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Flow;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -61,11 +70,13 @@ class GitHubDeviceClientTest {
                 response(200, "{\"error\":\"authorization_pending\"}"),
                 response(200, "{\"error\":\"slow_down\",\"interval\":9}"),
                 response(200, "{\"error\":\"expired_token\"}"),
+                response(200, "{\"error\":\"token_expired\"}"),
                 response(200, "{\"error\":\"access_denied\"}"));
         GitHubDeviceClient client = client(transport);
 
         assertEquals(new GitHubDeviceClient.Pending(0), client.poll(DEVICE_CODE));
         assertEquals(new GitHubDeviceClient.Pending(9), client.poll(DEVICE_CODE));
+        assertEquals(GitHubDeviceClient.End.EXPIRED, client.poll(DEVICE_CODE));
         assertEquals(GitHubDeviceClient.End.EXPIRED, client.poll(DEVICE_CODE));
         assertEquals(GitHubDeviceClient.End.DENIED, client.poll(DEVICE_CODE));
     }
@@ -99,14 +110,51 @@ class GitHubDeviceClientTest {
                 c -> c.identify(new GitHubDeviceClient.Approved(TOKEN)));
     }
 
-    @Test
-    void rejectionMessagesNeverForwardUntrustedGitHubValues() {
-        String untrusted = "provider-secret-error-value";
+    @ParameterizedTest
+    @ValueSource(strings = {"incorrect_device_code", "provider-secret-error-value"})
+    void classifiesUnrecognizedOAuthErrorsWithoutForwardingGitHubValues(String untrusted) {
         FakeTransport transport = new FakeTransport(response(400, "{\"error\":\"" + untrusted + "\"}"));
-        RuntimeException failure = assertThrows(GitHubDeviceClient.Rejected.class,
+        var failure = assertThrows(GitHubDeviceClient.Rejected.class,
                 () -> client(transport).poll(DEVICE_CODE));
+        assertTrue(failure.unrecognizedOAuthError);
         assertTrue(!String.valueOf(failure.getMessage()).contains(untrusted));
         assertTrue(!String.valueOf(failure).contains(untrusted));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {429, 500, 503})
+    void httpThrottlingAndServerErrorsAreDefiniteAndKeepRetryAfter(int status) {
+        var headers = Map.of("Retry-After", List.of("12"));
+        var transport = new FakeTransport(new Reply(status, new byte[0], HttpHeaders.of(headers, (key, value) -> true)));
+        var failure = assertThrows(GitHubDeviceClient.TemporaryFailure.class,
+                () -> client(transport).poll(DEVICE_CODE));
+        assertEquals(12, failure.retryAfter);
+        assertFalse(failure.ambiguousRedemption);
+    }
+
+    @Test
+    void aTokenPostTimeoutIsAmbiguous() {
+        var response = new CompletableFuture<HttpResponse<byte[]>>() {
+            @Override
+            public HttpResponse<byte[]> get(long timeout, TimeUnit unit) throws TimeoutException {
+                throw new TimeoutException();
+            }
+        };
+        assertAmbiguousTokenRedemption(response);
+    }
+
+    @Test
+    void aTokenPostIoFailureIsAmbiguous() {
+        assertAmbiguousTokenRedemption(CompletableFuture.failedFuture(new IOException("synthetic transport failure")));
+    }
+
+    private static void assertAmbiguousTokenRedemption(CompletableFuture<HttpResponse<byte[]>> response) {
+        var http = mock(HttpClient.class);
+        when(http.<byte[]>sendAsync(any(), any())).thenReturn(response);
+        var client = new GitHubDeviceClient(http, JSON, CLIENT_ID);
+        var failure = assertThrows(GitHubDeviceClient.TemporaryFailure.class, () -> client.poll(DEVICE_CODE));
+        assertEquals(0, failure.retryAfter);
+        assertTrue(failure.ambiguousRedemption);
     }
 
     private static GitHubDeviceClient client(FakeTransport transport) {
@@ -114,7 +162,7 @@ class GitHubDeviceClientTest {
     }
 
     private static Reply response(int status, String body) {
-        return new Reply(status, body.getBytes(StandardCharsets.UTF_8));
+        return new Reply(status, body.getBytes(StandardCharsets.UTF_8), HttpHeaders.of(Map.of(), (key, value) -> true));
     }
 
     private static void assertRejected(Reply response, ClientAction action) {
@@ -134,7 +182,7 @@ class GitHubDeviceClientTest {
 
     @FunctionalInterface private interface ClientAction { Object run(GitHubDeviceClient client); }
 
-    private record Reply(int status, byte[] body) { }
+    private record Reply(int status, byte[] body, HttpHeaders headers) { }
 
     private static final class FakeTransport {
         private final HttpClient http = mock(HttpClient.class);
@@ -158,14 +206,15 @@ class GitHubDeviceClientTest {
                 });
                 subscriber.onNext(List.of(ByteBuffer.wrap(canned.body())));
                 subscriber.onComplete();
-                return subscriber.getBody().thenApply(bytes -> mockResponse(canned.status(), bytes)).toCompletableFuture();
+                return subscriber.getBody().thenApply(bytes -> mockResponse(canned, bytes)).toCompletableFuture();
             });
         }
 
-        private static HttpResponse<byte[]> mockResponse(int status, byte[] body) {
+        private static HttpResponse<byte[]> mockResponse(Reply reply, byte[] body) {
             @SuppressWarnings("unchecked")
             HttpResponse<byte[]> result = mock(HttpResponse.class);
-            when(result.statusCode()).thenReturn(status);
+            when(result.statusCode()).thenReturn(reply.status());
+            when(result.headers()).thenReturn(reply.headers());
             when(result.body()).thenReturn(body);
             return result;
         }
