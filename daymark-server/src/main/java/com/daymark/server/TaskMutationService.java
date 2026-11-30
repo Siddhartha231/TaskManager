@@ -52,6 +52,9 @@ class TaskMutationService {
             }
             return new Result(prior.status(), prior.body());
         }
+        if (request != null && request.dueDateOutOfRange()) {
+            throw ApiException.validation(List.of(TaskWrite.DUE_DATE_OUT_OF_RANGE));
+        }
 
         TaskEntry current = repository.find(account, target).orElse(null);
         if (method == Method.POST && current != null) {
@@ -126,6 +129,10 @@ class TaskMutationService {
 
     private static TaskEntry fromWrite(UUID account, TaskWrite request, LocalDateTime createdAt, Instant now,
                                        long version) {
+        // execute() rejects out-of-range new writes after the receipt check; never store one through another path.
+        if (request.dueDateOutOfRange()) {
+            throw new IllegalStateException("An out-of-range due date reached a task write");
+        }
         return new TaskEntry(account, request.id(), request.title(), request.description(), request.dueDate(),
                 request.priority(), request.recurrence(), request.done(), createdAt, now, null, version);
     }
