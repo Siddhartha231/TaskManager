@@ -258,6 +258,19 @@ Confirming a provisional successor clears its provisional marker and retains
 its queued edits or deletion. Projection writes directly to task storage and
 creates no outbox entries.
 
+The server creates a successor only when its stored parent changes from undone
+to done, in the same change event as that parent update. If another device
+already finished the occurrence, the completion is accepted without a
+successor. Once the feed has delivered the parent at or after its newest
+confirmed version and no change to the parent is still retained, the desktop
+removes a provisional successor that has no confirmed snapshot. This check runs
+when a page is applied, and when an acknowledgment arrives after the feed has
+already delivered its change. A provisional successor with retained edits of
+its own stays visible, and those edits remain inspectable in **Sync Details**.
+
+A `429` or `503` response's `Retry-After` header is honored even when its body
+is interrupted, stalls, or exceeds the error-body limit.
+
 A confirmed tombstone takes precedence over every queued operation and remains
 stored even when there is no local row. It hides any existing row and prevents
 later upserts or local recurrence from restoring the UUID. Retained envelopes
