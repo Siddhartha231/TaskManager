@@ -37,6 +37,7 @@ public class TaskEditor extends Dialog<Task> {
     private final DatePicker dueDatePicker = new DatePicker();
     private final DueDateConverter dueDateConverter =
             new DueDateConverter(Locale.getDefault(Locale.Category.FORMAT), dueDatePicker.getChronology());
+    private final DueDateEditorState dueDateState;
     private final Label dueDateError = new Label();
     private final ComboBox<Priority> priorityBox = new ComboBox<>();
     private final ComboBox<Recurrence> repeatBox = new ComboBox<>();
@@ -44,6 +45,8 @@ public class TaskEditor extends Dialog<Task> {
 
     // pass null to create a new task
     public TaskEditor(Task existing) {
+        LocalDate initialDueDate = existing == null ? null : existing.dueDate();
+        dueDateState = new DueDateEditorState(dueDateConverter, initialDueDate);
         setTitle(existing == null ? "Add Task" : "Edit Task");
         setHeaderText(existing == null ? "Add a new task" : "Edit task");
 
@@ -67,8 +70,20 @@ public class TaskEditor extends Dialog<Task> {
         dueDateError.setWrapText(true);
         dueDateError.setVisible(false);
         dueDateError.setManaged(false);
-        dueDatePicker.valueProperty().addListener((obs, oldDate, newDate) -> hideDueDateError());
-        dueDatePicker.getEditor().textProperty().addListener((obs, oldText, newText) -> hideDueDateError());
+        // JavaFX rewrites the text from the picker value during setup and when the calendar closes.
+        // That value can be null even when the task has a date outside the calendar's chronology.
+        dueDateState.beginPickerRefresh();
+        setOnShown(event -> restoreDueDateText());
+        dueDatePicker.setOnHiding(event -> dueDateState.beginPickerRefresh());
+        dueDatePicker.setOnHidden(event -> restoreDueDateText());
+        dueDatePicker.valueProperty().addListener(obs -> {
+            dueDateState.pickerDateChanged(dueDatePicker.getValue());
+            hideDueDateError();
+        });
+        dueDatePicker.getEditor().textProperty().addListener((obs, oldText, newText) -> {
+            dueDateState.editorTextChanged(newText);
+            hideDueDateError();
+        });
         dueDatePicker.setConverter(new StringConverter<>() {
             @Override
             public String toString(LocalDate date) {
@@ -78,7 +93,7 @@ public class TaskEditor extends Dialog<Task> {
             @Override
             public LocalDate fromString(String text) {
                 try {
-                    LocalDate date = dueDateConverter.fromString(text);
+                    LocalDate date = dueDateState.dateToSave();
                     return dueDateConverter.canRepresent(date) ? date : dueDatePicker.getValue();
                 } catch (DateTimeParseException ex) {
                     // DatePicker calls the converter on focus loss. Keep the old value and the user's text.
@@ -91,12 +106,8 @@ public class TaskEditor extends Dialog<Task> {
         if (existing != null) {
             titleField.setText(existing.title());
             descriptionArea.setText(existing.description());
-            LocalDate date = existing.dueDate();
-            if (dueDateConverter.canRepresent(date)) {
-                dueDatePicker.setValue(date);
-            } else {
-                // DatePicker rejects dates outside its chronology. Show the ISO date in its editor.
-                setOnShown(event -> dueDatePicker.getEditor().setText(dueDateConverter.toString(date)));
+            if (dueDateConverter.canRepresent(initialDueDate)) {
+                dueDatePicker.setValue(initialDueDate);
             }
             priorityBox.setValue(existing.priority());
             repeatBox.setValue(existing.recurrence());
@@ -165,7 +176,7 @@ public class TaskEditor extends Dialog<Task> {
 
     private boolean commitDueDate() {
         try {
-            LocalDate date = dueDateConverter.fromString(dueDatePicker.getEditor().getText());
+            LocalDate date = dueDateState.dateToSave();
             validatedDueDate = TaskValidation.checkDueDate(date);
             if (dueDateConverter.canRepresent(date)) {
                 dueDatePicker.setValue(date);
@@ -177,6 +188,15 @@ public class TaskEditor extends Dialog<Task> {
             showDueDateError(ex.getMessage() + " Clear the date or pick one in that range.");
         }
         return false;
+    }
+
+    private void restoreDueDateText() {
+        TextField editor = dueDatePicker.getEditor();
+        String text = dueDateState.editorText();
+        if (!text.equals(editor.getText())) {
+            editor.setText(text);
+        }
+        dueDateState.endPickerRefresh();
     }
 
     private void showDueDateError(String message) {

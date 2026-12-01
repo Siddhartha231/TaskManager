@@ -43,9 +43,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.chrono.JapaneseChronology;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -310,6 +312,44 @@ class TaskWorkflowTest {
         assertEquals("Year zero", stored.title());
         assertEquals(LocalDate.of(0, 1, 1), stored.dueDate());
         clickDialogButton(robot, ButtonType.CANCEL);
+    }
+
+    @Test
+    void testClosingCalendarWithoutChoosingADatePreservesTheLegacyYear(FxRobot robot) throws Exception {
+        try (var statement = db.getConnection().createStatement()) {
+            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
+                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+        }
+        robot.clickOn("#quickAddField").write("Fresh task").push(KeyCode.ENTER);
+
+        Locale originalLocale = Locale.getDefault(Locale.Category.FORMAT);
+        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ja-JP-u-ca-japanese"));
+        try {
+            robot.clickOn("Year zero").clickOn("Edit");
+            DialogTarget title = waitFor(robot, "#titleField");
+            DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
+            robot.interact(() -> {
+                assertEquals(JapaneseChronology.INSTANCE, picker.getChronology());
+                assertNull(picker.getValue());
+                assertEquals("0000-01-01", picker.getEditor().getText());
+
+                picker.show();
+                assertTrue(picker.isShowing());
+                picker.hide();
+                assertFalse(picker.isShowing());
+            });
+            robot.clickOn(title.point()).write(" revised");
+            clickDialogButton(robot, ButtonType.OK);
+
+            Label error = (Label) waitFor(robot, "#dueDateError").node();
+            assertTrue(error.getText().contains(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), error.getText());
+            Task stored = service.getAllTasks().getFirst();
+            assertEquals("Year zero", stored.title());
+            assertEquals(LocalDate.of(0, 1, 1), stored.dueDate());
+            clickDialogButton(robot, ButtonType.CANCEL);
+        } finally {
+            Locale.setDefault(Locale.Category.FORMAT, originalLocale);
+        }
     }
 
     @Test
