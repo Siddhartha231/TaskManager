@@ -1,6 +1,7 @@
 package com.daymark.server;
 
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.TaskValidation;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
