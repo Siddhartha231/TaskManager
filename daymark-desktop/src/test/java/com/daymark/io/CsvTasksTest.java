@@ -26,8 +26,13 @@ class CsvTasksTest {
         List<Task> back = CsvTasks.fromCsv(CsvTasks.toCsv(List.of(plain, repeating)));
 
         assertEquals(2, back.size());
-        // ids aren't exported (the database hands out new ones), everything else should match
-        assertEquals(plain.withId(0), back.get(0));
+        // CSV imports create new task identities and preserve the exported task fields.
+        Task imported = back.getFirst();
+        assertNotEquals(plain.syncId(), imported.syncId());
+        assertEquals(0, imported.id());
+        assertEquals(plain.withId(0), new Task(imported.id(), imported.title(), imported.description(),
+                imported.dueDate(), imported.priority(), imported.done(), imported.createdAt(),
+                imported.recurrence(), plain.syncId()));
         assertEquals("Pay rent", back.get(1).title());
         assertEquals("", back.get(1).description());
         assertEquals(LocalDate.of(2025, 4, 1), back.get(1).dueDate());

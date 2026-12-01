@@ -164,10 +164,11 @@ class SQLiteTaskRepositoryTest {
 
     private void insertRawRow(String title, String dueDate, String createdAt) throws SQLException {
         PreparedStatement ps = db.getConnection().prepareStatement(
-                "INSERT INTO tasks (title, due_date, priority, done, created_at) VALUES (?, ?, 'MEDIUM', 0, ?)");
+                "INSERT INTO tasks (title, due_date, priority, done, created_at, sync_id) VALUES (?, ?, 'MEDIUM', 0, ?, ?)");
         ps.setString(1, title);
         ps.setString(2, dueDate);
         ps.setString(3, createdAt);
+        ps.setString(4, java.util.UUID.randomUUID().toString());
         ps.executeUpdate();
         ps.close();
     }

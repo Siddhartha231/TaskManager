@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 
 /**
  * A TaskRepository that just keeps tasks in a map. Used by the service tests so
@@ -16,6 +17,20 @@ public class InMemoryTaskRepository implements TaskRepository {
 
     private final Map<Integer, Task> tasks = new LinkedHashMap<>();
     private int nextId = 1;
+
+    @Override
+    public <T> T inTransaction(Function<TaskRepository, T> action) {
+        Map<Integer, Task> snapshot = new LinkedHashMap<>(tasks);
+        int originalNextId = nextId;
+        try {
+            return action.apply(this);
+        } catch (RuntimeException | Error e) {
+            tasks.clear();
+            tasks.putAll(snapshot);
+            nextId = originalNextId;
+            throw e;
+        }
+    }
 
     @Override
     public Task insert(Task task) {

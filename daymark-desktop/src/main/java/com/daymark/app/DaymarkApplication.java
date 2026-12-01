@@ -2,6 +2,8 @@ package com.daymark.app;
 
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.SQLiteTaskRepository;
+import com.daymark.persistence.AccountWorkspaceService;
+import com.daymark.persistence.SyncingTaskRepository;
 import com.daymark.service.TaskService;
 import com.daymark.ui.AccountController;
 import com.daymark.ui.TaskBrowser;
@@ -45,10 +47,19 @@ public class DaymarkApplication extends Application {
             return;
         }
         SQLiteTaskRepository repo = new SQLiteTaskRepository(db);
-        TaskService service = new TaskService(repo);
-
         accountController = new AccountController(getHostServices()::showDocument);
-        TaskBrowser browser = new TaskBrowser(service, accountController);
+        AccountWorkspaceService workspace = new AccountWorkspaceService(db);
+        TaskBrowser browser = new TaskBrowser(new TaskService(repo), accountController, workspace);
+        accountController.setAccountCallbacks((account, origin) -> {
+            try {
+                long accountId = workspace.openAccount(origin, account.id(), account.login());
+                browser.useAccountWorkspace(workspace, accountId, account.login() + " at " + origin,
+                        new TaskService(new SyncingTaskRepository(db, accountId)));
+            } catch (IllegalStateException ex) {
+                showWorkspaceError("Could not open the account workspace: " + ex.getMessage());
+                browser.useService(new TaskService(new SQLiteTaskRepository(db)));
+            }
+        }, () -> browser.useService(new TaskService(new SQLiteTaskRepository(db))));
         Scene scene = new Scene(browser, 900, 600);
         scene.getStylesheets().add(getClass().getResource("/com/daymark/ui/daymark.css").toExternalForm());
 
@@ -71,6 +82,14 @@ public class DaymarkApplication extends Application {
             }
             Platform.runLater(Platform::exit);
         }
+    }
+
+    private static void showWorkspaceError(String message) {
+        Alert error = new Alert(Alert.AlertType.ERROR);
+        error.setTitle("Account workspace unavailable");
+        error.setHeaderText("Daymark switched back to device-only tasks");
+        error.setContentText(message);
+        error.show();
     }
 
     @Override

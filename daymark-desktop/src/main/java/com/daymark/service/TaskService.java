@@ -9,6 +9,7 @@ import com.daymark.persistence.TaskRepository;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -37,7 +38,17 @@ public class TaskService {
     private final Clock clock;
 
     // the most recently deleted task, kept around so the delete can be undone
-    private Task lastDeleted;
+    private DeletedTask lastDeleted;
+
+    private record DeletedTask(Task task, String uploadBlockReason) {}
+
+    public boolean isLinkedWorkspace() {
+        return repository.isLinkedWorkspace();
+    }
+
+    public String uploadBlockReason(int id) {
+        return repository.uploadBlockReason(id);
+    }
 
     public TaskService(TaskRepository repository) {
         this(repository, Clock.systemDefaultZone());
@@ -105,7 +116,7 @@ public class TaskService {
         for (Task task : tasks) {
             row++;
             try {
-                Task clean = task.withId(0)
+                Task clean = task.asNewTask()
                         .withTitle(checkTitle(task.title()))
                         .withDescription(cleanDescription(task.description()));
                 checkDueDate(clean.dueDate());
@@ -115,6 +126,14 @@ public class TaskService {
                 // bad title or due date: skip this row, but say which one and why
                 rejected.add(new ImportResult.RejectedRow(row,
                         task.title() == null ? "" : task.title().trim(), e.getMessage()));
+            } catch (IllegalStateException e) {
+                rejected.add(new ImportResult.RejectedRow(row,
+                        task.title() == null ? "" : task.title().trim(), e.getMessage()));
+                for (int unattempted = row; unattempted < tasks.size(); unattempted++) {
+                    rejected.add(new ImportResult.RejectedRow(unattempted + 1,
+                            tasks.get(unattempted).title(), "Import stopped after a database error."));
+                }
+                break;
             }
         }
         return new ImportResult(imported, List.copyOf(rejected));
@@ -126,50 +145,68 @@ public class TaskService {
         // also covers a legacy row whose stored date is outside the range: an edit that keeps
         // that date is refused until the user changes or clears it
         checkDueDate(clean.dueDate());
-        Task current = clean.done() ? repository.findById(clean.id()) : null;
-        if (current != null && !current.done()) {
-            completeTask(clean);
-        } else {
-            repository.update(clean);
-        }
-        return clean;
+        return repository.inTransaction(transaction -> {
+            Task current = transaction.findById(clean.id());
+            if (current != null && !current.done() && clean.done()) {
+                completeTask(transaction, clean);
+            } else {
+                transaction.update(clean);
+            }
+            return clean;
+        });
     }
 
     public void markDone(int id) {
-        Task task = repository.findById(id);
-        if (task == null || task.done()) {
-            return;
-        }
-        requireSupportedDueDate(task);
-
-        completeTask(task.withDone(true));
+        repository.inTransaction(transaction -> {
+            Task task = transaction.findById(id);
+            if (task != null && !task.done()) {
+                requireSupportedDueDate(task);
+                completeTask(transaction, task.withDone(true));
+            }
+            return null;
+        });
     }
 
-    private void completeTask(Task completed) {
-        // work out the next occurrence before writing anything, so a completion whose
-        // successor cannot exist is refused and the task is left undone
-        Task next = nextOccurrence(completed);
-        repository.update(completed);
-        if (next != null) {
-            repository.insert(next);
+    private void completeTask(TaskRepository transaction, Task completed) {
+        boolean hasLocalSuccessor = transaction.hasLocalSuccessor(completed);
+        if (transaction.isLinkedWorkspace() && hasLocalSuccessor && completed.recurrence() != Recurrence.NONE) {
+            throw new IllegalArgumentException("This task already has a successor from this device. "
+                    + "Set Repeats to Never before completing it again.");
+        }
+
+        // Correcting an upload-blocked task creates it on the server. A completed create has no successor.
+        boolean createsOnServer = transaction.uploadBlockReason(completed.id()) != null;
+        Task next = hasLocalSuccessor || createsOnServer ? null : nextOccurrence(completed);
+        transaction.update(completed);
+        if (next != null && !transaction.isLinkedWorkspace()) {
+            transaction.insertLocalSuccessor(completed, next);
         }
     }
 
     public void markUndone(int id) {
-        Task task = repository.findById(id);
-        if (task != null) {
-            requireSupportedDueDate(task);
-            repository.update(task.withDone(false));
-        }
+        repository.inTransaction(transaction -> {
+            Task task = transaction.findById(id);
+            if (task != null && task.done()) {
+                requireSupportedDueDate(task);
+                transaction.update(task.withDone(false));
+            }
+            return null;
+        });
     }
 
     public void deleteTask(int id) {
-        Task task = repository.findById(id);
-        if (task == null) {
-            return;
+        DeletedTask deleted = repository.inTransaction(transaction -> {
+            Task task = transaction.findById(id);
+            if (task == null) {
+                return null;
+            }
+            String blocked = transaction.uploadBlockReason(id);
+            transaction.delete(id);
+            return new DeletedTask(task, blocked);
+        });
+        if (deleted != null) {
+            lastDeleted = deleted;
         }
-        repository.delete(id);
-        lastDeleted = task;
     }
 
     public boolean canUndoDelete() {
@@ -183,7 +220,7 @@ public class TaskService {
         if (lastDeleted == null) {
             return null;
         }
-        Task restored = repository.insert(lastDeleted);
+        Task restored = repository.restore(lastDeleted.task().asNewTask(), lastDeleted.uploadBlockReason());
         lastDeleted = null;
         return restored;
     }
@@ -195,7 +232,8 @@ public class TaskService {
         if (completed.recurrence() == Recurrence.NONE) {
             return null;
         }
-        LocalDate next = completed.recurrence().nextDueDate(completed.dueDate(), LocalDate.now(clock));
+        Clock recurrenceClock = isLinkedWorkspace() ? clock.withZone(ZoneOffset.UTC) : clock;
+        LocalDate next = completed.recurrence().nextDueDate(completed.dueDate(), LocalDate.now(recurrenceClock));
         if (!TaskValidation.isSupportedDueDate(next)) {
             throw new IllegalArgumentException("Completing this task would schedule its next occurrence outside "
                     + DUE_DATE_RANGE + ", so it was not marked done. Change its due date or set Repeats to Never first.");

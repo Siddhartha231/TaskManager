@@ -114,16 +114,23 @@ class DatabaseManagerTest {
         Path appData = folder.resolve("app-data");
         createLegacyDatabase(legacy);
         byte[] original = Files.readAllBytes(legacy);
+        java.util.UUID migratedSyncId;
 
         try (DatabaseManager migrated = new DatabaseManager(launch, appData)) {
             SQLiteTaskRepository repo = new SQLiteTaskRepository(migrated);
-            assertEquals(List.of(LEGACY_TASK), repo.findAll());
-            repo.update(LEGACY_TASK.withTitle("Updated after migration"));
+            Task migratedTask = repo.findAll().getFirst();
+            migratedSyncId = migratedTask.syncId();
+            assertLegacyFields(LEGACY_TASK, migratedTask);
+            assertNotNull(migratedTask.syncId());
+            repo.update(migratedTask.withTitle("Updated after migration"));
         }
 
         try (DatabaseManager reopened = new DatabaseManager(launch, appData)) {
-            assertEquals(List.of(LEGACY_TASK.withTitle("Updated after migration")),
-                    new SQLiteTaskRepository(reopened).findAll());
+            Task reopenedTask = new SQLiteTaskRepository(reopened).findAll().getFirst();
+            assertEquals("Updated after migration", reopenedTask.title());
+            assertEquals(31, reopenedTask.id());
+            assertEquals("Review results", reopenedTask.description());
+            assertEquals(migratedSyncId, reopenedTask.syncId());
         }
         assertArrayEquals(original, Files.readAllBytes(legacy));
     }
@@ -197,12 +204,12 @@ class DatabaseManagerTest {
             assertTrue(Files.size(folder.resolve("daymark.db-wal")) > 0);
 
             try (DatabaseManager migrated = new DatabaseManager(folder, appData)) {
-                assertEquals(List.of(walTask), new SQLiteTaskRepository(migrated).findAll());
+                assertLegacyFields(walTask, new SQLiteTaskRepository(migrated).findAll().getFirst());
             }
         }
         Path otherLaunch = Files.createDirectory(folder.resolve("other-launch"));
         try (DatabaseManager reopened = new DatabaseManager(otherLaunch, appData)) {
-            assertEquals(List.of(walTask), new SQLiteTaskRepository(reopened).findAll());
+            assertLegacyFields(walTask, new SQLiteTaskRepository(reopened).findAll().getFirst());
         }
     }
 
@@ -232,7 +239,7 @@ class DatabaseManagerTest {
         Path unrelated = Files.writeString(appData.resolve("unrelated.db"), "Keep this file");
 
         try (DatabaseManager retried = new DatabaseManager(folder, appData)) {
-            assertEquals(List.of(LEGACY_TASK), new SQLiteTaskRepository(retried).findAll());
+            assertLegacyFields(LEGACY_TASK, new SQLiteTaskRepository(retried).findAll().getFirst());
         }
         assertNoMigrationFiles(appData);
         assertEquals("Keep this file", Files.readString(unrelated));
@@ -302,7 +309,7 @@ class DatabaseManagerTest {
         assertNoMigrationFiles(appData);
 
         try (DatabaseManager retried = new DatabaseManager(folder, appData)) {
-            assertEquals(List.of(LEGACY_TASK), new SQLiteTaskRepository(retried).findAll());
+            assertLegacyFields(LEGACY_TASK, new SQLiteTaskRepository(retried).findAll().getFirst());
         }
         assertArrayEquals(original, Files.readAllBytes(legacy));
     }
@@ -358,7 +365,7 @@ class DatabaseManagerTest {
         assertArrayEquals(original, Files.readAllBytes(legacy));
         assertNoMigrationFiles(appData);
         try (DatabaseManager retried = new DatabaseManager(folder, appData)) {
-            assertEquals(List.of(LEGACY_TASK), new SQLiteTaskRepository(retried).findAll());
+            assertLegacyFields(LEGACY_TASK, new SQLiteTaskRepository(retried).findAll().getFirst());
         }
     }
 
@@ -366,6 +373,46 @@ class DatabaseManagerTest {
         for (String filename : MIGRATION_FILES) {
             assertFalse(Files.exists(appData.resolve(filename)), filename);
         }
+    }
+
+    @Test
+    void schemaUpgradeRollsBackTableRebuildAndPreservesAllocatorOnRetry(@TempDir Path folder) throws Exception {
+        Path file = folder.resolve("schema-upgrade.db");
+        try (Connection legacy = DriverManager.getConnection("jdbc:sqlite:" + file);
+             var statement = legacy.createStatement()) {
+            writeLegacyTask(legacy);
+            statement.execute("UPDATE sqlite_sequence SET seq = 500 WHERE name = 'tasks'");
+            statement.execute("CREATE VIEW sync_outbox_delivery AS SELECT 1 AS sequence");
+            assertThrows(IllegalStateException.class, () -> new DatabaseManager(file.toString()));
+            try (var version = statement.executeQuery("PRAGMA user_version")) {
+                assertTrue(version.next());
+                assertEquals(0, version.getInt(1));
+            }
+            try (var rows = statement.executeQuery("SELECT id, created_at FROM tasks")) {
+                assertTrue(rows.next());
+                assertEquals(LEGACY_TASK.id(), rows.getInt(1));
+                assertEquals("2025-03-01T10:00:00", rows.getString(2));
+                assertFalse(rows.next());
+            }
+            statement.execute("DROP VIEW sync_outbox_delivery");
+        }
+        try (DatabaseManager upgraded = new DatabaseManager(file.toUri() + "?mode=rw")) {
+            var tasks = new SQLiteTaskRepository(upgraded);
+            assertLegacyFields(LEGACY_TASK, tasks.findAll().getFirst());
+            assertEquals(501, tasks.insert(new Task("New task", null, null, Priority.MEDIUM)).id());
+        }
+    }
+
+    private void assertLegacyFields(Task expected, Task actual) {
+        assertEquals(expected.id(), actual.id());
+        assertEquals(expected.title(), actual.title());
+        assertEquals(expected.description(), actual.description());
+        assertEquals(expected.dueDate(), actual.dueDate());
+        assertEquals(expected.priority(), actual.priority());
+        assertEquals(expected.done(), actual.done());
+        assertEquals(expected.createdAt(), actual.createdAt());
+        assertEquals(expected.recurrence(), actual.recurrence());
+        assertNotNull(actual.syncId());
     }
 
     private void createLegacyDatabase(Path file) throws SQLException {

@@ -5,6 +5,7 @@ import com.daymark.domain.Task;
 import com.daymark.io.CsvTasks;
 import com.daymark.io.IcsExporter;
 import com.daymark.service.TaskService;
+import com.daymark.persistence.AccountWorkspaceService;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
@@ -61,8 +62,11 @@ public class TaskBrowser extends BorderPane {
     // marks a row whose stored due date is outside the shared range (see the cell factory below)
     private static final String UNSUPPORTED_DATE_MARKER = " \u26a0";
 
-    private final TaskService service;
+    private TaskService service;
     private final AccountController accountController;
+    private AccountWorkspaceService workspace;
+    private String accountDestination;
+    private long accountWorkspaceId;
 
     private final TableView<Task> table = new TableView<>();
     private final ObservableList<Task> allTasks = FXCollections.observableArrayList();
@@ -78,14 +82,20 @@ public class TaskBrowser extends BorderPane {
     private final Label statusLabel = new Label();
     private final Button importDetailsButton = new Button("Import Details");
     private final Button undoButton = new Button("Undo");
+    private final Button linkButton = new Button("Review device tasks");
 
     public TaskBrowser(TaskService service) {
         this(service, null);
     }
 
     public TaskBrowser(TaskService service, AccountController accountController) {
+        this(service, accountController, null);
+    }
+
+    public TaskBrowser(TaskService service, AccountController accountController, AccountWorkspaceService workspace) {
         this.service = service;
         this.accountController = accountController;
+        this.workspace = workspace;
 
         // ids so the UI tests can find things
         table.setId("taskTable");
@@ -97,6 +107,9 @@ public class TaskBrowser extends BorderPane {
         statusLabel.setId("statusLabel");
         statusLabel.getStyleClass().add("status-label");
         undoButton.setId("undoButton");
+        linkButton.setOnAction(event -> reviewDeviceTasks());
+        linkButton.setVisible(false);
+        linkButton.managedProperty().bind(linkButton.visibleProperty());
 
         setTop(buildTopBar());
         setCenter(buildTable());
@@ -106,6 +119,48 @@ public class TaskBrowser extends BorderPane {
         Theme.apply(this);
 
         loadTasks();
+    }
+
+    public void useService(TaskService next) {
+        service = next;
+        if (!next.isLinkedWorkspace()) {
+            workspace = null;
+            accountDestination = null;
+            accountWorkspaceId = 0;
+        }
+        table.getSelectionModel().clearSelection();
+        allTasks.clear();
+        undoButton.setVisible(false);
+        statusLabel.setText("");
+        importDetailsButton.setVisible(false);
+        linkButton.setVisible(next.isLinkedWorkspace());
+        loadTasks();
+    }
+
+    public void useAccountWorkspace(AccountWorkspaceService workspace, long accountId, String destination, TaskService next) {
+        this.workspace = workspace;
+        this.accountWorkspaceId = accountId;
+        this.accountDestination = destination;
+        useService(next);
+    }
+
+    public void reviewDeviceTasks() {
+        TaskService captured = service;
+        AccountWorkspaceService capturedWorkspace = workspace;
+        long capturedAccountId = accountWorkspaceId;
+        if (!captured.isLinkedWorkspace() || capturedWorkspace == null) return;
+        try {
+            List<AccountWorkspaceService.Candidate> candidates = capturedWorkspace.preview(capturedAccountId);
+            Optional<List<AccountWorkspaceService.Candidate>> selected = InitialUploadPreview.showAndWait(
+                    getScene().getWindow(), accountDestination, candidates);
+            if (service != captured || workspace != capturedWorkspace || selected.isEmpty()) return;
+            capturedWorkspace.link(capturedAccountId, selected.get());
+            loadTasks();
+            showStatus(selected.get().isEmpty() ? "No device tasks were selected"
+                    : "Selected tasks were linked locally");
+        } catch (IllegalStateException ex) {
+            showError("Could not review or link tasks: " + ex.getMessage());
+        }
     }
 
     private VBox buildTopBar() {
@@ -349,7 +404,7 @@ public class TaskBrowser extends BorderPane {
         importDetailsButton.setVisible(false);
         importDetailsButton.managedProperty().bind(importDetailsButton.visibleProperty());
 
-        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel,
+        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel, linkButton,
                 importDetailsButton, undoButton);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(10, 15, 15, 15));
@@ -358,7 +413,12 @@ public class TaskBrowser extends BorderPane {
 
     // reload everything from the db after every change, simpler than keeping the list in sync
     private void loadTasks() {
-        allTasks.setAll(service.getAllTasks());
+        try {
+            allTasks.setAll(service.getAllTasks());
+        } catch (IllegalStateException ex) {
+            allTasks.clear();
+            showError("The task database is unavailable. " + ex.getMessage());
+        }
         refreshTable();
     }
 
@@ -414,36 +474,43 @@ public class TaskBrowser extends BorderPane {
     }
 
     private void quickAdd() {
+        TaskService captured = service;
         String text = quickAddField.getText();
         if (text.trim().isEmpty()) {
             return;
         }
         try {
-            Task created = service.quickAdd(text);
+            Task created = captured.quickAdd(text);
             quickAddField.clear();
             showStatus("Added \"" + created.title() + "\"");
         } catch (IllegalArgumentException ex) {
             showError(ex.getMessage());
+        } catch (IllegalStateException ex) {
+            showError("The task database is unavailable. " + ex.getMessage());
         }
         loadTasks();
     }
 
     private void addTask() {
+        TaskService captured = service;
         TaskEditor editor = new TaskEditor(null);
         Theme.apply(editor);
         Optional<Task> result = editor.showAndWait();
-        if (result.isPresent()) {
+        if (service == captured && result.isPresent()) {
             Task t = result.get();
             try {
                 service.createTask(t.title(), t.description(), t.dueDate(), t.priority(), t.recurrence());
             } catch (IllegalArgumentException ex) {
                 showError(ex.getMessage());
+            } catch (IllegalStateException ex) {
+                showError("The task database is unavailable. " + ex.getMessage());
             }
             loadTasks();
         }
     }
 
     private void editTask() {
+        TaskService captured = service;
         Task selected = table.getSelectionModel().getSelectedItem();
         if (selected == null) {
             return;
@@ -451,39 +518,49 @@ public class TaskBrowser extends BorderPane {
         TaskEditor editor = new TaskEditor(selected);
         Theme.apply(editor);
         Optional<Task> result = editor.showAndWait();
-        if (result.isPresent()) {
+        if (service == captured && result.isPresent()) {
             try {
                 service.updateTask(result.get());
             } catch (IllegalArgumentException ex) {
                 showError(ex.getMessage());
+            } catch (IllegalStateException ex) {
+                showError("The task database is unavailable. " + ex.getMessage());
             }
             loadTasks();
         }
     }
 
     private void toggleDone() {
+        TaskService captured = service;
         Task selected = table.getSelectionModel().getSelectedItem();
         if (selected == null) {
             return;
         }
         try {
             if (selected.done()) {
-                service.markUndone(selected.id());
+                captured.markUndone(selected.id());
             } else {
-                service.markDone(selected.id());
-                if (selected.recurrence() != Recurrence.NONE) {
-                    showStatus("Done - the next \"" + selected.title() + "\" has been added");
+                captured.markDone(selected.id());
+                if (captured.isLinkedWorkspace()) {
+                    String blocked = captured.uploadBlockReason(selected.id());
+                    showStatus(blocked == null ? "Done locally. Completion queued for sync."
+                            : "Done locally. Upload blocked. " + blocked);
+                } else {
+                    showStatus("Done");
                 }
             }
         } catch (IllegalArgumentException ex) {
             // a stored date outside the shared range, or a completion whose next occurrence
             // would fall beyond 9999-12-31: explain and leave the task as it was
             showError(ex.getMessage());
+        } catch (IllegalStateException ex) {
+            showError("The task database is unavailable. " + ex.getMessage());
         }
         loadTasks();
     }
 
     private void deleteTask() {
+        TaskService captured = service;
         Task selected = table.getSelectionModel().getSelectedItem();
         if (selected == null) {
             return;
@@ -493,21 +570,30 @@ public class TaskBrowser extends BorderPane {
         confirm.setHeaderText("Delete \"" + selected.title() + "\"?");
         Theme.apply(confirm);
         Optional<ButtonType> result = confirm.showAndWait();
-        if (result.isPresent() && result.get() == ButtonType.OK) {
-            service.deleteTask(selected.id());
-            loadTasks();
-            showStatus("Deleted \"" + selected.title() + "\"");
-            undoButton.setVisible(true);
+        if (service == captured && result.isPresent() && result.get() == ButtonType.OK) {
+            try {
+                captured.deleteTask(selected.id());
+                loadTasks();
+                showStatus("Deleted \"" + selected.title() + "\"");
+                undoButton.setVisible(captured.canUndoDelete());
+            } catch (IllegalStateException ex) {
+                showError("The task database is unavailable. " + ex.getMessage());
+            }
         }
     }
 
     private void undoDelete() {
-        Task restored = service.undoDelete();
-        if (restored == null) {
-            return;
+        TaskService captured = service;
+        try {
+            Task restored = captured.undoDelete();
+            if (restored == null) {
+                return;
+            }
+            loadTasks();
+            showStatus("Restored \"" + restored.title() + "\"");
+        } catch (IllegalStateException ex) {
+            showError("The task database is unavailable. " + ex.getMessage());
         }
-        loadTasks();
-        showStatus("Restored \"" + restored.title() + "\"");
     }
 
     // ---- import / export ----
@@ -515,25 +601,28 @@ public class TaskBrowser extends BorderPane {
     // work, which keeps them testable without a file dialog.
 
     private void chooseImportCsv() {
+        TaskService captured = service;
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Import tasks from CSV");
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV files", "*.csv"));
         File file = chooser.showOpenDialog(getScene().getWindow());
-        if (file != null) {
+        if (file != null && service == captured) {
             importCsv(file);
         }
     }
 
     private void chooseExportCsv() {
+        TaskService captured = service;
         File file = chooseSaveFile("Export tasks to CSV", "daymark-tasks.csv", "CSV files", "*.csv");
-        if (file != null) {
+        if (file != null && service == captured) {
             exportCsv(file);
         }
     }
 
     private void chooseExportIcs() {
+        TaskService captured = service;
         File file = chooseSaveFile("Export tasks to a calendar file", "daymark-tasks.ics", "Calendar files", "*.ics");
-        if (file != null) {
+        if (file != null && service == captured) {
             exportIcs(file);
         }
     }

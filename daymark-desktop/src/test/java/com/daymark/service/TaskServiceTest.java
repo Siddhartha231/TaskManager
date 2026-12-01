@@ -195,7 +195,7 @@ class TaskServiceTest {
         service.deleteTask(legacy.id());
         assertTrue(service.getAllTasks().isEmpty());
         Task restored = service.undoDelete();
-        assertEquals(legacy.withId(restored.id()), restored);
+        assertRestoredTask(legacy, restored);
         assertEquals(LocalDate.of(0, 2, 29), service.getAllTasks().get(0).dueDate());
 
         // the correction: change or clear the date, after which the task behaves normally
@@ -361,12 +361,19 @@ class TaskServiceTest {
         Task restored = service.undoDelete();
 
         assertEquals(1, service.getAllTasks().size());
-        // same task as before except for the id
-        assertEquals(task.withId(restored.id()), restored);
+        assertRestoredTask(task, restored);
         // and there is nothing left to undo
         assertFalse(service.canUndoDelete());
         assertNull(service.undoDelete());
         assertEquals(1, service.getAllTasks().size());
+    }
+
+    private static void assertRestoredTask(Task deleted, Task restored) {
+        assertNotEquals(deleted.id(), restored.id());
+        assertNotEquals(deleted.syncId(), restored.syncId());
+        assertEquals(deleted.withId(restored.id()), new Task(restored.id(), restored.title(),
+                restored.description(), restored.dueDate(), restored.priority(), restored.done(),
+                restored.createdAt(), restored.recurrence(), deleted.syncId()));
     }
 
     @Test

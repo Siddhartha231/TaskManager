@@ -48,6 +48,7 @@ import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -287,8 +288,8 @@ class TaskWorkflowTest {
     @Test
     void testFocusingAndLeavingTheDateFieldPreservesTheLegacyYear(FxRobot robot) throws Exception {
         try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence, sync_id) "
+                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE', '" + UUID.randomUUID() + "')");
         }
         robot.clickOn("#quickAddField").write("Fresh task").push(KeyCode.ENTER);
         robot.clickOn("Year zero").clickOn("Edit");
@@ -317,8 +318,8 @@ class TaskWorkflowTest {
     @Test
     void testClosingCalendarWithoutChoosingADatePreservesTheLegacyYear(FxRobot robot) throws Exception {
         try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence, sync_id) "
+                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE', '" + UUID.randomUUID() + "')");
         }
         robot.clickOn("#quickAddField").write("Fresh task").push(KeyCode.ENTER);
 
@@ -391,8 +392,8 @@ class TaskWorkflowTest {
     void testLegacyRowWithAnOutOfRangeDateIsListedWithAWarningMarker(FxRobot robot) throws Exception {
         // a row written by an earlier version, straight into the table
         try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, description, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', NULL, '0000-02-29', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+            statement.execute("INSERT INTO tasks (title, description, due_date, priority, done, created_at, recurrence, sync_id) "
+                    + "VALUES ('Year zero', NULL, '0000-02-29', 'LOW', 0, '2024-01-01T09:00:00', 'NONE', '" + UUID.randomUUID() + "')");
         }
         // quick add reloads the list, so the legacy row shows up next to the new one
         robot.clickOn("#quickAddField").write("Fresh task");
@@ -617,8 +618,8 @@ class TaskWorkflowTest {
     @Test
     void testExportCalendarFile(FxRobot robot, @TempDir Path folder) throws Exception {
         try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence, sync_id) "
+                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE', '" + UUID.randomUUID() + "')");
         }
         robot.clickOn("#quickAddField").write("essay due 2030-03-14 !high");
         robot.push(KeyCode.ENTER);

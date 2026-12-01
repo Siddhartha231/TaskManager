@@ -19,6 +19,7 @@ import java.sql.Statement;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static java.nio.file.StandardOpenOption.CREATE;
@@ -31,6 +32,7 @@ public class DatabaseManager implements AutoCloseable {
     private static final MigrationObserver NO_MIGRATION_OBSERVER = new MigrationObserver() {};
 
     private final Connection connection;
+    private boolean writeTransactionActive;
 
     public DatabaseManager() {
         this(Path.of(""), appDataDirectory(System.getProperty("os.name"),
@@ -156,7 +158,7 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     private static void verifyAndUpgradeSnapshot(Path snapshot) throws SQLException {
-        try (Connection staged = DriverManager.getConnection("jdbc:sqlite:" + snapshot.toUri());
+        try (Connection staged = openConfiguredConnection("jdbc:sqlite:" + snapshot.toUri());
              Statement stmt = staged.createStatement()) {
             try (ResultSet table = stmt.executeQuery(
                     "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tasks' COLLATE NOCASE")) {
@@ -171,7 +173,7 @@ public class DatabaseManager implements AutoCloseable {
                     throw new SQLException("Could not prepare a standalone database snapshot.");
                 }
             }
-            addMissingColumns(staged);
+            SQLiteSchemaMigration.migrate(staged);
             try (ResultSet check = stmt.executeQuery("PRAGMA quick_check")) {
                 if (!check.next() || !"ok".equals(check.getString(1)) || check.next()) {
                     throw new SQLException("The database snapshot did not pass SQLite's integrity check.");
@@ -223,10 +225,9 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     private static Connection openDatabase(String path) throws SQLException {
-        Connection opened = DriverManager.getConnection("jdbc:sqlite:" + path);
+        Connection opened = openConfiguredConnection("jdbc:sqlite:" + path);
         try {
-            createTable(opened);
-            addMissingColumns(opened);
+            SQLiteSchemaMigration.migrate(opened);
             return opened;
         } catch (SQLException e) {
             try {
@@ -238,35 +239,68 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
-    private static void createTable(Connection connection) throws SQLException {
-        String sql = "CREATE TABLE IF NOT EXISTS tasks ("
-                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                + "title TEXT NOT NULL,"
-                + "description TEXT,"
-                + "due_date TEXT,"
-                + "priority TEXT,"
-                + "done INTEGER DEFAULT 0,"
-                + "created_at TEXT,"
-                + "recurrence TEXT DEFAULT 'NONE'"
-                + ")";
-        try (Statement stmt = connection.createStatement()) {
-            stmt.execute(sql);
+    private static Connection openConfiguredConnection(String path) throws SQLException {
+        SQLiteConfig config = new SQLiteConfig();
+        config.enforceForeignKeys(true);
+        config.setTransactionMode(SQLiteConfig.TransactionMode.IMMEDIATE);
+        return DriverManager.getConnection(path, config.toProperties());
+    }
+
+    /**
+     * Runs a group of writes on the same connection. Nested calls join the outer transaction.
+     */
+    public synchronized <T> T write(Supplier<T> work) {
+        if (writeTransactionActive) {
+            return work.get();
+        }
+        try {
+            if (!connection.getAutoCommit()) {
+                throw new IllegalStateException("Daymark could not take ownership of the database transaction.");
+            }
+            connection.setAutoCommit(false);
+        } catch (SQLException e) {
+            throw new IllegalStateException("Could not begin database transaction", e);
+        }
+
+        writeTransactionActive = true;
+        T result;
+        try {
+            result = work.get();
+            connection.commit();
+        } catch (SQLException failure) {
+            var wrapped = new IllegalStateException("Could not commit database transaction", failure);
+            rollback(wrapped);
+            throw wrapped;
+        } catch (RuntimeException | Error failure) {
+            rollback(failure);
+            throw failure;
+        } finally {
+            writeTransactionActive = false;
+        }
+        try {
+            connection.setAutoCommit(true);
+        } catch (SQLException failure) {
+            // The write already committed. Close the connection so it cannot serve later operations.
+            closeAfterFailure(failure);
+        }
+        return result;
+    }
+
+    private void rollback(Throwable failure) {
+        try {
+            connection.rollback();
+            connection.setAutoCommit(true);
+        } catch (SQLException rollbackFailure) {
+            failure.addSuppressed(rollbackFailure);
+            closeAfterFailure(failure);
         }
     }
 
-    // A daymark.db made by an older version won't have the newer columns, and
-    // CREATE TABLE IF NOT EXISTS doesn't touch a table that already exists.
-    // So check what's there and add anything missing - existing tasks are kept.
-    private static void addMissingColumns(Connection connection) throws SQLException {
-        try (Statement stmt = connection.createStatement()) {
-            try (ResultSet rs = stmt.executeQuery("PRAGMA table_info(tasks)")) {
-                while (rs.next()) {
-                    if (rs.getString("name").equals("recurrence")) {
-                        return;
-                    }
-                }
-            }
-            stmt.execute("ALTER TABLE tasks ADD COLUMN recurrence TEXT DEFAULT 'NONE'");
+    private void closeAfterFailure(Throwable failure) {
+        try {
+            connection.close();
+        } catch (SQLException closeFailure) {
+            failure.addSuppressed(closeFailure);
         }
     }
 

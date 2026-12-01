@@ -24,6 +24,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.BiConsumer;
 
 /** Owns in-memory account state and the lifetime of the sign-in dialog. */
 public final class AccountController implements AutoCloseable {
@@ -52,6 +53,9 @@ public final class AccountController implements AutoCloseable {
     private Label message;
     private Button browserButton;
     private Button retryButton;
+    private BiConsumer<Account, String> signedIn = (account, origin) -> { };
+    private Runnable signedOut = () -> { };
+    private String authenticatedOrigin;
 
     public AccountController(Consumer<String> openBrowser) {
         this(openBrowser, DeviceAuthClient::new);
@@ -68,6 +72,11 @@ public final class AccountController implements AutoCloseable {
     }
 
     public Menu menu() { return menu; }
+
+    public void setAccountCallbacks(BiConsumer<Account, String> signedIn, Runnable signedOut) {
+        this.signedIn = signedIn == null ? (account, origin) -> { } : signedIn;
+        this.signedOut = signedOut == null ? () -> { } : signedOut;
+    }
 
     private void showSignIn() {
         if (dialog != null) { dialog.toFront(); return; }
@@ -108,6 +117,7 @@ public final class AccountController implements AutoCloseable {
             fail("Invalid daymark.api-origin. Use an HTTPS origin or literal HTTP loopback origin.");
             return;
         }
+        authenticatedOrigin = origin;
         // Once a start is sent, let it return the proof needed to cancel even if the dialog closes.
         workers.execute(() -> {
             if (closed || generation != attempt) return;
@@ -173,6 +183,7 @@ public final class AccountController implements AutoCloseable {
                     expiry.setDuration(Duration.millis(millis));
                     expiry.setOnFinished(event -> signOut());
                     expiry.playFromStart();
+                    signedIn.accept(account, authenticatedOrigin);
                     dialog.close();
                 });
             } catch (Exception ex) {
@@ -194,6 +205,7 @@ public final class AccountController implements AutoCloseable {
         status.setText("Not signed in");
         signIn.setDisable(false);
         signOut.setDisable(true);
+        signedOut.run();
     }
     private void cancelAttempt() {
         Session previous;

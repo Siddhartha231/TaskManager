@@ -3,6 +3,7 @@ package com.daymark.persistence;
 import com.daymark.domain.Task;
 
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * What the service layer needs from storage. TaskService only knows about this
@@ -14,6 +15,10 @@ public interface TaskRepository {
     // returns a copy of the task with its new id
     Task insert(Task task);
 
+    default Task restore(Task task, String uploadBlockReason) {
+        return insert(task);
+    }
+
     void update(Task task);
 
     // null if there is no task with that id
@@ -22,4 +27,22 @@ public interface TaskRepository {
     List<Task> findAll();
 
     void delete(int id);
+
+    <T> T inTransaction(Function<TaskRepository, T> action);
+
+    default boolean isLinkedWorkspace() {
+        return false;
+    }
+
+    default String uploadBlockReason(int id) {
+        return null;
+    }
+
+    default boolean hasLocalSuccessor(Task parent) {
+        return false;
+    }
+
+    default void insertLocalSuccessor(Task parent, Task successor) {
+        insert(successor);
+    }
 }

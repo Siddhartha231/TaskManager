@@ -79,3 +79,30 @@ The [Phase 1 task API contract](API-CONTRACT.md) defines the endpoint paths, req
 ## Verification for future implementation
 
 Use temporary SQLite fixtures and real PostgreSQL integration tests to cover migration rollback and reopen, lost and concurrent retries, and two writers committing while another client pulls. Exercise both edit orders and both edit-versus-delete orders, concurrent recurring completion, restart with pending writes, pull-page replay, first-time synchronization, and account isolation. Include browser restart coverage for the IndexedDB outbox and cursor.
+
+## Desktop durable queue
+
+Desktop SQLite schema version 1 assigns a persistent task UUID to each existing
+row while preserving its integer ID and stored task fields. The device-only
+workspace remains available without signing in. A linked workspace is identified
+by the validated API origin and Daymark account UUID. Closing the app, signing
+out, or reaching token expiry returns the desktop to the device-only workspace
+until sign-in. The linked rows and pending operations stay in SQLite.
+
+The upload preview shows the destination, the selected local tasks and rows
+that need correction. Confirming moves the selection into the account workspace
+and queues eligible creates together. An invalid legacy date stays visible in
+the linked workspace and enters the queue when it is corrected or cleared.
+Independently migrated copies can have different UUIDs, so review the selection
+before linking a second copy.
+
+For a linked workspace, each local write and its API request envelope commit
+together. The outbox stores a separate operation UUID, the API method and path,
+the original UTF-8 body, and the SQLite sequence for replay in order. Deleting a
+task hides it locally, and Undo creates a new task with a fresh UUID. A linked
+recurring completion queues a parent update. Its next occurrence will come
+from the server change feed when delivery and pull are implemented. Device-only
+recurrence still creates a local successor in the same transaction.
+
+This slice persists requests locally. Network delivery, receipt application,
+and pull processing are follow-up work.
