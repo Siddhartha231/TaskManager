@@ -73,23 +73,33 @@ The [Phase 1 task API contract](API-CONTRACT.md) defines the endpoint paths, req
 
 Use temporary SQLite fixtures and real PostgreSQL integration tests to cover local transaction rollback and reopen, lost and concurrent retries, and two writers committing while another client pulls. Exercise both edit orders and both edit-versus-delete orders, concurrent recurring completion, restart with pending writes, pull-page replay, first-time synchronization, and account isolation. Include browser restart coverage for the IndexedDB outbox and cursor.
 
-`DesktopLostReceiptRestartIT` runs the desktop push engine against the Spring Boot
-API and Testcontainers PostgreSQL. A loopback proxy discards the first committed
-create response. The test reopens the temporary SQLite file, checks that the
-desktop sends the same request, and verifies the stored receipt, the single
-server-side create, and the local acknowledgment with its original pull cursor.
+`DesktopLostReceiptRestartIT` drives the desktop sync engine against the Spring
+Boot API and Testcontainers PostgreSQL. A loopback proxy discards the first
+committed create response and simulates a temporary feed outage. After reopening
+the temporary SQLite file, the test checks the identical request and receipt,
+one server-side create, and the original cursor on the first pull after
+acknowledgment. Applying that page advances the cursor to the create event.
 
-Run it from the repository root with Java 21 and Docker running.
+`DesktopSyncConvergenceIT` uses separate temporary SQLite files and one signed-in
+account to exercise offline creation, whole-task edits in both commit orders,
+edit versus delete, recurring completion at a one-event page limit, and a
+replayed acknowledgment after a newer edit has been pulled. It checks the
+visible task rows, confirmed versions, cursors, and committed event and receipt
+counts across both replicas. The edit-versus-delete tests also check whether
+the losing edit stays available for inspection.
+
+Run the PostgreSQL integration tests from the repository root with Java 21 and
+Docker running.
 
 ```sh
-mvn -pl daymark-server -am "-Dit.test=DesktopLostReceiptRestartIT" verify
+mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT" verify
 ```
 
 The reactor command also runs unit tests, including desktop TestFX. To run only
-the integration test without a display, exclude the Surefire tests.
+the integration tests without a display, exclude the Surefire tests.
 
 ```sh
-mvn -pl daymark-server -am "-Dit.test=DesktopLostReceiptRestartIT" '-Dtest=!*' -Dsurefire.failIfNoSpecifiedTests=false verify
+mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT" '-Dtest=!*' -Dsurefire.failIfNoSpecifiedTests=false verify
 ```
 
 ## Desktop durable queue
