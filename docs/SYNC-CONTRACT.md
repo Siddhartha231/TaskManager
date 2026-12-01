@@ -93,10 +93,11 @@ one-line description, and a "Sign in with GitHub" button, with no tasks shown or
 created. An account workspace is identified by the normalized API origin and
 Daymark account UUID, and shows only that account's tasks; other accounts' rows
 and outbox entries stay stored and hidden. Sign-in lasts until explicit Sign
-out: access-token expiry keeps the account workspace open and marks the session
-as needing sign-in for future network use rather than hiding tasks. Restarting
-the desktop app still begins at the home page (persistent sign-in across restarts
-is planned).
+out, server revocation, or reuse detection. Access tokens renew in the
+background, and an expired or unrenewable access token never hides tasks while
+the sign-in grant is valid. Restarting the desktop app reopens the last signed-in
+account workspace, including offline. Only a rejected grant or Sign out returns
+to the home page.
 
 Desktop write transactions keep JDBC autocommit enabled and own transaction
 boundaries explicitly with SQL `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK`. If
