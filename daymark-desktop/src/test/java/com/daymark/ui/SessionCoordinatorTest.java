@@ -110,6 +110,8 @@ class SessionCoordinatorTest {
 
             // Wait until background renew() is blocked in the HTTP call on sessionWorker.
             assertTrue(refreshStarted.await(10, TimeUnit.SECONDS));
+            coordinator.requestTokenRenewal(1, null);
+            coordinator.requestTokenRenewal(1, null);
 
             // User signs out while renew() is stalled: workspace must hide immediately!
             coordinator.signOut();
@@ -178,6 +180,9 @@ class SessionCoordinatorTest {
             assertTrue(drainUntil(uiQueue, () -> scheduler.delays.size() == 1));
             assertEquals(Duration.ofSeconds(45), scheduler.delays.get(0));
             assertNotNull(coordinator.workspace());
+            coordinator.requestTokenRenewal(1, null);
+            coordinator.requestTokenRenewal(1, null);
+            assertEquals(1, call.get());
 
             // Fire scheduled tick #1 -> background renew #2 hits 503 without Retry-After -> default 30s.
             scheduler.fireLast();

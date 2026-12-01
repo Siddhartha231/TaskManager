@@ -7,7 +7,9 @@ import com.daymark.domain.TaskValidation;
 import com.daymark.persistence.AccountWorkspaceService;
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.SyncingTaskRepository;
+import com.daymark.persistence.SQLiteOutboxStore;
 import com.daymark.service.TaskService;
+import com.daymark.sync.SyncStatus;
 import javafx.animation.AnimationTimer;
 import javafx.application.Platform;
 import javafx.geometry.Bounds;
@@ -66,15 +68,18 @@ class TaskWorkflowTest {
     private TaskService service;
     private Stage stage;
     private TaskBrowser browser;
+    private SQLiteOutboxStore outbox;
+    private long accountId;
 
     @Start
     private void start(Stage stage) {
         db = new DatabaseManager(":memory:");
-        long accountId = new AccountWorkspaceService(db).openAccount(
+        accountId = new AccountWorkspaceService(db).openAccount(
                 "https://daymark.example", new UUID(0, 1), "fixture");
         service = new TaskService(new SyncingTaskRepository(db, accountId));
 
-        browser = new TaskBrowser(service);
+        outbox = new SQLiteOutboxStore(db);
+        browser = new TaskBrowser(service, null, () -> outbox.issues(accountId));
         Scene scene = new Scene(browser, 900, 600);
         scene.getStylesheets().add(getClass().getResource("/com/daymark/ui/daymark.css").toExternalForm());
         stage.setScene(scene);
@@ -185,6 +190,24 @@ class TaskWorkflowTest {
 
         assertEquals(1, table(robot).getItems().size());
         assertEquals("Finish lab 4", table(robot).getItems().get(0).title());
+    }
+
+    @Test
+    void localActionKeepsSyncIssueVisible(FxRobot robot) {
+        service.createTask("Conflicting task", null, null, Priority.MEDIUM);
+        outbox.fail(outbox.peek(accountId), "task_exists");
+        robot.interact(() -> browser.updateSyncStatus(new SyncStatus(SyncStatus.State.ATTENTION_NEEDED, 0, 1, 0)));
+        robot.clickOn("#quickAddField").write("A local task").push(KeyCode.ENTER);
+        Button details = robot.lookup("#syncDetailsButton").queryAs(Button.class);
+        assertTrue(details.isVisible());
+        assertEquals("Sync issue (1)", robot.lookup("#syncStatusLabel").queryAs(Label.class).getText());
+        robot.clickOn(details);
+        TextArea report = robot.lookup("#syncDetails").queryAs(TextArea.class);
+        assertFalse(report.isEditable());
+        assertTrue(report.getText().contains("Conflicting task"));
+        assertTrue(report.getText().contains("task_exists"));
+        clickDialogButton(robot, ButtonType.OK);
+        assertEquals(new SQLiteOutboxStore.Counts(1, 1, 0), outbox.counts(accountId));
     }
 
     @Test

@@ -131,5 +131,28 @@ that local next occurrence preserve `provisional_of` and queue normal `PUT` or
 `DELETE`, and undoing a delete of that next occurrence creates a fresh UUID
 with `provisional_of = NULL` and queues a `POST`.
 
-This slice persists requests locally. Network delivery, receipt application,
-and pull processing are follow-up work.
+### Desktop outbound delivery
+
+While an account workspace is open, its outbound worker sends pending requests
+in SQLite sequence order. It sends the original method, path, body and operation
+UUID as the idempotency key. Error responses are capped at 64 KiB. Successful
+write receipts can also echo the request body with a bounded allowance for
+server fields. Each successful receipt removes the acknowledged
+envelope and records the confirmed task or tombstone in one transaction. A
+newer confirmed version or a remaining operation for that task protects the
+local view from an older receipt. Push never advances the pull cursor.
+
+Transport failures leave envelopes pending for retry. The worker applies bounded
+exponential backoff and honors a server Retry-After on throttling or temporary
+unavailability. A rejected access token requests session renewal. Signing out
+or switching accounts cancels the request and fences its result. The server may
+already have committed it, so the next attempt uses the original key.
+
+A terminal error preserves the failed envelope. Later edits to the same task or
+its provisional successors stay blocked, and unrelated tasks continue. Use
+**Sync Details** to see the affected rows and **Account → Sync Now** to resume
+pending work during local transport backoff. Server retry windows still apply.
+The sync label reports
+outbound delivery. Pull processing and changes from other devices follow in
+Lesson 15, including server confirmation of provisional successors that have
+no receipt of their own.

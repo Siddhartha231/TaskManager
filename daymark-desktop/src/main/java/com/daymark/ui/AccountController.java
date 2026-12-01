@@ -5,6 +5,8 @@ import com.daymark.auth.DeviceAuthClient.Account;
 import com.daymark.auth.DeviceAuthClient.Session;
 import com.daymark.auth.SessionManager;
 import com.daymark.persistence.DesktopSessionRepository.Workspace;
+import com.daymark.sync.OutboundSyncEngine;
+import com.daymark.sync.OutboundSyncEngine.Binding;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.beans.property.ReadOnlyStringProperty;
@@ -45,6 +47,9 @@ public final class AccountController implements AutoCloseable {
     private final MenuItem status = new MenuItem("Not signed in");
     private final MenuItem signIn = new MenuItem("Sign in with GitHub...");
     private final MenuItem signOut = new MenuItem("Sign out");
+    private final MenuItem syncNow = new MenuItem("Sync Now");
+    private OutboundSyncEngine syncEngine;
+    private Binding binding;
     private final PauseTransition expiry = new PauseTransition();
     private final ReadOnlyStringWrapper notice = new ReadOnlyStringWrapper("");
     private volatile long generation;
@@ -86,7 +91,16 @@ public final class AccountController implements AutoCloseable {
                     }
 
                     @Override
+                    public void onWorkspaceOpened(Workspace opened, long version) {
+                        binding = new Binding(version, opened.id(), opened.origin(), opened.accountId());
+                        workspaceOpened.accept(opened);
+                        if (binding != null && syncEngine != null) syncEngine.activate(binding, null);
+                    }
+
+                    @Override
                     public void onSignedOut(String reason) {
+                        binding = null;
+                        if (syncEngine != null) syncEngine.deactivate();
                         cancelAttempt();
                         signedOut.run();
                     }
@@ -96,6 +110,7 @@ public final class AccountController implements AutoCloseable {
                         status.setText(statusText);
                         signIn.setDisable(signInDisabled);
                         signOut.setDisable(signOutDisabled);
+                        syncNow.setDisable(signOutDisabled || coordinatorClosed());
                     }
 
                     @Override
@@ -107,12 +122,30 @@ public final class AccountController implements AutoCloseable {
                     public void onAccessUpdated(Account access, boolean needsSignIn) {
                         // Tracked by SessionCoordinator.
                     }
+
+                    @Override
+                    public void onAccessUpdated(Account access, boolean needsSignIn, long version) {
+                        if (binding != null && binding.sessionVersion() == version && syncEngine != null) {
+                            syncEngine.activate(binding, access);
+                        }
+                    }
                 });
         status.setDisable(true);
         signOut.setDisable(true);
+        syncNow.setDisable(true);
+        syncNow.setOnAction(event -> { if (syncEngine != null) syncEngine.triggerManualSync(); });
         signIn.setOnAction(event -> showSignIn());
         signOut.setOnAction(event -> signOut());
-        menu.getItems().addAll(status, new SeparatorMenuItem(), signIn, signOut);
+        menu.getItems().addAll(status, new SeparatorMenuItem(), signIn, signOut, syncNow);
+    }
+
+    private boolean coordinatorClosed() { return coordinator != null && coordinator.isClosed(); }
+
+    Workspace currentWorkspace() { return coordinator.workspace(); }
+    void setSyncEngine(OutboundSyncEngine engine) { this.syncEngine = engine; }
+    boolean isCurrentBinding(Binding candidate) { return binding != null && binding.equals(candidate) && !coordinator.isClosed(); }
+    void requestTokenRenewal(Binding candidate, String token) {
+        if (isCurrentBinding(candidate)) coordinator.requestTokenRenewal(candidate.sessionVersion(), token);
     }
 
     public Menu menu() { return menu; }
@@ -299,6 +332,8 @@ public final class AccountController implements AutoCloseable {
             return;
         }
         cancelAttempt();
+        binding = null;
+        syncNow.setDisable(true);
         coordinator.closeAfterSessionWork(afterSessionWork);
         workers.shutdown();
         Thread cleanup = new Thread(() -> {

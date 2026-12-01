@@ -3,6 +3,11 @@ package com.daymark.ui;
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.DesktopSessionRepository.Workspace;
 import com.daymark.persistence.SyncingTaskRepository;
+import com.daymark.persistence.SQLiteOutboxStore;
+import com.daymark.sync.OutboundSyncEngine;
+import com.daymark.sync.OutboxDeliveryClient;
+import com.daymark.sync.SyncStatus;
+import javafx.application.Platform;
 import com.daymark.service.TaskService;
 import javafx.geometry.Insets;
 import javafx.scene.control.Alert;
@@ -19,9 +24,28 @@ public final class DaymarkShell extends BorderPane {
     private final AccountController accountController;
     private final HomePage homePage;
     private TaskBrowser currentBrowser;
+    private final OutboundSyncEngine syncEngine;
+    private final SQLiteOutboxStore outboxStore;
 
     public DaymarkShell(DatabaseManager db, AccountController accountController) {
         this.accountController = accountController;
+        this.outboxStore = new SQLiteOutboxStore(db);
+        this.syncEngine = new OutboundSyncEngine(outboxStore, new OutboxDeliveryClient(), new OutboundSyncEngine.Listener() {
+            @Override public void status(OutboundSyncEngine.Binding binding, SyncStatus status) {
+                Platform.runLater(() -> {
+                    if (accountController.isCurrentBinding(binding) && currentBrowser != null) currentBrowser.updateSyncStatus(status);
+                });
+            }
+            @Override public void reload(OutboundSyncEngine.Binding binding) {
+                Platform.runLater(() -> {
+                    if (accountController.isCurrentBinding(binding) && currentBrowser != null) currentBrowser.reloadFromStorage();
+                });
+            }
+            @Override public void renew(OutboundSyncEngine.Binding binding, String rejectedToken) {
+                Platform.runLater(() -> accountController.requestTokenRenewal(binding, rejectedToken));
+            }
+        });
+        accountController.setSyncEngine(syncEngine);
         this.homePage = new HomePage(accountController);
 
         setCenter(homePage);
@@ -36,10 +60,13 @@ public final class DaymarkShell extends BorderPane {
         Theme.apply(this);
 
         WorkspaceCoordinator coordinator = new WorkspaceCoordinator(db, accountController::discardWorkspace,
-                new WorkspaceHost() {
+                syncEngine::trigger, new WorkspaceHost() {
                     @Override
                     public void openBrowser(TaskService service) {
-                        currentBrowser = new TaskBrowser(service, accountController);
+                        currentBrowser = new TaskBrowser(service, accountController, () -> {
+                            Workspace workspace = accountController.currentWorkspace();
+                            return workspace == null ? java.util.List.of() : outboxStore.issues(workspace.id());
+                        });
                         setCenter(currentBrowser);
                     }
 
@@ -66,6 +93,8 @@ public final class DaymarkShell extends BorderPane {
         accountController.setWorkspaceCallbacks(coordinator::onSignedIn, coordinator::onSignedOut);
     }
 
+    public void closeSyncEngine() { syncEngine.close(); }
+
     private void showWorkspaceError(String message) {
         Alert error = new Alert(Alert.AlertType.ERROR);
         if (getScene() != null && getScene().getWindow() != null) {
@@ -89,17 +118,23 @@ public final class DaymarkShell extends BorderPane {
         private final DatabaseManager db;
         private final Consumer<String> discardWorkspace;
         private final WorkspaceHost host;
+        private final Runnable afterCommit;
 
         WorkspaceCoordinator(DatabaseManager db, Consumer<String> discardWorkspace, WorkspaceHost host) {
+            this(db, discardWorkspace, () -> { }, host);
+        }
+
+        WorkspaceCoordinator(DatabaseManager db, Consumer<String> discardWorkspace, Runnable afterCommit, WorkspaceHost host) {
             this.db = db;
             this.discardWorkspace = discardWorkspace;
+            this.afterCommit = afterCommit;
             this.host = host;
         }
 
         void onSignedIn(Workspace account) {
             host.closeBrowser();
             try {
-                TaskService accountService = new TaskService(new SyncingTaskRepository(db, account.id()));
+                TaskService accountService = new TaskService(new SyncingTaskRepository(db, account.id(), afterCommit));
                 host.openBrowser(accountService);
             } catch (IllegalStateException ex) {
                 discardWorkspace.accept("");

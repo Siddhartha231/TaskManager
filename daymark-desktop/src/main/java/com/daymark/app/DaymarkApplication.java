@@ -25,6 +25,7 @@ public class DaymarkApplication extends Application {
     private SingleInstanceLock instanceLock;
     private DatabaseManager db;
     private AccountController accountController;
+    private DaymarkShell shell;
     private Path startupMarker;
     private Path startupRuntimeMarker;
     private String startupDatabasePath;
@@ -60,7 +61,7 @@ public class DaymarkApplication extends Application {
         AccountWorkspaceService workspace = new AccountWorkspaceService(db);
         SessionManager sessions = new SessionManager(db, workspace, new KeyringCredentialStore(), new DeviceAuthClient());
         accountController = new AccountController(getHostServices()::showDocument, sessions);
-        DaymarkShell shell = new DaymarkShell(db, accountController);
+        shell = new DaymarkShell(db, accountController);
         Scene scene = new Scene(shell, 900, 600);
         scene.getStylesheets().add(getClass().getResource("/com/daymark/ui/daymark.css").toExternalForm());
 
@@ -89,6 +90,7 @@ public class DaymarkApplication extends Application {
 
     @Override
     public void stop() throws IOException {
+        if (shell != null) shell.closeSyncEngine();
         if (accountController != null) {
             accountController.closeAfterSessionWork(() -> {
                 try {

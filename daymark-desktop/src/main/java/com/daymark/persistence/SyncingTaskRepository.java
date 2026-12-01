@@ -5,8 +5,15 @@ import com.daymark.domain.Task;
 import java.sql.SQLException;
 
 public final class SyncingTaskRepository extends SQLiteTaskRepository {
+    private final Runnable onEnqueued;
+
     public SyncingTaskRepository(DatabaseManager db, long accountId) {
+        this(db, accountId, () -> {});
+    }
+
+    public SyncingTaskRepository(DatabaseManager db, long accountId, Runnable onEnqueued) {
         super(db, accountId);
+        this.onEnqueued = java.util.Objects.requireNonNull(onEnqueued);
     }
 
     @Override
@@ -51,6 +58,7 @@ public final class SyncingTaskRepository extends SQLiteTaskRepository {
     private void enqueue(String method, Task task) {
         try {
             SQLiteOutbox.enqueue(db, accountId, method, task);
+            db.afterCommit(onEnqueued);
         } catch (SQLException e) {
             throw storageFailure(e);
         }
