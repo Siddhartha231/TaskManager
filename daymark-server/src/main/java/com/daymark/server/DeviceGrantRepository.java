@@ -41,6 +41,7 @@ class DeviceGrantRepository {
         UUID familyId = UUID.randomUUID();
         transaction.executeWithoutResult(status -> {
             configureTimeouts();
+            lockAccount(accountId);
             insertGrant(grantId, accountId, familyId, tokenDigest, now);
         });
         return familyId;
@@ -56,6 +57,13 @@ class DeviceGrantRepository {
 
         return transaction.execute(status -> {
             configureTimeouts();
+            var accountId = jdbc.sql("SELECT account_id FROM device_grants WHERE token_digest = ?")
+                    .param(presentedDigest).query(UUID.class).optional();
+            if (accountId.isEmpty()) {
+                return new RotationOutcome.InvalidGrant();
+            }
+            // Serialize rotations and revocations per account before locking or updating grant rows.
+            lockAccount(accountId.get());
             var found = jdbc.sql("""
                     SELECT g.id, g.account_id, g.family_id, g.replaced_by, g.replaced_at, g.revoked_at,
                            a.github_user_id, a.github_login
@@ -97,9 +105,15 @@ class DeviceGrantRepository {
         Objects.requireNonNull(now);
         transaction.executeWithoutResult(status -> {
             configureTimeouts();
+            var accountId = jdbc.sql("SELECT account_id FROM device_grants WHERE token_digest = ?")
+                    .param(tokenDigest).query(UUID.class).optional();
+            if (accountId.isEmpty()) {
+                return;
+            }
+            lockAccount(accountId.get());
             var family = jdbc.sql("SELECT family_id FROM device_grants WHERE token_digest = ?")
                     .param(tokenDigest).query(UUID.class).optional();
-            family.ifPresent(familyId -> revokeFamily(familyId, now));
+            family.ifPresent(familyId -> revokeFamilyRows(familyId, now));
         });
     }
 
@@ -108,6 +122,12 @@ class DeviceGrantRepository {
         Objects.requireNonNull(now);
         transaction.executeWithoutResult(status -> {
             configureTimeouts();
+            var accountId = jdbc.sql("SELECT account_id FROM device_grants WHERE family_id = ? LIMIT 1")
+                    .param(familyId).query(UUID.class).optional();
+            if (accountId.isEmpty()) {
+                return;
+            }
+            lockAccount(accountId.get());
             revokeFamilyRows(familyId, now);
         });
     }
@@ -173,6 +193,13 @@ class DeviceGrantRepository {
                 SET revoked_at = COALESCE(revoked_at, ?)
                 WHERE account_id = ? AND revoked_at IS NULL
                 """).param(now.atOffset(ZoneOffset.UTC)).param(accountId).update();
+    }
+
+    private void lockAccount(UUID accountId) {
+        jdbc.sql("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))")
+                .param("device_grants:" + accountId)
+                .query((rs, rowNum) -> Boolean.TRUE)
+                .single();
     }
 
     private void configureTimeouts() {
