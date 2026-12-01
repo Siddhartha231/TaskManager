@@ -120,16 +120,15 @@ mvn -pl daymark-desktop -am -DskipTests install
 mvn -f daymark-desktop/pom.xml javafx:run
 ```
 
-Daymark stores its account database at `%LOCALAPPDATA%\Daymark\daymark-accounts.db`
-on Windows (falling back to `~\AppData\Local\Daymark\daymark-accounts.db`),
-`~/Library/Application Support/Daymark/daymark-accounts.db` on macOS, and
-`$XDG_DATA_HOME/daymark/daymark-accounts.db` on Linux when that variable is an absolute
-path (otherwise `~/.local/share/daymark/daymark-accounts.db`).
+Daymark stores its database at `%LOCALAPPDATA%\Daymark\daymark.db` on Windows
+(falling back to `~\AppData\Local\Daymark\daymark.db`),
+`~/Library/Application Support/Daymark/daymark.db` on macOS, and
+`$XDG_DATA_HOME/daymark/daymark.db` on Linux when that variable is an absolute
+path (otherwise `~/.local/share/daymark/daymark.db`).
 
-Every task belongs to a signed-in Daymark account. Daymark creates the account
-database when it is missing. Older `daymark.db` files in app data or the working
-directory are left untouched and never opened. Startup reports an error if the
-account database has an unsupported schema.
+Every task belongs to a signed-in Daymark account. Daymark initializes a missing
+or empty database. If the file has an older or unknown schema, startup reports
+an error and leaves the file untouched.
 
 ## Building application images from source
 
@@ -146,8 +145,8 @@ With JDK 21 in `JAVA_HOME`, Maven, and WiX Toolset 3 on `PATH`, run
 `./scripts/package-windows.ps1 -Type msi` from PowerShell. The installer goes into
 `target/dist/`. Use `-Type app-image` to build a self-contained launcher without WiX.
 The smoke script runs the launcher against temporary profiles and SQLite fixtures.
-It checks that profiles reopen the same account database and retain their tasks when the
-working directory changes, and that older database files stay byte-for-byte unchanged.
+It checks that Daymark creates and reopens the same app-data database when the
+working directory changes, and refuses an older database without changing it.
 
 ```powershell
 ./scripts/package-windows.ps1 -Type app-image
@@ -296,8 +295,8 @@ There are tests for every layer:
   including both boundaries, leap days and the dates just outside it.
 - **Persistence** - `SQLiteTaskRepositoryTest` runs against account-scoped SQLite.
   `DatabaseManagerTest` covers fresh databases, required account ownership and schema refusal.
-  `DatabaseStartupTest` verifies that older files stay untouched and the account database
-  reopens from a different working directory.
+  `DatabaseStartupTest` verifies that startup refuses an older database without changing
+  it and reopens a current database from a different working directory.
 - **Service** - `TaskServiceTest` runs on `InMemoryTaskRepository` instead of SQLite,
   with the date pinned so "today" and "this Friday" always mean the same thing, including a
   clock pinned to `9999-12-31` for completing a repeating task at the end of the supported range. `QuickAddParserTest` covers the quick add syntax,

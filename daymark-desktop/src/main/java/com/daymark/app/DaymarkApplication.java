@@ -34,15 +34,21 @@ public class DaymarkApplication extends Application {
         try {
             db = new DatabaseManager();
         } catch (IllegalStateException e) {
-            if (startupCheck != null) {
-                throw e;
-            }
             e.printStackTrace();
-            Alert error = new Alert(Alert.AlertType.ERROR);
-            error.setTitle("Daymark startup error");
-            error.setHeaderText("Daymark could not open your tasks");
-            error.setContentText(e.getMessage());
-            error.showAndWait();
+            if (startupCheck != null) {
+                // Report the error to the smoke script without opening a launcher dialog.
+                try {
+                    Files.writeString(Path.of(startupCheck), e.getMessage(), CREATE_NEW);
+                } catch (IOException markerFailure) {
+                    markerFailure.printStackTrace();
+                }
+            } else {
+                Alert error = new Alert(Alert.AlertType.ERROR);
+                error.setTitle("Daymark startup error");
+                error.setHeaderText("Daymark could not open your tasks");
+                error.setContentText(e.getMessage());
+                error.showAndWait();
+            }
             Platform.exit();
             return;
         }

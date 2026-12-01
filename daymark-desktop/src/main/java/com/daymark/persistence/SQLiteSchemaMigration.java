@@ -12,21 +12,19 @@ final class SQLiteSchemaMigration {
 
     private SQLiteSchemaMigration() {}
 
+    static void checkSupported(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            checkedVersion(statement);
+        }
+    }
+
     static void initialize(Connection connection) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute("BEGIN IMMEDIATE");
             try {
-                int version;
-                try (ResultSet result = statement.executeQuery("PRAGMA user_version")) {
-                    version = result.next() ? result.getInt(1) : 0;
-                }
-                if (version == CURRENT_VERSION) {
+                if (checkedVersion(statement) == CURRENT_VERSION) {
                     statement.execute("COMMIT");
                     return;
-                }
-                if (version != 0 || hasSchema(statement)) {
-                    throw new SQLException("Unsupported Daymark database schema version " + version
-                            + ". This application requires schema version " + CURRENT_VERSION + ".");
                 }
                 statement.execute("""
                         CREATE TABLE sync_accounts (
@@ -55,6 +53,18 @@ final class SQLiteSchemaMigration {
                 throw failure;
             }
         }
+    }
+
+    private static int checkedVersion(Statement statement) throws SQLException {
+        int version;
+        try (ResultSet result = statement.executeQuery("PRAGMA user_version")) {
+            version = result.next() ? result.getInt(1) : 0;
+        }
+        if (version != CURRENT_VERSION && (version != 0 || hasSchema(statement))) {
+            throw new SQLException("Unsupported Daymark database schema version " + version
+                    + ". This application requires schema version " + CURRENT_VERSION + ".");
+        }
+        return version;
     }
 
     private static boolean hasSchema(Statement statement) throws SQLException {

@@ -18,7 +18,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 public class DatabaseManager implements AutoCloseable {
 
-    static final String DATABASE_NAME = "daymark-accounts.db";
+    static final String DATABASE_NAME = "daymark.db";
 
     private final Connection connection;
     private boolean writeTransactionActive;
@@ -70,8 +70,12 @@ public class DatabaseManager implements AutoCloseable {
         try {
             Files.createDirectories(appData);
             String uri = destination.toUri().toString();
-            // Fail if an existing database disappears before SQLite opens it.
             if (!Files.notExists(destination, NOFOLLOW_LINKS)) {
+                // Reject unsupported schemas before opening the file for writes.
+                try (Connection existing = openConfiguredConnection("jdbc:sqlite:" + uri + "?mode=ro")) {
+                    SQLiteSchemaMigration.checkSupported(existing);
+                }
+                // Fail if the checked file disappears before the writable open.
                 uri += "?mode=rw";
             }
             return openDatabase(uri);

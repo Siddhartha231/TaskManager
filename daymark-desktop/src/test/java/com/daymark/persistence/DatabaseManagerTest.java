@@ -4,6 +4,8 @@ import com.daymark.domain.Priority;
 import com.daymark.domain.Task;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -48,9 +50,16 @@ class DatabaseManagerTest {
                 DatabaseManager.appDataDirectory("Linux", home, Map.of("XDG_DATA_HOME", "relative")::get));
     }
 
-    @Test
-    void freshDatabaseCreatesAndReopensAnAccountWorkspace(@TempDir Path folder) {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void freshDatabaseCreatesAndReopensAnAccountWorkspace(boolean existingEmptyFile, @TempDir Path folder)
+            throws Exception {
         Path data = folder.resolve("app data #1");
+        Path file = data.resolve("daymark.db");
+        if (existingEmptyFile) {
+            Files.createDirectories(data);
+            Files.createFile(file);
+        }
         Task saved;
         try (var db = new DatabaseManager(data)) {
             var repo = repository(db);
@@ -58,7 +67,7 @@ class DatabaseManagerTest {
             saved = repo.insert(new Task("First account task", null, null, Priority.MEDIUM));
         }
 
-        assertTrue(Files.isRegularFile(data.resolve(DatabaseManager.DATABASE_NAME)));
+        assertTrue(Files.isRegularFile(file));
         try (var db = new DatabaseManager(data)) {
             assertEquals(List.of(saved), repository(db).findAll());
         }

@@ -12,7 +12,7 @@ Each task has a UUID shared by every client and the server. The creating client 
 
 ### 2. Account-only SQLite storage
 
-Daymark opens `daymark-accounts.db` in the platform app-data directory and creates the current schema in an empty database. `task_rows.sync_account_id` is required and references `sync_accounts.id`. Older `daymark.db` files in app data and the working directory are left untouched and never opened. Daymark refuses an account database with an unsupported schema version.
+Daymark opens `daymark.db` in the platform app-data directory and creates the current schema if the file is missing or empty. Startup refuses older and unknown schemas and leaves the file untouched. `task_rows.sync_account_id` is required and references `sync_accounts.id`.
 
 ### 3. Server-controlled modification timestamps
 
