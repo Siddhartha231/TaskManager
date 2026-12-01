@@ -2,176 +2,282 @@ package com.daymark.persistence;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
+import com.daymark.domain.TaskValidation;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.Function;
 
-public class SQLiteTaskRepository implements TaskRepository {
+public abstract class SQLiteTaskRepository implements TaskRepository {
 
+    protected final DatabaseManager db;
     private final Connection conn;
+    protected final long accountId;
 
-    public SQLiteTaskRepository(DatabaseManager db) {
+    SQLiteTaskRepository(DatabaseManager db, long accountId) {
+        this.db = db;
         this.conn = db.getConnection();
+        this.accountId = accountId;
     }
 
     @Override
-    public Task insert(Task task) {
-        String sql = "INSERT INTO tasks (title, description, due_date, priority, done, created_at, recurrence) "
-                + "VALUES (?, ?, ?, ?, ?, ?, ?)";
-        try {
-            PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
-            ps.setString(1, task.title());
-            ps.setString(2, task.description());
-            // sqlite has no date type, just store the ISO string
-            ps.setString(3, task.dueDate() == null ? null : task.dueDate().toString());
-            ps.setString(4, task.priority().name());
-            ps.setInt(5, task.done() ? 1 : 0);
-            ps.setString(6, task.createdAt().toString());
-            ps.setString(7, task.recurrence().name());
-            ps.executeUpdate();
+    public <T> T inTransaction(Function<TaskRepository, T> action) {
+        return db.write(() -> action.apply(this));
+    }
 
-            ResultSet keys = ps.getGeneratedKeys();
-            Task saved = task;
-            if (keys.next()) {
-                saved = task.withId(keys.getInt(1));
+    @Override
+    public void afterCommit(Runnable action) {
+        db.afterCommit(action);
+    }
+
+    protected Task insertRow(Task task, UUID provisionalOf) {
+        Task clean = validateEditableFields(task);
+        TaskValidation.checkCreatedAt(clean.createdAt());
+        String sql = """
+                INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
+                                       created_at, sync_id, sync_account_id, provisional_of)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+                """;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            bindEditableFields(ps, clean);
+            ps.setString(7, clean.createdAt().toString());
+            ps.setString(8, clean.syncId().toString());
+            ps.setLong(9, accountId);
+            ps.setString(10, provisionalOf == null ? null : provisionalOf.toString());
+            try (ResultSet keys = ps.executeQuery()) {
+                if (!keys.next()) {
+                    throw new SQLException("Task insert returned no local ID");
+                }
+                return clean.withId(keys.getInt(1));
             }
-            keys.close();
-            ps.close();
-            return saved;
         } catch (SQLException e) {
-            e.printStackTrace();
-            return task;
+            throw storageFailure(e);
         }
     }
 
     @Override
-    public void update(Task task) {
-        String sql = "UPDATE tasks SET title = ?, description = ?, due_date = ?, "
-                + "priority = ?, done = ?, recurrence = ? WHERE id = ?";
-        try {
-            PreparedStatement ps = conn.prepareStatement(sql);
-            ps.setString(1, task.title());
-            ps.setString(2, task.description());
-            ps.setString(3, task.dueDate() == null ? null : task.dueDate().toString());
-            ps.setString(4, task.priority().name());
-            ps.setInt(5, task.done() ? 1 : 0);
-            ps.setString(6, task.recurrence().name());
-            ps.setInt(7, task.id());
-            ps.executeUpdate();
-            ps.close();
-        } catch (SQLException e) {
-            e.printStackTrace();
+    public Task insertProvisionalSuccessor(Task parent, Task successor) {
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(successor, "successor");
+        UUID expectedSuccessorId = SuccessorIds.forParent(parent.syncId());
+        if (!expectedSuccessorId.equals(successor.syncId())) {
+            throw new IllegalArgumentException(
+                    "Provisional successor syncId must match SuccessorIds.forParent(parent.syncId())");
         }
+        return db.write(() -> {
+            if (!isDoneParentInAccount(parent.syncId())) {
+                throw new IllegalArgumentException(
+                        "Provisional successor requires an existing completed parent task in this account");
+            }
+            if (existsInAccount(successor.syncId())) {
+                return null;
+            }
+            return insertRow(successor, parent.syncId());
+        });
+    }
+
+    private boolean isDoneParentInAccount(UUID parentSyncId) {
+        String sql = "SELECT done FROM task_rows WHERE sync_account_id = ? AND sync_id = ? AND hidden = 0";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, accountId);
+            ps.setString(2, parentSyncId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) == 1;
+            }
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+    }
+
+    private boolean existsInAccount(UUID syncId) {
+        String sql = "SELECT 1 FROM task_rows WHERE sync_account_id = ? AND sync_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, accountId);
+            ps.setString(2, syncId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+    }
+
+    @Override
+    public boolean isProvisional(int id) {
+        synchronized (db) {
+            String sql = "SELECT provisional_of IS NOT NULL FROM task_rows "
+                    + "WHERE id = ? AND sync_account_id = ? AND hidden = 0";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setInt(1, id);
+                ps.setLong(2, accountId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() && rs.getInt(1) == 1;
+                }
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
+        }
+    }
+
+    @Override
+    public Set<Integer> provisionalTaskIds() {
+        synchronized (db) {
+            String sql = "SELECT id FROM task_rows "
+                    + "WHERE sync_account_id = ? AND hidden = 0 AND provisional_of IS NOT NULL";
+            Set<Integer> ids = new HashSet<>();
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setLong(1, accountId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ids.add(rs.getInt(1));
+                    }
+                }
+                return Set.copyOf(ids);
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
+        }
+    }
+
+    protected void updateRow(Task task) {
+        String sql = """
+                UPDATE task_rows SET title = ?, description = ?, due_date = ?, priority = ?,
+                                     done = ?, recurrence = ?
+                WHERE id = ? AND sync_account_id = ? AND sync_id = ? AND hidden = 0
+                """;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            bindEditableFields(ps, validateEditableFields(task));
+            ps.setInt(7, task.id());
+            ps.setLong(8, accountId);
+            ps.setString(9, task.syncId().toString());
+            requireOneRow(ps.executeUpdate());
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+    }
+
+    private static Task validateEditableFields(Task task) {
+        TaskValidation.checkDueDate(task.dueDate());
+        return task.withTitle(TaskValidation.checkTitle(task.title()))
+                .withDescription(TaskValidation.cleanDescription(task.description()));
+    }
+
+    private static void bindEditableFields(PreparedStatement ps, Task task) throws SQLException {
+        ps.setString(1, task.title());
+        ps.setString(2, task.description());
+        ps.setString(3, task.dueDate() == null ? null : task.dueDate().toString());
+        ps.setString(4, task.priority().name());
+        ps.setInt(5, task.done() ? 1 : 0);
+        ps.setString(6, task.recurrence().name());
     }
 
     @Override
     public Task findById(int id) {
-        try {
-            PreparedStatement ps = conn.prepareStatement("SELECT * FROM tasks WHERE id = ?");
-            ps.setInt(1, id);
-            ResultSet rs = ps.executeQuery();
-            Task task = null;
-            if (rs.next()) {
-                task = rowToTask(rs);
+        synchronized (db) {
+            try (PreparedStatement ps = scopedRow(id); ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rowToTask(rs) : null;
+            } catch (SQLException e) {
+                throw storageFailure(e);
             }
-            rs.close();
-            ps.close();
-            return task;
+        }
+    }
+
+    private PreparedStatement scopedRow(int id) throws SQLException {
+        PreparedStatement ps = conn.prepareStatement(
+                "SELECT * FROM task_rows WHERE id = ? AND sync_account_id = ? AND hidden = 0");
+        try {
+            ps.setInt(1, id);
+            ps.setLong(2, accountId);
+            return ps;
         } catch (SQLException e) {
-            e.printStackTrace();
-            return null;
+            ps.close();
+            throw e;
         }
     }
 
     @Override
     public List<Task> findAll() {
-        List<Task> tasks = new ArrayList<>();
-        try {
-            Statement stmt = conn.createStatement();
-            ResultSet rs = stmt.executeQuery("SELECT * FROM tasks ORDER BY id");
-            while (rs.next()) {
-                tasks.add(rowToTask(rs));
+        synchronized (db) {
+            List<Task> tasks = new ArrayList<>();
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "SELECT * FROM task_rows WHERE sync_account_id = ? AND hidden = 0 ORDER BY id")) {
+                ps.setLong(1, accountId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        tasks.add(rowToTask(rs));
+                    }
+                }
+                return tasks;
+            } catch (SQLException e) {
+                throw storageFailure(e);
             }
-            rs.close();
-            stmt.close();
-        } catch (SQLException e) {
-            e.printStackTrace();
         }
-        return tasks;
     }
 
-    @Override
-    public void delete(int id) {
-        try {
-            PreparedStatement ps = conn.prepareStatement("DELETE FROM tasks WHERE id = ?");
+    protected void hideRow(int id) {
+        String sql = "UPDATE task_rows SET hidden = 1 WHERE id = ? AND sync_account_id = ? AND hidden = 0";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, id);
-            ps.executeUpdate();
-            ps.close();
+            ps.setLong(2, accountId);
+            requireOneRow(ps.executeUpdate());
         } catch (SQLException e) {
-            e.printStackTrace();
+            throw storageFailure(e);
         }
+    }
+
+    protected Task restoreHiddenRow(Task deleted) {
+        String sql = "SELECT * FROM task_rows WHERE id = ? AND sync_account_id = ? AND sync_id = ? AND hidden = 1";
+        Task stored;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setInt(1, deleted.id());
+            ps.setLong(2, accountId);
+            ps.setString(3, deleted.syncId().toString());
+            try (ResultSet rows = ps.executeQuery()) {
+                if (!rows.next()) {
+                    throw new IllegalStateException("The selected task changed or is no longer in this workspace.");
+                }
+                stored = rowToTask(rows);
+            }
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+        return insertRow(stored.asNewTask(), null);
+    }
+
+    static void requireOneRow(int count) {
+        if (count != 1) {
+            throw new IllegalStateException("The selected task changed or is no longer in this workspace.");
+        }
+    }
+
+    static IllegalStateException storageFailure(SQLException cause) {
+        return new IllegalStateException("Could not complete the Daymark database operation.", cause);
     }
 
     private Task rowToTask(ResultSet rs) throws SQLException {
         String due = rs.getString("due_date");
-        String created = rs.getString("created_at");
         return new Task(
                 rs.getInt("id"),
                 rs.getString("title"),
                 rs.getString("description"),
-                parseDueDate(due),
+                due == null ? null : LocalDate.parse(due),
                 Priority.valueOf(rs.getString("priority")),
                 rs.getInt("done") == 1,
-                parseCreatedAt(created),
-                parseRecurrence(rs.getString("recurrence"))
+                LocalDateTime.parse(rs.getString("created_at")),
+                Recurrence.valueOf(rs.getString("recurrence")),
+                UUID.fromString(rs.getString("sync_id"))
         );
-    }
-
-    // same idea as the dates below - anything unexpected just means "doesn't repeat"
-    private Recurrence parseRecurrence(String text) {
-        if (text == null) {
-            return Recurrence.NONE;
-        }
-        try {
-            return Recurrence.valueOf(text);
-        } catch (IllegalArgumentException e) {
-            System.out.println("Ignoring unknown recurrence in database: " + text);
-            return Recurrence.NONE;
-        }
-    }
-
-    // If the stored text isn't a real date (file edited by hand, older version, etc.)
-    // load the task without a due date instead of crashing the whole list.
-    private LocalDate parseDueDate(String text) {
-        if (text == null) {
-            return null;
-        }
-        try {
-            return LocalDate.parse(text);
-        } catch (DateTimeParseException e) {
-            System.out.println("Ignoring malformed due date in database: " + text);
-            return null;
-        }
-    }
-
-    private LocalDateTime parseCreatedAt(String text) {
-        if (text == null) {
-            return LocalDateTime.now();
-        }
-        try {
-            return LocalDateTime.parse(text);
-        } catch (DateTimeParseException e) {
-            System.out.println("Ignoring malformed created date in database: " + text);
-            return LocalDateTime.now();
-        }
     }
 }

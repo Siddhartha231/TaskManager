@@ -2,6 +2,7 @@ package com.daymark.service;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 import com.daymark.persistence.InMemoryTaskRepository;
@@ -9,9 +10,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -36,7 +39,7 @@ class TaskServiceTest {
     private record Occurrence(LocalDate dueDate, Recurrence recurrence) { }
 
     private static Clock clockAt(LocalDate date) {
-        return Clock.fixed(date.atTime(10, 0).atZone(ZoneId.systemDefault()).toInstant(), ZoneId.systemDefault());
+        return Clock.fixed(date.atTime(10, 0).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
     }
 
     @Test
@@ -163,67 +166,6 @@ class TaskServiceTest {
         assertNull(service.updateTask(lastDay.withDueDate(null)).dueDate());
     }
 
-    // A row written by an earlier version can still carry a date outside the shared range. The
-    // service keeps it exactly as stored, but nothing new is written for it until the user
-    // changes or clears the date - that is the explicit correction step.
-    @Test
-    void testLegacyRowIsKeptAsStoredButCannotBeChangedUntilItsDateIsFixed() {
-        Task legacy = repository.insert(new Task(0, "Year zero", "stored before the rule", LocalDate.of(0, 2, 29),
-                Priority.LOW, false, LocalDateTime.of(2024, 1, 1, 9, 0), Recurrence.DAILY));
-
-        // reading it works and shows the stored date, nothing is rewritten or dropped
-        assertEquals(LocalDate.of(0, 2, 29), service.getAllTasks().get(0).dueDate());
-        assertEquals("Year zero", service.getAllTasks().get(0).title());
-
-        // marking it done would write the row again, so it is refused and nothing changes
-        IllegalArgumentException done = assertThrows(IllegalArgumentException.class,
-                () -> service.markDone(legacy.id()));
-        assertTrue(done.getMessage().contains("0000-02-29"), done.getMessage());
-        assertTrue(done.getMessage().contains(TaskValidation.DUE_DATE_RANGE), done.getMessage());
-        Task after = service.getAllTasks().get(0);
-        assertFalse(after.done());
-        assertEquals(LocalDate.of(0, 2, 29), after.dueDate());
-        assertEquals(1, service.getAllTasks().size(), "no successor either");
-
-        // so is an edit that keeps the stored date, even when only the title changed
-        IllegalArgumentException edit = assertThrows(IllegalArgumentException.class,
-                () -> service.updateTask(legacy.withTitle("Renamed")));
-        assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, edit.getMessage());
-        assertEquals("Year zero", service.getAllTasks().get(0).title());
-
-        // deleting is still allowed, and undo puts the row back exactly as it was stored
-        service.deleteTask(legacy.id());
-        assertTrue(service.getAllTasks().isEmpty());
-        Task restored = service.undoDelete();
-        assertEquals(legacy.withId(restored.id()), restored);
-        assertEquals(LocalDate.of(0, 2, 29), service.getAllTasks().get(0).dueDate());
-
-        // the correction: change or clear the date, after which the task behaves normally
-        Task corrected = service.updateTask(restored.withDueDate(LocalDate.of(2025, 3, 20)));
-        assertEquals(LocalDate.of(2025, 3, 20), corrected.dueDate());
-        service.markDone(corrected.id());
-        List<Task> all = service.getAllTasks();
-        assertEquals(2, all.size());
-        assertTrue(all.get(0).done());
-        assertEquals(LocalDate.of(2025, 3, 21), all.get(1).dueDate());
-    }
-
-    @Test
-    void testMarkingADoneLegacyRowUndoneIsRefusedUntilItsDateIsFixed() {
-        Task legacyDone = repository.insert(new Task(0, "Old done task", null, LocalDate.of(10000, 1, 1),
-                Priority.LOW, true, LocalDateTime.of(2024, 1, 1, 9, 0), Recurrence.NONE));
-
-        assertThrows(IllegalArgumentException.class, () -> service.markUndone(legacyDone.id()));
-        assertTrue(service.getAllTasks().get(0).done());
-        assertEquals(LocalDate.of(10000, 1, 1), service.getAllTasks().get(0).dueDate());
-
-        service.updateTask(legacyDone.withDueDate(null));
-        service.markUndone(legacyDone.id());
-        assertFalse(service.getAllTasks().get(0).done());
-    }
-
-    // ---- recurring completion at the upper limit ----
-
     @Test
     void testFinishingRepeatingTaskCreatesTheNextOne() {
         Task rent = service.createTask("Pay rent", "landlord portal", LocalDate.of(2025, 3, 14),
@@ -242,6 +184,33 @@ class TaskServiceTest {
         assertEquals(LocalDate.of(2025, 4, 14), next.dueDate());
         assertEquals(Priority.HIGH, next.priority());
         assertEquals(Recurrence.MONTHLY, next.recurrence());
+        assertEquals(SuccessorIds.forParent(rent.syncId()), next.syncId());
+        assertTrue(service.isProvisional(next.id()));
+        assertFalse(service.isProvisional(rent.id()));
+    }
+
+    @Test
+    void testFinishingRepeatingTaskUsesUtcDateAndAtMostOnceEvenAfterDelete() {
+        Clock nyClock = Clock.fixed(Instant.parse("2026-12-01T02:00:00Z"), ZoneId.of("America/New_York"));
+        TaskService utcService = new TaskService(repository, nyClock);
+        Task task = utcService.createTask("Water plants", null, LocalDate.of(2026, 11, 29),
+                Priority.MEDIUM, Recurrence.DAILY);
+
+        utcService.markDone(task.id());
+        Task next = utcService.getAllTasks().get(1);
+        assertEquals(SuccessorIds.forParent(task.syncId()), next.syncId());
+        assertEquals(LocalDate.of(2026, 12, 1), next.dueDate());
+        assertEquals(LocalDateTime.of(2026, 12, 1, 2, 0), next.createdAt());
+        assertTrue(utcService.isProvisional(next.id()));
+
+        utcService.deleteTask(next.id());
+        utcService.markUndone(task.id());
+        utcService.markDone(task.id());
+        assertEquals(1, utcService.getAllTasks().size());
+
+        Task restored = utcService.undoDelete();
+        assertNotEquals(next.syncId(), restored.syncId());
+        assertFalse(utcService.isProvisional(restored.id()));
     }
 
     @Test
@@ -361,12 +330,19 @@ class TaskServiceTest {
         Task restored = service.undoDelete();
 
         assertEquals(1, service.getAllTasks().size());
-        // same task as before except for the id
-        assertEquals(task.withId(restored.id()), restored);
+        assertRestoredTask(task, restored);
         // and there is nothing left to undo
         assertFalse(service.canUndoDelete());
         assertNull(service.undoDelete());
         assertEquals(1, service.getAllTasks().size());
+    }
+
+    private static void assertRestoredTask(Task deleted, Task restored) {
+        assertNotEquals(deleted.id(), restored.id());
+        assertNotEquals(deleted.syncId(), restored.syncId());
+        assertEquals(deleted.withId(restored.id()), new Task(restored.id(), restored.title(),
+                restored.description(), restored.dueDate(), restored.priority(), restored.done(),
+                restored.createdAt(), restored.recurrence(), deleted.syncId()));
     }
 
     @Test
@@ -442,6 +418,33 @@ class TaskServiceTest {
         assertEquals(LocalDate.of(2000, 2, 29), all.get(1).dueDate());
         assertTrue(all.get(1).done());
         assertNull(all.get(2).dueDate());
+    }
+
+    @Test
+    void testImportRejectsNullAndOutOfRangeCreatedAtPerRow() {
+        List<Task> fromFile = List.of(
+                new Task(0, "Valid", null, null, Priority.MEDIUM, false,
+                        LocalDateTime.of(2025, 3, 12, 10, 0), Recurrence.NONE),
+                new Task(0, "Null created", null, null, Priority.LOW, false, null, Recurrence.NONE),
+                new Task(0, "Year zero created", null, null, Priority.LOW, false,
+                        LocalDateTime.of(0, 12, 31, 23, 59), Recurrence.NONE),
+                new Task(0, "Year 10000 created", null, null, Priority.LOW, false,
+                        LocalDateTime.of(10000, 1, 1, 0, 0), Recurrence.NONE),
+                new Task(0, "Also valid", null, null, Priority.HIGH, false,
+                        LocalDateTime.of(9999, 12, 31, 23, 59), Recurrence.NONE));
+
+        TaskService.ImportResult result = service.importTasks(fromFile);
+
+        assertEquals(2, result.imported());
+        assertEquals(3, result.skipped());
+        assertEquals(List.of(
+                new TaskService.ImportResult.RejectedRow(2, "Null created", "Created timestamp cannot be null"),
+                new TaskService.ImportResult.RejectedRow(3, "Year zero created",
+                        TaskValidation.CREATED_AT_OUT_OF_RANGE_MESSAGE),
+                new TaskService.ImportResult.RejectedRow(4, "Year 10000 created",
+                        TaskValidation.CREATED_AT_OUT_OF_RANGE_MESSAGE)),
+                result.rejected());
+        assertEquals(List.of("Valid", "Also valid"), service.getAllTasks().stream().map(Task::title).toList());
     }
 
     @Test

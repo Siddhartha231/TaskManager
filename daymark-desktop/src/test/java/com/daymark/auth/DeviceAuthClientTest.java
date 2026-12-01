@@ -125,4 +125,115 @@ class DeviceAuthClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void parsesRefreshTokenFromPollAndRefreshesAndSignsOut() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        AtomicReference<String> lastAuth = new AtomicReference<>();
+        AtomicReference<String> lastMethod = new AtomicReference<>();
+        AtomicInteger tokenStatus = new AtomicInteger(200);
+        AtomicReference<String> tokenRetryAfter = new AtomicReference<>();
+        AtomicReference<String> tokenBody = new AtomicReference<>("""
+                {"access_token":"fresh-access","token_type":"Bearer","expires_in":900,
+                 "refresh_token":"rotated-refresh",
+                 "account":{"id":"123e4567-e89b-12d3-a456-426614174001","github_login":"alice"}}
+                """);
+        AtomicInteger signOutStatus = new AtomicInteger(204);
+
+        server.createContext("/api/v1/auth/github/device/sessions", exchange -> {
+            try (exchange) {
+                byte[] bytes = """
+                        {"access_token":"initial-access","token_type":"Bearer","expires_in":900,
+                         "refresh_token":"initial-refresh",
+                         "account":{"id":"123e4567-e89b-12d3-a456-426614174001","github_login":"alice"}}
+                        """.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.createContext("/api/v1/auth/token", exchange -> {
+            try (exchange) {
+                lastMethod.set(exchange.getRequestMethod());
+                lastAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+                String retryAfter = tokenRetryAfter.get();
+                if (retryAfter != null) {
+                    exchange.getResponseHeaders().set("Retry-After", retryAfter);
+                }
+                byte[] bytes = tokenBody.get().getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(tokenStatus.get(), bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.createContext("/api/v1/auth/sign-out", exchange -> {
+            try (exchange) {
+                lastMethod.set(exchange.getRequestMethod());
+                lastAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+                exchange.sendResponseHeaders(signOutStatus.get(), -1);
+            }
+        });
+        server.start();
+        String origin = "http://127.0.0.1:" + server.getAddress().getPort();
+        try (DeviceAuthClient client = new DeviceAuthClient(origin)) {
+            var session = new DeviceAuthClient.Session(UUID.randomUUID(), "proof", "ABCD-1234",
+                    Instant.now().plusSeconds(600), 5);
+            var polled = client.poll(session);
+            assertEquals("initial-refresh", polled.account().refreshToken());
+
+            var refreshed = assertInstanceOf(DeviceAuthClient.RefreshResult.Renewed.class,
+                    client.refresh(origin, "initial-refresh"));
+            assertEquals("POST", lastMethod.get());
+            assertEquals("DeviceGrant initial-refresh", lastAuth.get());
+            assertEquals("fresh-access", refreshed.account().token());
+            assertEquals("rotated-refresh", refreshed.account().refreshToken());
+            assertEquals("alice", refreshed.account().login());
+
+            tokenStatus.set(401);
+            tokenBody.set("{\"code\":\"invalid_grant\",\"message\":\"proxy text must not appear\"}");
+            var unauthorized = assertInstanceOf(DeviceAuthClient.RefreshResult.SignedOut.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertFalse(unauthorized.error().contains("proxy text"));
+
+            tokenStatus.set(403);
+            tokenBody.set("{\"code\":\"account_not_allowed\",\"message\":\"proxy text\"}");
+            var forbidden = assertInstanceOf(DeviceAuthClient.RefreshResult.SignedOut.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertEquals("This GitHub account is not allowed to sign in.", forbidden.error());
+
+            tokenStatus.set(503);
+            tokenRetryAfter.set(null);
+            tokenBody.set("{\"code\":\"storage_unavailable\",\"message\":\"down\"}");
+            var retryDefault = assertInstanceOf(DeviceAuthClient.RefreshResult.RetryLater.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertEquals(DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS, retryDefault.retryAfterSeconds());
+
+            tokenStatus.set(429);
+            tokenRetryAfter.set("45");
+            tokenBody.set("{\"code\":\"rate_limited\",\"message\":\"slow down\"}");
+            var retryHeader = assertInstanceOf(DeviceAuthClient.RefreshResult.RetryLater.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertEquals(45, retryHeader.retryAfterSeconds());
+
+            tokenStatus.set(503);
+            tokenRetryAfter.set("not-a-number");
+            var retryInvalid = assertInstanceOf(DeviceAuthClient.RefreshResult.RetryLater.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertEquals(DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS, retryInvalid.retryAfterSeconds());
+
+            tokenStatus.set(500);
+            tokenRetryAfter.set(null);
+            assertThrows(IOException.class, () -> client.refresh(origin, "rotated-refresh"));
+
+            client.signOut(origin, "rotated-refresh");
+            assertEquals("POST", lastMethod.get());
+            assertEquals("DeviceGrant rotated-refresh", lastAuth.get());
+
+            signOutStatus.set(500);
+            assertThrows(IOException.class, () -> client.signOut(origin, "rotated-refresh"));
+
+            assertThrows(IllegalArgumentException.class, () -> client.refresh("http://localhost:8080", "tok"));
+            assertThrows(IllegalArgumentException.class, () -> client.signOut("http://localhost:8080", "tok"));
+        } finally {
+            server.stop(0);
+        }
+    }
 }

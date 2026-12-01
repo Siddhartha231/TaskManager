@@ -35,7 +35,7 @@ final class DeviceLoginController {
 
     @PostMapping(SESSIONS)
     ResponseEntity<DeviceLoginService.Started> start(HttpServletRequest request) throws IOException {
-        requireEmpty(request);
+        AuthHttpRequests.requireEmpty(request);
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore())
                 .body(login.start(ClientSource.resolve(request, ingress.trustedHops())));
     }
@@ -43,16 +43,18 @@ final class DeviceLoginController {
     @PostMapping(POLL)
     ResponseEntity<DeviceLoginService.PollResponse> poll(HttpServletRequest request, @PathVariable("id") String id)
             throws IOException {
-        requireEmpty(request);
-        var result = login.poll(ClientSource.resolve(request, ingress.trustedHops()), id, secret(request));
+        AuthHttpRequests.requireEmpty(request);
+        var result = login.poll(ClientSource.resolve(request, ingress.trustedHops()), id,
+                AuthHttpRequests.authorizationToken(request, SCHEME));
         HttpStatus status = result instanceof DeviceLoginService.Pending ? HttpStatus.ACCEPTED : HttpStatus.OK;
         return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).body(result);
     }
 
     @DeleteMapping(SESSION)
     ResponseEntity<Void> cancel(HttpServletRequest request, @PathVariable("id") String id) throws IOException {
-        requireEmpty(request);
-        login.cancel(ClientSource.resolve(request, ingress.trustedHops()), id, secret(request));
+        AuthHttpRequests.requireEmpty(request);
+        login.cancel(ClientSource.resolve(request, ingress.trustedHops()), id,
+                AuthHttpRequests.authorizationToken(request, SCHEME));
         return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
     }
 
@@ -71,29 +73,6 @@ final class DeviceLoginController {
     @ExceptionHandler(ApiException.class)
     ResponseEntity<ApiError> requestError(ApiException error) {
         return ResponseEntity.status(error.status).cacheControl(CacheControl.noStore()).body(error.error);
-    }
-
-    private static void requireEmpty(HttpServletRequest request) throws IOException {
-        if (request.getHeader(HttpHeaders.ORIGIN) != null) {
-            throw new ApiException(HttpStatus.FORBIDDEN, "browser_origin_denied", "Start device sign-in in Daymark.");
-        }
-        if (request.getContentLengthLong() > 0 || request.getHeader(HttpHeaders.TRANSFER_ENCODING) != null
-                || request.getInputStream().read() != -1) {
-            throw ApiException.badRequest("unexpected_body", "Device sign-in requests require an empty body.");
-        }
-    }
-
-    private static String secret(HttpServletRequest request) {
-        var headers = request.getHeaders(HttpHeaders.AUTHORIZATION);
-        if (!headers.hasMoreElements()) {
-            return null;
-        }
-        String value = headers.nextElement();
-        String prefix = SCHEME + " ";
-        if (headers.hasMoreElements() || !value.regionMatches(true, 0, prefix, 0, prefix.length())) {
-            return null;
-        }
-        return value.substring(prefix.length());
     }
 }
 

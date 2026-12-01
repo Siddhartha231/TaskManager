@@ -69,8 +69,14 @@ class AuthStartupGuardIT {
 
     @Test
     void authRejectsVersionOneBeforeListening() {
-        assertStartupFailure("Daymark authentication requires Flyway schema version 2 or later",
+        assertStartupFailure("Daymark authentication requires Flyway schema version 3 or later",
                 "--spring.flyway.target=1");
+    }
+
+    @Test
+    void authRejectsVersionTwoBeforeListening() {
+        assertStartupFailure("Daymark authentication requires Flyway schema version 3 or later",
+                "--spring.flyway.target=2");
     }
 
     @Test
@@ -89,6 +95,8 @@ class AuthStartupGuardIT {
             assertEquals(0, app.getBean(Flyway.class).info().pending().length);
             assertTrue(app.getBean(JdbcClient.class).sql("SELECT to_regclass('public.accounts') IS NOT NULL")
                     .query(Boolean.class).single());
+            assertTrue(app.getBean(JdbcClient.class).sql("SELECT to_regclass('public.device_grants') IS NOT NULL")
+                    .query(Boolean.class).single());
         }
     }
 
@@ -98,6 +106,14 @@ class AuthStartupGuardIT {
         execute(jdbcUrl, "ALTER TABLE public.accounts RENAME TO moved_accounts");
 
         assertStartupFailure("Daymark authentication requires the public.accounts table");
+    }
+
+    @Test
+    void authRejectsMissingDeviceGrantsTableEvenWithCurrentMigrationHistory() throws SQLException {
+        Flyway.configure().dataSource(jdbcUrl, POSTGRES.getUsername(), POSTGRES.getPassword()).load().migrate();
+        execute(jdbcUrl, "ALTER TABLE public.device_grants RENAME TO moved_device_grants");
+
+        assertStartupFailure("Daymark authentication requires the public.device_grants table");
     }
 
     @Test

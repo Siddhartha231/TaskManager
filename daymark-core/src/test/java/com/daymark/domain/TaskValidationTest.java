@@ -3,6 +3,7 @@ package com.daymark.domain;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -97,5 +98,24 @@ class TaskValidationTest {
                 new Task("First day", null, TaskValidation.MIN_DUE_DATE, Priority.LOW)));
         assertFalse(TaskValidation.hasUnsupportedDueDate(
                 new Task("Last day", null, TaskValidation.MAX_DUE_DATE, Priority.LOW)));
+    }
+
+    @Test
+    void checkCreatedAtAcceptsYears0001Through9999AndRejectsNullOrOutOfRange() {
+        LocalDateTime earliest = LocalDateTime.of(1, 1, 1, 0, 0, 0);
+        LocalDateTime latest = LocalDateTime.of(9999, 12, 31, 23, 59, 59);
+        assertEquals(earliest, TaskValidation.checkCreatedAt(earliest));
+        assertEquals(latest, TaskValidation.checkCreatedAt(latest));
+
+        assertEquals("Created timestamp cannot be null",
+                assertThrows(IllegalArgumentException.class, () -> TaskValidation.checkCreatedAt(null)).getMessage());
+        for (LocalDateTime rejected : List.of(
+                LocalDateTime.of(0, 12, 31, 23, 59),
+                LocalDateTime.of(-1, 1, 1, 0, 0),
+                LocalDateTime.of(10000, 1, 1, 0, 0))) {
+            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> TaskValidation.checkCreatedAt(rejected));
+            assertEquals(TaskValidation.CREATED_AT_OUT_OF_RANGE_MESSAGE, ex.getMessage());
+        }
     }
 }

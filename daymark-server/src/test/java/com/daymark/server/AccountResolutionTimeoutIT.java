@@ -28,6 +28,7 @@ class AccountResolutionTimeoutIT extends PostgresHttpTestSupport {
     private static final int DEADLINE_SECONDS = 8;
 
     @Autowired AccountRepository accounts;
+    @Autowired DeviceGrantRepository grants;
 
     @Test
     void lockedAccountTimesOutAndFreshSignInUsesTheCommittedId() throws Exception {
@@ -43,7 +44,7 @@ class AccountResolutionTimeoutIT extends PostgresHttpTestSupport {
         when(settings.permits(GITHUB_ID)).thenReturn(true);
         var tokens = mock(DaymarkTokens.class);
         var reporter = mock(SentryErrorReporter.class);
-        var login = new DeviceLoginService(github, accounts, tokens, settings, clock, reporter);
+        var login = new DeviceLoginService(github, accounts, grants, tokens, settings, clock, new AuthRateLimiter(), reporter);
         UUID committedId = UUID.randomUUID();
         var executor = Executors.newSingleThreadExecutor(Thread.ofVirtual().factory());
 

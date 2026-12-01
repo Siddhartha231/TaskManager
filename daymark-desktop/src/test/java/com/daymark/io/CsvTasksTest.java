@@ -17,6 +17,19 @@ import static org.junit.jupiter.api.Assertions.*;
 class CsvTasksTest {
 
     @Test
+    void exportsTaskFieldsAndEscapesSpreadsheetCells() {
+        LocalDateTime created = LocalDateTime.parse("2026-03-14T09:30:00");
+        Task plain = new Task(1, "Buy milk", null, null, Priority.MEDIUM, false, created, Recurrence.NONE);
+        Task repeating = new Task(2, "Review, then send", "Say \"hello\"\nAdd notes",
+                LocalDate.of(2026, 3, 15), Priority.HIGH, true, created, Recurrence.WEEKLY);
+
+        assertEquals("title,description,due_date,priority,repeats,done,created_at\r\n"
+                        + "Buy milk,,,MEDIUM,NONE,false,2026-03-14T09:30\r\n"
+                        + "\"Review, then send\",\"Say \"\"hello\"\"\nAdd notes\",2026-03-15,HIGH,WEEKLY,true,2026-03-14T09:30\r\n",
+                CsvTasks.toCsv(List.of(plain, repeating)));
+    }
+
+    @Test
     void testExportThenImportGivesTheSameTasks() {
         Task plain = new Task(1, "Finish lab 4", "due friday", LocalDate.of(2025, 3, 14), Priority.HIGH,
                 false, LocalDateTime.of(2025, 3, 1, 10, 0), Recurrence.NONE);
@@ -26,8 +39,13 @@ class CsvTasksTest {
         List<Task> back = CsvTasks.fromCsv(CsvTasks.toCsv(List.of(plain, repeating)));
 
         assertEquals(2, back.size());
-        // ids aren't exported (the database hands out new ones), everything else should match
-        assertEquals(plain.withId(0), back.get(0));
+        // CSV imports create new task identities and preserve the exported task fields.
+        Task imported = back.getFirst();
+        assertNotEquals(plain.syncId(), imported.syncId());
+        assertEquals(0, imported.id());
+        assertEquals(plain.withId(0), new Task(imported.id(), imported.title(), imported.description(),
+                imported.dueDate(), imported.priority(), imported.done(), imported.createdAt(),
+                imported.recurrence(), plain.syncId()));
         assertEquals("Pay rent", back.get(1).title());
         assertEquals("", back.get(1).description());
         assertEquals(LocalDate.of(2025, 4, 1), back.get(1).dueDate());
@@ -209,5 +227,41 @@ class CsvTasksTest {
         List<Task> roundTrip = CsvTasks.fromCsv(CsvTasks.toCsv(tasks));
         assertEquals(LocalDate.of(0, 2, 29), roundTrip.get(0).dueDate());
         assertEquals(LocalDate.of(10000, 1, 1), roundTrip.get(1).dueDate());
+    }
+
+    @Test
+    void testImportRejectsOutOfRangeCreatedAtByRowAndAcceptsBoundaries() {
+        String csv = "title,created_at\n"
+                + "Year zero,0000-01-01T10:00:00\n"
+                + "Negative year,-0001-01-01T10:00:00\n"
+                + "Signed five-digit year,+10000-01-01T10:00:00\n"
+                + "Unsigned five-digit year,10000-01-01T10:00:00\n"
+                + "Padded high year,00000010000-01-01T10:00:00\n"
+                + "Earliest valid,0001-01-01T00:00:00\n"
+                + "Latest valid,9999-12-31T23:59:59\n"
+                + "Blank created,\n"
+                + "Garbage created,not-a-timestamp\n";
+
+        List<Task> tasks = CsvTasks.fromCsv(csv);
+        TaskService service = new TaskService(new InMemoryTaskRepository());
+        TaskService.ImportResult result = service.importTasks(tasks);
+
+        assertEquals(4, result.imported());
+        String reason = TaskValidation.CREATED_AT_OUT_OF_RANGE_MESSAGE;
+        assertEquals(List.of(
+                new TaskService.ImportResult.RejectedRow(1, "Year zero", reason),
+                new TaskService.ImportResult.RejectedRow(2, "Negative year", reason),
+                new TaskService.ImportResult.RejectedRow(3, "Signed five-digit year", reason),
+                new TaskService.ImportResult.RejectedRow(4, "Unsigned five-digit year", reason),
+                new TaskService.ImportResult.RejectedRow(5, "Padded high year", reason)),
+                result.rejected());
+
+        List<Task> saved = service.getAllTasks();
+        assertEquals(List.of("Earliest valid", "Latest valid", "Blank created", "Garbage created"),
+                saved.stream().map(Task::title).toList());
+        assertEquals(LocalDateTime.of(1, 1, 1, 0, 0, 0), saved.get(0).createdAt());
+        assertEquals(LocalDateTime.of(9999, 12, 31, 23, 59, 59), saved.get(1).createdAt());
+        assertNotNull(saved.get(2).createdAt());
+        assertNotNull(saved.get(3).createdAt());
     }
 }

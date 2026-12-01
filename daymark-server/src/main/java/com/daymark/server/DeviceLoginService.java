@@ -10,18 +10,14 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.security.oauth2.jwt.JwtEncodingException;
 import org.springframework.transaction.TransactionException;
 
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.regex.Pattern;
 
 final class DeviceLoginService {
     private static final Logger LOG = LoggerFactory.getLogger(DeviceLoginService.class);
@@ -32,35 +28,32 @@ final class DeviceLoginService {
     private static final int MAX_TRACKED = 180;
     private static final int MAX_UPSTREAM = 10;
     private static final int MAX_ACCOUNT_RESOLUTIONS = 4;
-    private static final int MAX_SOURCES = 256;
-    private static final int STARTS_PER_SOURCE = 3;
-    private static final int STARTS_GLOBAL = 20;
-    private static final int REQUESTS_PER_SOURCE = 60;
-    private static final Pattern SECRET_FORMAT = Pattern.compile("[A-Za-z0-9_-]{43}");
     private static final byte[] UNKNOWN_PROOF = new byte[32];
 
     private final GitHubDeviceClient github;
     private final AccountRepository accounts;
+    private final DeviceGrantRepository grants;
     private final DaymarkTokens tokens;
     private final AuthSettings settings;
     private final Clock clock;
+    private final AuthRateLimiter rateLimiter;
     private final SentryErrorReporter reporter;
     private final SecureRandom random = new SecureRandom();
     private final Map<UUID, Attempt> attempts = new HashMap<>();
-    private final Map<String, Rate> rates = new HashMap<>();
-    private Instant rateReset = Instant.MIN;
-    private int globalStarts;
     private int startsInFlight;
     private int upstreamInFlight;
     private int accountResolutionsInFlight;
 
-    DeviceLoginService(GitHubDeviceClient github, AccountRepository accounts, DaymarkTokens tokens,
-                       AuthSettings settings, Clock clock, SentryErrorReporter reporter) {
+    DeviceLoginService(GitHubDeviceClient github, AccountRepository accounts, DeviceGrantRepository grants,
+                       DaymarkTokens tokens, AuthSettings settings, Clock clock,
+                       AuthRateLimiter rateLimiter, SentryErrorReporter reporter) {
         this.github = github;
         this.accounts = accounts;
+        this.grants = grants;
         this.tokens = tokens;
         this.settings = settings;
         this.clock = clock;
+        this.rateLimiter = rateLimiter;
         this.reporter = reporter;
     }
 
@@ -68,17 +61,17 @@ final class DeviceLoginService {
         Instant requested = clock.instant();
         synchronized (this) {
             cleanup(requested);
-            Rate rate = countRequest(source, requested);
-            if (rate.starts >= STARTS_PER_SOURCE || globalStarts >= STARTS_GLOBAL) {
-                throw throttled(secondsUntil(requested, rateReset));
+            countRequest(source, requested);
+            int startThrottle = rateLimiter.checkStartQuota(source, requested);
+            if (startThrottle >= 0) {
+                throw throttled(startThrottle);
             }
             long pending = attempts.values().stream().filter(attempt -> attempt.end == null).count();
             if (pending + startsInFlight >= MAX_PENDING || attempts.size() + startsInFlight >= MAX_TRACKED
                     || upstreamInFlight >= MAX_UPSTREAM) {
                 throw throttled(MIN_POLL_SECONDS);
             }
-            rate.starts++;
-            globalStarts++;
+            rateLimiter.recordStart(source, requested);
             startsInFlight++;
             upstreamInFlight++;
         }
@@ -86,9 +79,7 @@ final class DeviceLoginService {
             var grant = github.start();
             var expires = requested.plusSeconds(Math.min(grant.expiresIn(), MAX_ATTEMPT.toSeconds()));
             int interval = Math.max(MIN_POLL_SECONDS, grant.interval());
-            byte[] bytes = new byte[32];
-            random.nextBytes(bytes);
-            String secret = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+            String secret = AuthTokens.mintToken(random);
             synchronized (this) {
                 Instant now = clock.instant();
                 if (!expires.isAfter(now.plusSeconds(interval))) {
@@ -98,7 +89,7 @@ final class DeviceLoginService {
                 do {
                     id = UUID.randomUUID();
                 } while (attempts.containsKey(id));
-                attempts.put(id, new Attempt(hash(secret), grant.deviceCode(), expires, now.plusSeconds(interval), interval));
+                attempts.put(id, new Attempt(AuthTokens.sha256(secret), grant.deviceCode(), expires, now.plusSeconds(interval), interval));
                 return new Started(id, secret, grant.userCode(), GitHubDeviceClient.VERIFICATION_URI, expires, interval);
             }
         } catch (GitHubDeviceClient.TemporaryFailure failure) {
@@ -213,7 +204,7 @@ final class DeviceLoginService {
             accountResolutionsInFlight++;
         }
         try {
-            account = accounts.findOrCreate(identity.id());
+            account = accounts.findOrCreate(identity.id(), identity.login());
         } catch (DataAccessException | TransactionException failure) {
             LOG.warn("Daymark could not complete verified sign-in.");
             reporter.report(failure, SentryErrorReporter.Source.SIGN_IN_STORAGE);
@@ -223,17 +214,40 @@ final class DeviceLoginService {
                 accountResolutionsInFlight--;
             }
         }
+        String accessToken;
         try {
             synchronized (this) {
                 requirePending(attempt);
-                String token = tokens.issue(account);
-                attempt.finish(End.CONSUMED, requirePending(attempt));
-                return new SignedIn(token, "Bearer", DaymarkTokens.LIFETIME.toSeconds(), new Account(account, identity.login()));
+                accessToken = tokens.issue(account);
             }
         } catch (JwtEncodingException failure) {
             LOG.warn("Daymark could not complete verified sign-in.");
             reporter.report(failure, SentryErrorReporter.Source.SIGN_IN_TOKEN);
             throw failAttempt(attempt);
+        }
+        String refreshToken = AuthTokens.mintToken(random);
+        Instant issuedAt = clock.instant();
+        UUID familyId;
+        try {
+            familyId = grants.issue(account, AuthTokens.sha256(refreshToken), issuedAt);
+        } catch (DataAccessException | TransactionException failure) {
+            LOG.warn("Daymark could not complete verified sign-in.");
+            reporter.report(failure, SentryErrorReporter.Source.SIGN_IN_STORAGE);
+            throw failAttempt(attempt);
+        }
+        try {
+            synchronized (this) {
+                attempt.finish(End.CONSUMED, requirePending(attempt));
+                return new SignedIn(accessToken, "Bearer", DaymarkTokens.LIFETIME.toSeconds(),
+                        new Account(account, identity.login()), refreshToken);
+            }
+        } catch (Failure ended) {
+            try {
+                grants.revokeFamily(familyId, clock.instant());
+            } catch (DataAccessException | TransactionException ignored) {
+                LOG.warn("Daymark could not revoke an abandoned sign-in grant.");
+            }
+            throw ended;
         }
     }
 
@@ -268,8 +282,9 @@ final class DeviceLoginService {
         cleanup(now);
         UUID uuid = TaskWrite.uuid(id);
         Attempt attempt = uuid != null && uuid.toString().equals(id) ? attempts.get(uuid) : null;
-        if (secret == null || !SECRET_FORMAT.matcher(secret).matches()
-                || !MessageDigest.isEqual(attempt == null ? UNKNOWN_PROOF : attempt.proof, hash(secret)) || attempt == null) {
+        if (!AuthTokens.isValidFormat(secret)
+                || !MessageDigest.isEqual(attempt == null ? UNKNOWN_PROOF : attempt.proof, AuthTokens.sha256(secret))
+                || attempt == null) {
             throw new Failure(HttpStatus.UNAUTHORIZED, "invalid_login_session", "A valid device login session is required.", null);
         }
         return attempt;
@@ -299,38 +314,15 @@ final class DeviceLoginService {
         return restartRequired();
     }
 
-    private Rate countRequest(String source, Instant now) {
-        if (!now.isBefore(rateReset)) {
-            rates.clear();
-            globalStarts = 0;
-            rateReset = now.plusSeconds(60);
-        }
-        Rate rate = rates.get(source);
-        if (rate == null) {
-            if (rates.size() >= MAX_SOURCES) {
-                throw throttled(secondsUntil(now, rateReset));
-            }
-            rate = new Rate();
-            rates.put(source, rate);
-        }
-        if (rate.requests >= REQUESTS_PER_SOURCE) {
-            throw throttled(secondsUntil(now, rateReset));
-        }
-        rate.requests++;
-        return rate;
-    }
-
-    private static byte[] hash(String secret) {
-        try {
-            return MessageDigest.getInstance("SHA-256").digest(secret.getBytes(StandardCharsets.US_ASCII));
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException("SHA-256 unavailable.", impossible);
+    private void countRequest(String source, Instant now) {
+        int retryAfter = rateLimiter.tryCountRequest(source, now);
+        if (retryAfter >= 0) {
+            throw throttled(retryAfter);
         }
     }
 
     private static int secondsUntil(Instant now, Instant at) {
-        Duration delay = Duration.between(now, at);
-        return (int) Math.max(0, delay.getSeconds() + (delay.getNano() == 0 ? 0 : 1));
+        return AuthRateLimiter.secondsUntil(now, at);
     }
 
     private static Failure throttled(int seconds) {
@@ -343,11 +335,6 @@ final class DeviceLoginService {
 
     private static Failure restartRequired() {
         return new Failure(HttpStatus.BAD_GATEWAY, "restart_required", "Start a new GitHub sign-in attempt.", null);
-    }
-
-    private static final class Rate {
-        private int starts;
-        private int requests;
     }
 
     private static final class Attempt {
@@ -414,7 +401,8 @@ final class DeviceLoginService {
     sealed interface PollResponse permits Pending, SignedIn { }
     record Pending(String status, @JsonProperty("poll_after_seconds") int pollAfterSeconds) implements PollResponse { }
     record SignedIn(@JsonProperty("access_token") String accessToken, @JsonProperty("token_type") String tokenType,
-                    @JsonProperty("expires_in") long expiresIn, Account account) implements PollResponse {
+                    @JsonProperty("expires_in") long expiresIn, Account account,
+                    @JsonProperty("refresh_token") String refreshToken) implements PollResponse {
         @Override public String toString() { return "Completed device sign-in"; }
     }
     record Account(UUID id, @JsonProperty("github_login") String githubLogin) { }

@@ -7,6 +7,7 @@ import com.daymark.domain.Task;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
@@ -36,6 +37,8 @@ public class CsvTasks {
             Pattern.compile(FULL_YEAR + "-(?<month>\\d{2})-(?<day>\\d{2})");
     private static final Pattern SLASH_DATE =
             Pattern.compile("(?<month>\\d+)/(?<day>\\d+)/" + FULL_YEAR);
+    private static final Pattern ISO_DATE_TIME =
+            Pattern.compile(FULL_YEAR + "-(?<month>\\d{2})-(?<day>\\d{2})T(?<time>.+)");
     private static final Pattern EXCESS_YEAR_PADDING = Pattern.compile("^([+-]?)0+(?=\\d{4})");
 
     public static String toCsv(List<Task> tasks) {
@@ -247,10 +250,18 @@ public class CsvTasks {
     }
 
     private static LocalDateTime parseCreatedAt(String text) {
-        try {
-            return LocalDateTime.parse(text);
-        } catch (DateTimeParseException e) {
-            return LocalDateTime.now();
+        Matcher parts = ISO_DATE_TIME.matcher(text);
+        if (parts.matches()) {
+            try {
+                LocalTime time = LocalTime.parse(parts.group("time"));
+                LocalDate date = parseFullYearDate(parts);
+                if (date != null) {
+                    return LocalDateTime.of(date, time);
+                }
+            } catch (DateTimeParseException ignored) {
+                return LocalDateTime.now();
+            }
         }
+        return LocalDateTime.now();
     }
 }

@@ -7,10 +7,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -22,7 +22,9 @@ class SQLiteTaskRepositoryTest {
     @BeforeEach
     void setUp() {
         db = new DatabaseManager(":memory:");
-        repo = new SQLiteTaskRepository(db);
+        long accountId = new AccountWorkspaceService(db).openAccount(
+                "https://daymark.example", new UUID(0, 1), "fixture");
+        repo = new SyncingTaskRepository(db, accountId);
     }
 
     @AfterEach
@@ -98,77 +100,18 @@ class SQLiteTaskRepositoryTest {
     }
 
     @Test
-    void testUnknownRecurrenceLoadsAsNotRepeating() throws SQLException {
-        insertRawRow("Finish lab 4", "2025-03-14", "2025-03-01T10:00:00");
-        db.getConnection().createStatement().execute("UPDATE tasks SET recurrence = 'FORTNIGHTLY'");
+    void testInsertRejectsNullAndOutOfRangeCreatedAtWithoutWriting() {
+        Task nullCreated = new Task(0, "Missing createdAt", null, null, Priority.MEDIUM, false, null, Recurrence.NONE);
+        assertThrows(IllegalArgumentException.class, () -> repo.insert(nullCreated));
 
-        assertEquals(Recurrence.NONE, repo.findById(1).recurrence());
-    }
+        Task zeroYear = new Task(0, "Year zero", null, null, Priority.MEDIUM, false,
+                LocalDateTime.of(0, 12, 31, 23, 59), Recurrence.NONE);
+        assertThrows(IllegalArgumentException.class, () -> repo.insert(zeroYear));
 
-    // These go around the repository and write rows with raw SQL, the way a
-    // hand-edited or corrupted database file would look.
+        Task year10000 = new Task(0, "Year 10000", null, null, Priority.MEDIUM, false,
+                LocalDateTime.of(10000, 1, 1, 0, 0), Recurrence.NONE);
+        assertThrows(IllegalArgumentException.class, () -> repo.insert(year10000));
 
-    @Test
-    void testMalformedDueDateLoadsWithoutDueDate() throws SQLException {
-        insertRawRow("Finish lab 4", "not-a-date", "2025-03-01T10:00:00");
-
-        List<Task> all = repo.findAll();
-        assertEquals(1, all.size());
-        assertEquals("Finish lab 4", all.get(0).title());
-        assertNull(all.get(0).dueDate());
-    }
-
-    @Test
-    void testImpossibleDueDateLoadsWithoutDueDate() throws SQLException {
-        // right format, but there is no February 30th
-        insertRawRow("Buy groceries", "2025-02-30", "2025-03-01T10:00:00");
-
-        Task found = repo.findById(1);
-        assertNotNull(found);
-        assertNull(found.dueDate());
-    }
-
-    @Test
-    void testMalformedCreatedAtStillLoads() throws SQLException {
-        insertRawRow("Study for midterm", "2025-03-14", "03/01/2025 10am");
-
-        Task found = repo.findById(1);
-        assertNotNull(found);
-        assertEquals(LocalDate.of(2025, 3, 14), found.dueDate());
-        assertNotNull(found.createdAt());
-    }
-
-    @Test
-    void testOneBadRowDoesNotHideGoodRows() throws SQLException {
-        repo.insert(new Task("Good task", null, LocalDate.of(2025, 3, 14), Priority.HIGH));
-        insertRawRow("Bad task", "14/03/2025", "garbage");
-        repo.insert(new Task("Another good task", null, null, Priority.LOW));
-
-        List<Task> all = repo.findAll();
-        assertEquals(3, all.size());
-        assertEquals(LocalDate.of(2025, 3, 14), all.get(0).dueDate());
-        assertEquals("Bad task", all.get(1).title());
-        assertNull(all.get(1).dueDate());
-        assertEquals("Another good task", all.get(2).title());
-    }
-
-    @Test
-    void testTaskWithMalformedDateCanStillBeUpdated() throws SQLException {
-        insertRawRow("Finish lab 4", "not-a-date", "2025-03-01T10:00:00");
-
-        Task loaded = repo.findById(1);
-        repo.update(loaded.withDueDate(LocalDate.of(2025, 4, 1)));
-
-        assertEquals(LocalDate.of(2025, 4, 1), repo.findById(1).dueDate());
-    }
-
-    private void insertRawRow(String title, String dueDate, String createdAt) throws SQLException {
-        PreparedStatement ps = db.getConnection().prepareStatement(
-                "INSERT INTO tasks (title, due_date, priority, done, created_at) VALUES (?, ?, 'MEDIUM', 0, ?)");
-        ps.setString(1, title);
-        ps.setString(2, dueDate);
-        ps.setString(3, createdAt);
-        ps.executeUpdate();
-        ps.close();
+        assertTrue(repo.findAll().isEmpty());
     }
 }

@@ -43,6 +43,9 @@ class OpenApiDocumentationTest {
     @MockitoBean
     private AccountRepository accounts;
 
+    @MockitoBean
+    private DeviceGrantRepository deviceGrants;
+
     @Autowired
     private MockMvc mvc;
 
@@ -75,7 +78,8 @@ class OpenApiDocumentationTest {
         assertThat(paths.propertyNames()).containsExactlyInAnyOrder(
                 "/api/v1/tasks", "/api/v1/tasks/{id}", "/api/v1/changes",
                 "/api/v1/auth/github/device/sessions", "/api/v1/auth/github/device/sessions/{id}/poll",
-                "/api/v1/auth/github/device/sessions/{id}");
+                "/api/v1/auth/github/device/sessions/{id}",
+                "/api/v1/auth/token", "/api/v1/auth/sign-out");
         assertThat(taskCollection().propertyNames()).containsExactlyInAnyOrder("get", "post");
         assertThat(taskItem().propertyNames()).containsExactlyInAnyOrder("put", "delete");
         assertThat(paths.required("/api/v1/changes").propertyNames()).containsExactly("get");
@@ -94,6 +98,10 @@ class OpenApiDocumentationTest {
         assertThat(schemes.at("/deviceSession/in").stringValue()).isEqualTo("header");
         assertThat(schemes.at("/deviceSession/name").stringValue()).isEqualTo(HttpHeaders.AUTHORIZATION);
         assertThat(schemes.at("/deviceSession/description").stringValue()).contains("DeviceSession <session_secret>");
+        assertThat(schemes.at("/deviceGrant/type").stringValue()).isEqualTo("apiKey");
+        assertThat(schemes.at("/deviceGrant/in").stringValue()).isEqualTo("header");
+        assertThat(schemes.at("/deviceGrant/name").stringValue()).isEqualTo(HttpHeaders.AUTHORIZATION);
+        assertThat(schemes.at("/deviceGrant/description").stringValue()).contains("DeviceGrant <refresh_token>");
         for (JsonNode operation : List.of(taskCollection().required("get"), taskCollection().required("post"),
                 taskItem().required("put"), taskItem().required("delete"), changes())) {
             assertThat(operation.at("/security/0/daymarkBearer").isArray()).isTrue();
@@ -212,11 +220,12 @@ class OpenApiDocumentationTest {
         assertThat(strings(schemas.at("/DeviceSession/required"))).containsExactlyInAnyOrder(
                 "session_id", "session_secret", "user_code", "verification_uri", "expires_at", "poll_after_seconds");
         assertThat(strings(schemas.at("/DeviceSignedIn/required"))).containsExactlyInAnyOrder(
-                "access_token", "token_type", "expires_in", "account");
+                "access_token", "token_type", "expires_in", "refresh_token", "account");
         assertThat(schemas.at("/DeviceSession/properties/poll_after_seconds/minimum").intValue()).isEqualTo(5);
         assertThat(schemas.at("/DevicePending/properties/poll_after_seconds/minimum").intValue()).isEqualTo(1);
         assertThat(schemas.at("/DeviceSession/properties/session_secret").has("example")).isFalse();
         assertThat(schemas.at("/DeviceSignedIn/properties/access_token").has("example")).isFalse();
+        assertThat(schemas.at("/DeviceSignedIn/properties/refresh_token").has("example")).isFalse();
         for (JsonNode proof : List.of(poll, cancel)) {
             assertThat(proof.at("/security/0/deviceSession").isArray()).isTrue();
             assertResponse(proof, "401", "Error");
@@ -227,6 +236,19 @@ class OpenApiDocumentationTest {
             assertThat(proof.at("/responses/429/headers/Retry-After/schema/type").stringValue()).isEqualTo("integer");
         }
         assertThat(cancel.at("/responses/204/headers/Cache-Control/schema/const").stringValue()).isEqualTo("no-store");
+
+        JsonNode token = paths.required("/api/v1/auth/token").required("post");
+        JsonNode signOut = paths.required("/api/v1/auth/sign-out").required("post");
+        assertResponse(token, "200", "DeviceSignedIn");
+        assertThat(signOut.at("/responses/204").has("content")).isFalse();
+        assertThat(signOut.at("/responses/204/headers/Cache-Control/schema/const").stringValue()).isEqualTo("no-store");
+        for (JsonNode grantRoute : List.of(token, signOut)) {
+            assertThat(grantRoute.at("/security/0/deviceGrant").isArray()).isTrue();
+            assertResponse(grantRoute, "401", "Error");
+            assertThat(grantRoute.at("/responses/401/headers/WWW-Authenticate/schema/const").stringValue())
+                    .isEqualTo("DeviceGrant");
+            assertThat(grantRoute.at("/responses/429/headers/Retry-After/required").booleanValue()).isTrue();
+        }
     }
 
     @Test

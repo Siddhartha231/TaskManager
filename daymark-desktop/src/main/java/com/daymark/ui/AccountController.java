@@ -3,9 +3,14 @@ package com.daymark.ui;
 import com.daymark.auth.DeviceAuthClient;
 import com.daymark.auth.DeviceAuthClient.Account;
 import com.daymark.auth.DeviceAuthClient.Session;
+import com.daymark.auth.SessionManager;
+import com.daymark.persistence.DesktopSessionRepository.Workspace;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
+import javafx.beans.property.ReadOnlyStringProperty;
+import javafx.beans.property.ReadOnlyStringWrapper;
 import javafx.geometry.Insets;
+import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.Menu;
@@ -14,7 +19,6 @@ import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.layout.VBox;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
-import javafx.scene.Scene;
 import javafx.util.Duration;
 
 import java.time.Instant;
@@ -22,6 +26,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -29,6 +34,7 @@ import java.util.function.Function;
 public final class AccountController implements AutoCloseable {
     private final Consumer<String> openBrowser;
     private final Function<String, DeviceAuthClient> clientFactory;
+    private final SessionCoordinator coordinator;
     private final Object attemptLock = new Object();
     private final ScheduledExecutorService workers = Executors.newScheduledThreadPool(2, runnable -> {
         Thread thread = new Thread(runnable, "daymark-device-auth");
@@ -40,26 +46,68 @@ public final class AccountController implements AutoCloseable {
     private final MenuItem signIn = new MenuItem("Sign in with GitHub...");
     private final MenuItem signOut = new MenuItem("Sign out");
     private final PauseTransition expiry = new PauseTransition();
+    private final ReadOnlyStringWrapper notice = new ReadOnlyStringWrapper("");
     private volatile long generation;
-    private volatile boolean closed;
     private volatile DeviceAuthClient client;
     private String clientOrigin;
     private final java.util.List<DeviceAuthClient> retiredClients = new java.util.ArrayList<>();
     private Session session;
-    private Account account;
     private ScheduledFuture<?> pending;
     private Stage dialog;
     private Label message;
     private Button browserButton;
     private Button retryButton;
+    private BiConsumer<Account, String> signedIn = (account, origin) -> { };
+    private Consumer<Workspace> workspaceOpened = workspace -> { };
+    private Runnable signedOut = () -> { };
+    private String authenticatedOrigin;
 
     public AccountController(Consumer<String> openBrowser) {
         this(openBrowser, DeviceAuthClient::new);
     }
 
+    public AccountController(Consumer<String> openBrowser, SessionManager sessionManager) {
+        this(openBrowser, DeviceAuthClient::new, sessionManager);
+    }
+
     AccountController(Consumer<String> openBrowser, Function<String, DeviceAuthClient> clientFactory) {
+        this(openBrowser, clientFactory, null);
+    }
+
+    private AccountController(Consumer<String> openBrowser, Function<String, DeviceAuthClient> clientFactory,
+                              SessionManager sessionManager) {
         this.openBrowser = openBrowser;
         this.clientFactory = clientFactory;
+        this.coordinator = new SessionCoordinator(sessionManager, Platform::runLater,
+                this::scheduleSessionTick, new SessionCoordinator.Listener() {
+                    @Override
+                    public void onWorkspaceOpened(Workspace opened) {
+                        workspaceOpened.accept(opened);
+                    }
+
+                    @Override
+                    public void onSignedOut(String reason) {
+                        cancelAttempt();
+                        signedOut.run();
+                    }
+
+                    @Override
+                    public void onMenuStateChanged(String statusText, boolean signInDisabled, boolean signOutDisabled) {
+                        status.setText(statusText);
+                        signIn.setDisable(signInDisabled);
+                        signOut.setDisable(signOutDisabled);
+                    }
+
+                    @Override
+                    public void onNoticeChanged(String text) {
+                        notice.set(text);
+                    }
+
+                    @Override
+                    public void onAccessUpdated(Account access, boolean needsSignIn) {
+                        // Tracked by SessionCoordinator.
+                    }
+                });
         status.setDisable(true);
         signOut.setDisable(true);
         signIn.setOnAction(event -> showSignIn());
@@ -69,7 +117,26 @@ public final class AccountController implements AutoCloseable {
 
     public Menu menu() { return menu; }
 
-    private void showSignIn() {
+    public boolean needsSignIn() { return coordinator.needsSignIn(); }
+
+    public ReadOnlyStringProperty noticeProperty() { return notice.getReadOnlyProperty(); }
+
+    public void setAccountCallbacks(BiConsumer<Account, String> signedIn, Runnable signedOut) {
+        this.signedIn = signedIn == null ? (account, origin) -> { } : signedIn;
+        this.signedOut = signedOut == null ? () -> { } : signedOut;
+    }
+
+    void setWorkspaceCallbacks(Consumer<Workspace> workspaceOpened, Runnable signedOut) {
+        this.workspaceOpened = workspaceOpened;
+        this.signedOut = signedOut;
+    }
+
+    public void restoreSession() {
+        coordinator.restoreSession();
+    }
+
+    public void showSignIn() {
+        if (coordinator.isClosed() || coordinator.isOpeningWorkspace() || coordinator.workspace() != null) { return; }
         if (dialog != null) { dialog.toFront(); return; }
         dialog = new Stage();
         dialog.setTitle("Sign in with GitHub");
@@ -98,7 +165,7 @@ public final class AccountController implements AutoCloseable {
     private void begin() {
         cancelAttempt();
         final long attempt = generation;
-        message.setText("Starting GitHub sign-in...\n\nYour tasks are stored on this device.");
+        message.setText("Starting GitHub sign-in...");
         retryButton.setVisible(false);
         browserButton.setDisable(true);
         String origin = System.getProperty("daymark.api-origin", "http://127.0.0.1:8080");
@@ -108,16 +175,17 @@ public final class AccountController implements AutoCloseable {
             fail("Invalid daymark.api-origin. Use an HTTPS origin or literal HTTP loopback origin.");
             return;
         }
+        authenticatedOrigin = origin;
         // Once a start is sent, let it return the proof needed to cancel even if the dialog closes.
         workers.execute(() -> {
-            if (closed || generation != attempt) return;
+            if (coordinator.isClosed() || generation != attempt) return;
             try {
                 DeviceAuthClient activeClient = getClient(origin);
-                if (closed || generation != attempt) return;
+                if (coordinator.isClosed() || generation != attempt) return;
                 Session created = activeClient.start();
                 boolean cancelled;
                 synchronized (attemptLock) {
-                    cancelled = closed || generation != attempt;
+                    cancelled = coordinator.isClosed() || generation != attempt;
                     if (!cancelled) session = created;
                 }
                 if (cancelled) { cancelRemote(activeClient, created); return; }
@@ -144,7 +212,7 @@ public final class AccountController implements AutoCloseable {
         return client;
     }
 
-    private boolean active(long attempt) { return !closed && dialog != null && generation == attempt; }
+    private boolean active(long attempt) { return !coordinator.isClosed() && dialog != null && generation == attempt; }
 
     private void schedulePoll(long attempt, int seconds) {
         Session current = session;
@@ -164,16 +232,7 @@ public final class AccountController implements AutoCloseable {
                     if (!current.expiresAt().isAfter(Instant.now())) { failAndCancel("Sign-in expired. Please try again."); return; }
                     if (result.error() != null) { failAndCancel(result.error()); return; }
                     if (result.account() == null) { schedulePoll(attempt, result.retrySeconds()); return; }
-                    account = result.account();
-                    session = null;
-                    status.setText("Signed in as " + account.login());
-                    signIn.setDisable(true);
-                    signOut.setDisable(false);
-                    long millis = Math.max(1, java.time.Duration.between(Instant.now(), account.expiresAt()).toMillis());
-                    expiry.setDuration(Duration.millis(millis));
-                    expiry.setOnFinished(event -> signOut());
-                    expiry.playFromStart();
-                    dialog.close();
+                    completeSignIn(result.account());
                 });
             } catch (Exception ex) {
                 Platform.runLater(() -> { if (active(attempt)) failAndCancel("Connection interrupted. Please try again."); });
@@ -181,20 +240,36 @@ public final class AccountController implements AutoCloseable {
         }, delay, TimeUnit.MILLISECONDS);
     }
 
+    private void completeSignIn(Account verified) {
+        session = null;
+        String origin = authenticatedOrigin;
+        dialog.close();
+        coordinator.completeSignIn(origin, verified, () -> signedIn.accept(verified, origin));
+    }
+
+    private SessionCoordinator.ScheduledTick scheduleSessionTick(java.time.Duration delay, Runnable action) {
+        expiry.stop();
+        expiry.setDuration(Duration.millis(Math.max(1, delay.toMillis())));
+        expiry.setOnFinished(event -> action.run());
+        expiry.playFromStart();
+        return expiry::stop;
+    }
+
     private void failAndCancel(String text) { cancelAttempt(); fail(text); }
     private void fail(String text) {
-        message.setText(text + "\n\nYour tasks are stored on this device.");
+        message.setText(text);
         browserButton.setDisable(true);
         retryButton.setVisible(true);
     }
+
     private void signOut() {
-        cancelAttempt();
-        expiry.stop();
-        account = null;
-        status.setText("Not signed in");
-        signIn.setDisable(false);
-        signOut.setDisable(true);
+        coordinator.signOut();
     }
+
+    void discardWorkspace(String reason) {
+        coordinator.discardWorkspace(reason);
+    }
+
     private void cancelAttempt() {
         Session previous;
         synchronized (attemptLock) {
@@ -216,10 +291,15 @@ public final class AccountController implements AutoCloseable {
         }
     }
     @Override public void close() {
-        closed = true;
+        closeAfterSessionWork(() -> { });
+    }
+
+    public void closeAfterSessionWork(Runnable afterSessionWork) {
+        if (coordinator.isClosed()) {
+            return;
+        }
         cancelAttempt();
-        expiry.stop();
-        account = null;
+        coordinator.closeAfterSessionWork(afterSessionWork);
         workers.shutdown();
         Thread cleanup = new Thread(() -> {
             try {

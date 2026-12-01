@@ -25,7 +25,7 @@ POST and PUT accept JSON objects with `Content-Type: application/json`. Reject u
 | Field | Create | Update |
 | --- | --- | --- |
 | `id` | Required client-generated UUID. The desktop keeps the SQLite integer ID local. | UUID in path only. |
-| `created_at` | Required ISO local date-time without an offset. Preserve offline or migrated creation history. | Immutable. Omit from body. |
+| `created_at` | Required ISO local date-time without an offset. Preserve creation time for offline writes. | Immutable. Omit from body. |
 | `title` | Required string. Apply Java `String.trim()`, then require 1–100 UTF-16 code units. | Same. |
 | `description` | Optional string or null. Trim, storing null for blank or absent text. | Required key. Null clears it. |
 | `due_date` | Optional real calendar date in `YYYY-MM-DD` form from `0001-01-01` through `9999-12-31` inclusive, or null. Defaults to null. A real date outside that range returns 422 with field code `out_of_range` for a new operation. | Required key. Null clears it. Same range. |
@@ -208,7 +208,7 @@ The parent and successor share one event and version. A tombstoned successor sti
 ## Unresolved questions
 
 1. **Restricted staging.** Deployment requires verified GitHub sign-in and the ingress and release gates in the [authentication contract](AUTH-CONTRACT.md).
-2. **Linking and recovery.** Require explicit account linking before first upload. Duplicate-resolution UI for independently migrated legacy databases, log compaction, and recovery after a server restore need separate designs. Preserve pending operations on cursor rejection.
+2. **Recovery.** Log compaction and recovery after a server restore need separate designs. Preserve pending operations on cursor rejection.
 
 ## Acceptance tests for implementation
 
@@ -221,11 +221,11 @@ Use two synthetic accounts and two clients, temporary SQLite fixtures, and real 
 | Lost and concurrent retries | Drop the create response after commit and issue simultaneous retries. Expect the original 201 and one create event. Replay again after deletion. Verify one tombstone, no resurrection, and 409 for a changed payload or target under the same key. |
 | Conflicting writes | Force both commit orders for edits with equal timestamps. Both clients converge on the last committed live state. Exercise both edit/delete orders and repeated delete. Concurrent recurring completion produces one successor and delivers the parent and successor together even at limit one. |
 | Cursor safety | Hold one writer open while another writes and a client pulls. No committed change is skipped. Kill the client while applying a page, reopen, and replay from its previous cursor. A push acknowledgment arriving ahead of the pull must leave that cursor intact. |
-| Migration and offline behavior | Preserve integer IDs, assigned UUIDs, and creation history across upgrade and restart. Queue a create followed by an edit while offline, restart the client, and reconnect. Desktop and web converge after replay without dropping pending edits or echoing remote changes. |
+| Offline behavior | Preserve integer IDs, task UUIDs, and creation history on restart. Queue a create followed by an edit while offline, restart the client, and reconnect. Desktop and web converge after replay without dropping pending edits or echoing remote changes. |
 
 ## Implementation handoff
 
 - **Implemented.** All five endpoints use account-scoped PostgreSQL persistence under Flyway migrations. The server binds to loopback. When enabled, GitHub device sign-in issues Daymark JWTs with canonical account UUID subjects. The default decoder rejects credentials. A separate signing key ring keeps browse and change cursors valid across restarts.
 - **Services.** [TaskQueryService](../daymark-server/src/main/java/com/daymark/server/TaskQueryService.java) and [ChangeQueryService](../daymark-server/src/main/java/com/daymark/server/ChangeQueryService.java) validate pagination and query repositories using the account UUID resolved by the controller. [TaskMutationService](../daymark-server/src/main/java/com/daymark/server/TaskMutationService.java) coordinates writes and receipt replay. Direct service tests check pagination and repository interaction order. PostgreSQL integration tests verify transactions.
 - **Next step.** Qualify restricted staging and build the client outboxes and pull processing described by the [synchronization contract](SYNC-CONTRACT.md).
-- **Source boundaries.** The [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java) and the [task validation](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java) live in core; the validation holds the shared title rules and the `due_date` write range that [TaskWrite](../daymark-server/src/main/java/com/daymark/server/TaskWrite.java) reuses, so the desktop and the server cannot drift apart. [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java), desktop Undo, the integer-keyed [TaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java), and [SQLiteTaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) live in desktop. The desktop's handling of out-of-range dates, including rows stored before the range existed, is recorded in the [synchronization contract](SYNC-CONTRACT.md#9-due-date-write-range-and-legacy-rows).
+- **Source boundaries.** The [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java) and the [task validation](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java) live in core; the validation holds the shared title rules and the `due_date` write range that [TaskWrite](../daymark-server/src/main/java/com/daymark/server/TaskWrite.java) reuses, so the desktop and the server cannot drift apart. [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java), desktop Undo, the integer-keyed [TaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java), and [SQLiteTaskRepository](../daymark-desktop/src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) live in desktop. The [synchronization contract](SYNC-CONTRACT.md#9-due-date-write-range) records how the desktop validates due dates.

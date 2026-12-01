@@ -1,10 +1,12 @@
 package com.daymark.app;
 
+import com.daymark.auth.DeviceAuthClient;
+import com.daymark.auth.KeyringCredentialStore;
+import com.daymark.auth.SessionManager;
+import com.daymark.persistence.AccountWorkspaceService;
 import com.daymark.persistence.DatabaseManager;
-import com.daymark.persistence.SQLiteTaskRepository;
-import com.daymark.service.TaskService;
 import com.daymark.ui.AccountController;
-import com.daymark.ui.TaskBrowser;
+import com.daymark.ui.DaymarkShell;
 import javafx.application.Application;
 import javafx.application.Platform;
 import javafx.scene.Scene;
@@ -20,6 +22,7 @@ import static java.nio.file.StandardOpenOption.CREATE_NEW;
 
 public class DaymarkApplication extends Application {
 
+    private SingleInstanceLock instanceLock;
     private DatabaseManager db;
     private AccountController accountController;
     private Path startupMarker;
@@ -30,32 +33,43 @@ public class DaymarkApplication extends Application {
     public void start(Stage stage) throws SQLException {
         String startupCheck = getParameters().getNamed().get("startup-check");
         try {
-            db = new DatabaseManager();
-        } catch (IllegalStateException e) {
-            if (startupCheck != null) {
-                throw e;
-            }
+            instanceLock = SingleInstanceLock.tryAcquire(DatabaseManager.defaultAppDataDirectory()).orElse(null);
+        } catch (IOException e) {
             e.printStackTrace();
-            Alert error = new Alert(Alert.AlertType.ERROR);
-            error.setTitle("Daymark startup error");
-            error.setHeaderText("Daymark could not open your tasks");
-            error.setContentText(e.getMessage());
-            error.showAndWait();
+            reportStartupFailure(startupCheck, "Daymark startup error",
+                    "Daymark could not open its profile lock", e.getMessage());
             Platform.exit();
             return;
         }
-        SQLiteTaskRepository repo = new SQLiteTaskRepository(db);
-        TaskService service = new TaskService(repo);
-
-        accountController = new AccountController(getHostServices()::showDocument);
-        TaskBrowser browser = new TaskBrowser(service, accountController);
-        Scene scene = new Scene(browser, 900, 600);
+        if (instanceLock == null) {
+            reportStartupFailure(startupCheck, "Daymark is already running",
+                    "Another Daymark instance is already open",
+                    "Close the existing Daymark window before opening another one.");
+            Platform.exit();
+            return;
+        }
+        try {
+            db = new DatabaseManager();
+        } catch (IllegalStateException e) {
+            e.printStackTrace();
+            reportStartupFailure(startupCheck, "Daymark startup error",
+                    "Daymark could not open your tasks", e.getMessage());
+            Platform.exit();
+            return;
+        }
+        AccountWorkspaceService workspace = new AccountWorkspaceService(db);
+        SessionManager sessions = new SessionManager(db, workspace, new KeyringCredentialStore(), new DeviceAuthClient());
+        accountController = new AccountController(getHostServices()::showDocument, sessions);
+        DaymarkShell shell = new DaymarkShell(db, accountController);
+        Scene scene = new Scene(shell, 900, 600);
         scene.getStylesheets().add(getClass().getResource("/com/daymark/ui/daymark.css").toExternalForm());
 
         stage.setTitle("Daymark");
         stage.setScene(scene);
         stage.show();
-        if (startupCheck != null) {
+        if (startupCheck == null) {
+            accountController.restoreSession();
+        } else {
             // Report the file opened by SQLite to the packaged smoke test.
             try (var statement = db.getConnection().createStatement();
                  var row = statement.executeQuery("SELECT file FROM pragma_database_list WHERE name = 'main'")) {
@@ -76,10 +90,21 @@ public class DaymarkApplication extends Application {
     @Override
     public void stop() throws IOException {
         if (accountController != null) {
-            accountController.close();
-        }
-        if (db != null) {
-            db.close();
+            accountController.closeAfterSessionWork(() -> {
+                try {
+                    db.close();
+                } finally {
+                    closeInstanceLock();
+                }
+            });
+        } else {
+            try {
+                if (db != null) {
+                    db.close();
+                }
+            } finally {
+                closeInstanceLock();
+            }
         }
         if (startupMarker != null) {
             Files.writeString(startupMarker, startupDatabasePath, CREATE_NEW);
@@ -87,6 +112,30 @@ public class DaymarkApplication extends Application {
         if (startupRuntimeMarker != null) {
             Path runtimeHome = Path.of(System.getProperty("java.home")).toRealPath();
             Files.writeString(startupRuntimeMarker, runtimeHome.toString(), CREATE_NEW);
+        }
+    }
+
+    private void closeInstanceLock() {
+        if (instanceLock != null) {
+            instanceLock.close();
+            instanceLock = null;
+        }
+    }
+
+    private static void reportStartupFailure(String startupCheck, String title, String header, String message) {
+        if (startupCheck != null) {
+            // Report the error to the smoke script without opening a launcher dialog.
+            try {
+                Files.writeString(Path.of(startupCheck), message, CREATE_NEW);
+            } catch (IOException markerFailure) {
+                markerFailure.printStackTrace();
+            }
+        } else {
+            Alert error = new Alert(Alert.AlertType.ERROR);
+            error.setTitle(title);
+            error.setHeaderText(header);
+            error.setContentText(message);
+            error.showAndWait();
         }
     }
 

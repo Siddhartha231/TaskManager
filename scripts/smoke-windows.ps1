@@ -20,7 +20,7 @@ function Invoke-Fixture([string]$Action, [string]$Path) {
     & $java --class-path "$lib\*" $fixture $Action $Path 2>&1 | Write-Host
     if ($LASTEXITCODE -ne 0) { throw "Fixture operation failed: $Action" }
 }
-function Invoke-Launch([string]$WorkDir, [string]$DataDir, [string]$ExpectedDatabase) {
+function Invoke-Launch([string]$WorkDir, [string]$DataDir, [string]$ExpectedDatabase, [switch]$RejectOldSchema) {
     $profileDir = Split-Path -Parent $DataDir
     $env:LOCALAPPDATA = $DataDir
     $env:APPDATA = Join-Path $profileDir 'roaming-data'
@@ -38,10 +38,16 @@ function Invoke-Launch([string]$WorkDir, [string]$DataDir, [string]$ExpectedData
     try {
         if (-not $process.WaitForExit(45000)) { throw 'Daymark did not finish its startup check within 45 seconds.' }
         if ($process.ExitCode -ne 0) { throw "Daymark exited with code $($process.ExitCode)." }
-        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'Daymark did not confirm startup and shutdown.' }
-        $openedDatabase = Get-Content -Raw -Encoding utf8 -LiteralPath $marker
-        if ([string]::IsNullOrWhiteSpace($openedDatabase) -or [IO.Path]::GetFullPath($openedDatabase) -ne $ExpectedDatabase) {
-            throw "Daymark opened '$openedDatabase' instead of '$ExpectedDatabase' from '$WorkDir'."
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'Daymark did not report its startup result.' }
+        $startupResult = Get-Content -Raw -Encoding utf8 -LiteralPath $marker
+        if ($RejectOldSchema) {
+            if ($startupResult -notlike '*Unsupported Daymark database schema version 0.*') {
+                throw "Expected Daymark to refuse the older database. Startup reported: $startupResult"
+            }
+            return
+        }
+        if ([string]::IsNullOrWhiteSpace($startupResult) -or [IO.Path]::GetFullPath($startupResult) -ne $ExpectedDatabase) {
+            throw "Daymark reported '$startupResult' instead of '$ExpectedDatabase' from '$WorkDir'."
         }
         if (-not (Test-Path -LiteralPath $ExpectedDatabase -PathType Leaf)) { throw "Expected database is missing: $ExpectedDatabase" }
         Write-Host "Opened $ExpectedDatabase from $WorkDir."
@@ -54,7 +60,8 @@ function Invoke-Launch([string]$WorkDir, [string]$DataDir, [string]$ExpectedData
     }
 }
 function Assert-DatabaseFiles([string]$ProfileDir, [string[]]$ExpectedDatabases) {
-    $files = @(Get-ChildItem -LiteralPath $ProfileDir -Filter 'daymark.db' -Recurse -Force -File | ForEach-Object FullName)
+    $files = @(Get-ChildItem -LiteralPath $ProfileDir -Filter 'daymark*.db*' -Recurse -Force -File |
+        ForEach-Object FullName)
     if (Compare-Object -ReferenceObject $ExpectedDatabases -DifferenceObject $files) {
         throw "Unexpected database files in '$ProfileDir': $($files -join ', ')"
     }
@@ -64,40 +71,33 @@ try {
     $freshFirstWork = Join-Path $freshProfile 'first-work'
     $freshSecondWork = Join-Path $freshProfile 'second-work'
     $freshData = Join-Path $freshProfile 'local-data'
-    $legacyProfile = Join-Path $testRoot 'legacy-profile'
-    $legacyFirstWork = Join-Path $legacyProfile 'first-work'
-    $legacySecondWork = Join-Path $legacyProfile 'second-work'
-    $legacyData = Join-Path $legacyProfile 'local-data'
-    New-Item -ItemType Directory -Path $freshFirstWork, $freshSecondWork, $legacyFirstWork, $legacySecondWork -Force | Out-Null
+    $oldFileProfile = Join-Path $testRoot 'old-file-profile'
+    $oldFirstWork = Join-Path $oldFileProfile 'first-work'
+    $oldData = Join-Path $oldFileProfile 'local-data'
+    $oldAppDir = Join-Path $oldData 'Daymark'
+    New-Item -ItemType Directory -Path $freshFirstWork, $freshSecondWork, $oldFirstWork, $oldAppDir -Force | Out-Null
     $freshDb = Join-Path $freshData 'Daymark\daymark.db'
     Write-Host 'Opening the packaged app with a fresh profile.'
     Invoke-Launch $freshFirstWork $freshData $freshDb
     Assert-DatabaseFiles $freshProfile @($freshDb)
+    Invoke-Fixture 'check-empty' $freshDb
     Invoke-Fixture 'insert' $freshDb
     Invoke-Launch $freshSecondWork $freshData $freshDb
     Invoke-Fixture 'check-restart' $freshDb
     Assert-DatabaseFiles $freshProfile @($freshDb)
     Write-Host 'Fresh restart retained both tasks and created no working-directory database.'
-    $legacyDb = Join-Path $legacyFirstWork 'daymark.db'
-    $migratedDb = Join-Path $legacyData 'Daymark\daymark.db'
-    Write-Host 'Opening the packaged app with a legacy database fixture.'
-    Invoke-Fixture 'legacy' $legacyDb
-    $legacyHash = (Get-FileHash -LiteralPath $legacyDb -Algorithm SHA256).Hash
-    Invoke-Launch $legacyFirstWork $legacyData $migratedDb
-    if ((Get-FileHash -LiteralPath $legacyDb -Algorithm SHA256).Hash -ne $legacyHash) { throw 'Legacy database changed during migration.' }
-    Invoke-Fixture 'check-legacy' $migratedDb
-    Assert-DatabaseFiles $legacyProfile @($legacyDb, $migratedDb)
-    Invoke-Fixture 'insert' $migratedDb
-    # Return to the first directory too, where the legacy file is still present.
-    foreach ($workDir in @($legacySecondWork, $legacyFirstWork)) {
-        Invoke-Launch $workDir $legacyData $migratedDb
-        Invoke-Fixture 'check-legacy-restart' $migratedDb
-        if ((Get-FileHash -LiteralPath $legacyDb -Algorithm SHA256).Hash -ne $legacyHash) { throw 'Legacy database changed during restart.' }
-        Assert-DatabaseFiles $legacyProfile @($legacyDb, $migratedDb)
+    $oldAppDb = Join-Path $oldAppDir 'daymark.db'
+    Write-Host 'Checking that the packaged app refuses an older app-data database.'
+    Invoke-Fixture 'create-old' $oldAppDb
+    $originalHash = (Get-FileHash -LiteralPath $oldAppDb -Algorithm SHA256).Hash
+    Invoke-Launch $oldFirstWork $oldData $oldAppDb -RejectOldSchema
+    Assert-DatabaseFiles $oldFileProfile @($oldAppDb)
+    if ((Get-FileHash -LiteralPath $oldAppDb -Algorithm SHA256).Hash -ne $originalHash -or
+        @(Get-ChildItem -LiteralPath $oldAppDir -Force).Count -ne 1) {
+        throw "Older database or its directory changed: $oldAppDb"
     }
-    Write-Host 'Legacy restarts retained the migrated and added tasks, preserved the original, and created no second database.'
     $passed = $true
-    Write-Host 'Packaged launcher, fresh profile, legacy migration, and restart smoke checks passed.'
+    Write-Host 'Packaged launcher, fresh profile, older database refusal, and restart smoke checks passed.'
 } finally {
     foreach ($name in $originalEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name], 'Process')

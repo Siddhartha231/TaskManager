@@ -326,6 +326,7 @@ class DeviceAuthenticationIT {
         JsonNode body = json.readTree(response.body());
         assertEquals("Bearer", body.path("token_type").stringValue());
         assertEquals(900, body.path("expires_in").intValue());
+        assertTrue(AuthTokens.isValidFormat(body.path("refresh_token").stringValue()));
         assertFalse(response.body().contains(APPROVED.accessToken()));
         assertEquals("login_consumed", code(expect(send("POST", session.path + "/poll", session.proof, null, null), 410)));
         expect(send("DELETE", session.path, session.proof, null, null), 410);

@@ -30,15 +30,15 @@ class DueDateEditorStateTest {
     }
 
     @Test
-    void testLegacyDateSurvivesRefreshButCanBeClearedExplicitly() {
-        LocalDate legacy = LocalDate.of(0, 1, 1);
-        DueDateEditorState state = new DueDateEditorState(converter, legacy);
+    void testOutOfRangeInputSurvivesRefreshButCanBeClearedExplicitly() {
+        DueDateEditorState state = new DueDateEditorState(converter, null);
+        state.editorTextChanged("0000-01-01");
 
         state.beginPickerRefresh();
         state.editorTextChanged("");
         state.endPickerRefresh();
 
-        assertEquals(legacy, state.dateToSave());
+        assertEquals(LocalDate.of(0, 1, 1), state.dateToSave());
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
                 () -> TaskValidation.checkDueDate(state.dateToSave()));
         assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, error.getMessage());

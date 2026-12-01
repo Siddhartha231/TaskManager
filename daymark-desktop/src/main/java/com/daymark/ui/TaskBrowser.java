@@ -10,11 +10,13 @@ import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckMenuItem;
 import javafx.scene.control.ComboBox;
+import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.Menu;
 import javafx.scene.control.MenuBar;
@@ -48,24 +50,24 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
-
-import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
-import static com.daymark.domain.TaskValidation.hasUnsupportedDueDate;
 
 public class TaskBrowser extends BorderPane {
 
-    // "uuuu" is the year as stored, so a legacy year 0 shows as 0000 rather than as 0001
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/uuuu");
 
-    // marks a row whose stored due date is outside the shared range (see the cell factory below)
-    private static final String UNSUPPORTED_DATE_MARKER = " \u26a0";
+    // marks a locally generated next occurrence awaiting server confirmation
+    private static final String PROVISIONAL_MARKER = " \u23f3";
 
     private final TaskService service;
     private final AccountController accountController;
+    private final WorkspaceGuard guard = new WorkspaceGuard();
 
     private final TableView<Task> table = new TableView<>();
     private final ObservableList<Task> allTasks = FXCollections.observableArrayList();
+    private Set<Integer> provisionalIds = Set.of();
 
     private final ComboBox<String> viewBox = new ComboBox<>();
     private final ComboBox<String> priorityBox = new ComboBox<>();
@@ -106,6 +108,19 @@ public class TaskBrowser extends BorderPane {
         Theme.apply(this);
 
         loadTasks();
+    }
+
+    /** Invalidates this workspace view and closes any owned dialogs after sign-out or account switch. */
+    public void close() {
+        guard.close();
+        importDetailsButton.setOnAction(null);
+        importDetailsButton.setVisible(false);
+        undoButton.setVisible(false);
+        allTasks.clear();
+    }
+
+    public boolean isClosed() {
+        return guard.isClosed();
     }
 
     private VBox buildTopBar() {
@@ -222,30 +237,27 @@ public class TaskBrowser extends BorderPane {
     private TableView<Task> buildTable() {
         TableColumn<Task, String> titleCol = new TableColumn<>("Title");
         titleCol.setCellValueFactory(data -> new SimpleStringProperty(data.getValue().title()));
+        titleCol.setCellFactory(column -> new TableCell<>() {
+            @Override
+            protected void updateItem(String text, boolean empty) {
+                super.updateItem(text, empty);
+                TableRow<?> row = getTableRow();
+                Object item = row == null ? null : row.getItem();
+                if (empty || text == null || !(item instanceof Task task) || !provisionalIds.contains(task.id())) {
+                    setText(text);
+                    setTooltip(null);
+                    return;
+                }
+                setText(text + PROVISIONAL_MARKER);
+                setTooltip(new Tooltip("Next occurrence; the server will confirm its date"));
+            }
+        });
         titleCol.setPrefWidth(300);
 
         TableColumn<Task, String> dueCol = new TableColumn<>("Due Date");
         dueCol.setCellValueFactory(data -> {
             LocalDate due = data.getValue().dueDate();
             return new SimpleStringProperty(due == null ? "" : DATE_FORMAT.format(due));
-        });
-        // a stored date outside the shared range can only come from a row written by an earlier
-        // version. It is kept and shown as stored, with a marker so the user can find and fix it.
-        dueCol.setCellFactory(column -> new TableCell<>() {
-            @Override
-            protected void updateItem(String text, boolean empty) {
-                super.updateItem(text, empty);
-                TableRow<?> row = getTableRow();
-                Object item = row == null ? null : row.getItem();
-                if (empty || text == null || !(item instanceof Task task) || !hasUnsupportedDueDate(task)) {
-                    setText(text);
-                    setTooltip(null);
-                    return;
-                }
-                setText(text + UNSUPPORTED_DATE_MARKER);
-                setTooltip(new Tooltip("This due date is outside " + DUE_DATE_RANGE + ". Daymark keeps it as stored, "
-                        + "but the task cannot be changed or synced until you edit it and change or clear the date."));
-            }
         });
         dueCol.setPrefWidth(120);
 
@@ -358,7 +370,17 @@ public class TaskBrowser extends BorderPane {
 
     // reload everything from the db after every change, simpler than keeping the list in sync
     private void loadTasks() {
-        allTasks.setAll(service.getAllTasks());
+        if (guard.isClosed()) {
+            return;
+        }
+        try {
+            allTasks.setAll(service.getAllTasks());
+            provisionalIds = service.provisionalTaskIds();
+        } catch (IllegalStateException ex) {
+            allTasks.clear();
+            provisionalIds = Set.of();
+            showError("The task database is unavailable. " + ex.getMessage());
+        }
         refreshTable();
     }
 
@@ -414,6 +436,9 @@ public class TaskBrowser extends BorderPane {
     }
 
     private void quickAdd() {
+        if (guard.isClosed()) {
+            return;
+        }
         String text = quickAddField.getText();
         if (text.trim().isEmpty()) {
             return;
@@ -424,44 +449,55 @@ public class TaskBrowser extends BorderPane {
             showStatus("Added \"" + created.title() + "\"");
         } catch (IllegalArgumentException ex) {
             showError(ex.getMessage());
+        } catch (IllegalStateException ex) {
+            showError("The task database is unavailable. " + ex.getMessage());
         }
         loadTasks();
     }
 
     private void addTask() {
-        TaskEditor editor = new TaskEditor(null);
-        Theme.apply(editor);
-        Optional<Task> result = editor.showAndWait();
-        if (result.isPresent()) {
+        if (guard.isClosed()) {
+            return;
+        }
+        Optional<Task> result = showOwnedDialog(new TaskEditor(null));
+        if (!guard.isClosed() && result.isPresent()) {
             Task t = result.get();
             try {
                 service.createTask(t.title(), t.description(), t.dueDate(), t.priority(), t.recurrence());
             } catch (IllegalArgumentException ex) {
                 showError(ex.getMessage());
+            } catch (IllegalStateException ex) {
+                showError("The task database is unavailable. " + ex.getMessage());
             }
             loadTasks();
         }
     }
 
     private void editTask() {
+        if (guard.isClosed()) {
+            return;
+        }
         Task selected = table.getSelectionModel().getSelectedItem();
         if (selected == null) {
             return;
         }
-        TaskEditor editor = new TaskEditor(selected);
-        Theme.apply(editor);
-        Optional<Task> result = editor.showAndWait();
-        if (result.isPresent()) {
+        Optional<Task> result = showOwnedDialog(new TaskEditor(selected));
+        if (!guard.isClosed() && result.isPresent()) {
             try {
                 service.updateTask(result.get());
             } catch (IllegalArgumentException ex) {
                 showError(ex.getMessage());
+            } catch (IllegalStateException ex) {
+                showError("The task database is unavailable. " + ex.getMessage());
             }
             loadTasks();
         }
     }
 
     private void toggleDone() {
+        if (guard.isClosed()) {
+            return;
+        }
         Task selected = table.getSelectionModel().getSelectedItem();
         if (selected == null) {
             return;
@@ -471,19 +507,20 @@ public class TaskBrowser extends BorderPane {
                 service.markUndone(selected.id());
             } else {
                 service.markDone(selected.id());
-                if (selected.recurrence() != Recurrence.NONE) {
-                    showStatus("Done - the next \"" + selected.title() + "\" has been added");
-                }
+                showStatus("Done locally. Completion queued for sync.");
             }
         } catch (IllegalArgumentException ex) {
-            // a stored date outside the shared range, or a completion whose next occurrence
-            // would fall beyond 9999-12-31: explain and leave the task as it was
             showError(ex.getMessage());
+        } catch (IllegalStateException ex) {
+            showError("The task database is unavailable. " + ex.getMessage());
         }
         loadTasks();
     }
 
     private void deleteTask() {
+        if (guard.isClosed()) {
+            return;
+        }
         Task selected = table.getSelectionModel().getSelectedItem();
         if (selected == null) {
             return;
@@ -491,23 +528,33 @@ public class TaskBrowser extends BorderPane {
         Alert confirm = new Alert(Alert.AlertType.CONFIRMATION);
         confirm.setTitle("Delete Task");
         confirm.setHeaderText("Delete \"" + selected.title() + "\"?");
-        Theme.apply(confirm);
-        Optional<ButtonType> result = confirm.showAndWait();
-        if (result.isPresent() && result.get() == ButtonType.OK) {
-            service.deleteTask(selected.id());
-            loadTasks();
-            showStatus("Deleted \"" + selected.title() + "\"");
-            undoButton.setVisible(true);
+        Optional<ButtonType> result = showOwnedDialog(confirm);
+        if (!guard.isClosed() && result.isPresent() && result.get() == ButtonType.OK) {
+            try {
+                service.deleteTask(selected.id());
+                loadTasks();
+                showStatus("Deleted \"" + selected.title() + "\"");
+                undoButton.setVisible(service.canUndoDelete());
+            } catch (IllegalStateException ex) {
+                showError("The task database is unavailable. " + ex.getMessage());
+            }
         }
     }
 
     private void undoDelete() {
-        Task restored = service.undoDelete();
-        if (restored == null) {
+        if (guard.isClosed()) {
             return;
         }
-        loadTasks();
-        showStatus("Restored \"" + restored.title() + "\"");
+        try {
+            Task restored = service.undoDelete();
+            if (restored == null) {
+                return;
+            }
+            loadTasks();
+            showStatus("Restored \"" + restored.title() + "\"");
+        } catch (IllegalStateException ex) {
+            showError("The task database is unavailable. " + ex.getMessage());
+        }
     }
 
     // ---- import / export ----
@@ -515,38 +562,63 @@ public class TaskBrowser extends BorderPane {
     // work, which keeps them testable without a file dialog.
 
     private void chooseImportCsv() {
+        if (guard.isClosed()) {
+            return;
+        }
+        Scene scene = getScene();
+        if (scene == null || scene.getWindow() == null) {
+            return;
+        }
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Import tasks from CSV");
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV files", "*.csv"));
-        File file = chooser.showOpenDialog(getScene().getWindow());
-        if (file != null) {
+        File file = chooser.showOpenDialog(scene.getWindow());
+        // Sign-out can close this workspace while the chooser is open.
+        if (file != null && !guard.isClosed() && getScene() == scene) {
             importCsv(file);
         }
     }
 
     private void chooseExportCsv() {
-        File file = chooseSaveFile("Export tasks to CSV", "daymark-tasks.csv", "CSV files", "*.csv");
-        if (file != null) {
+        if (guard.isClosed()) {
+            return;
+        }
+        Scene scene = getScene();
+        if (scene == null || scene.getWindow() == null) {
+            return;
+        }
+        File file = chooseSaveFile(scene, "Export tasks to CSV", "daymark-tasks.csv", "CSV files", "*.csv");
+        if (file != null && !guard.isClosed() && getScene() == scene) {
             exportCsv(file);
         }
     }
 
     private void chooseExportIcs() {
-        File file = chooseSaveFile("Export tasks to a calendar file", "daymark-tasks.ics", "Calendar files", "*.ics");
-        if (file != null) {
+        if (guard.isClosed()) {
+            return;
+        }
+        Scene scene = getScene();
+        if (scene == null || scene.getWindow() == null) {
+            return;
+        }
+        File file = chooseSaveFile(scene, "Export tasks to a calendar file", "daymark-tasks.ics", "Calendar files", "*.ics");
+        if (file != null && !guard.isClosed() && getScene() == scene) {
             exportIcs(file);
         }
     }
 
-    private File chooseSaveFile(String title, String fileName, String description, String extension) {
+    private File chooseSaveFile(Scene scene, String title, String fileName, String description, String extension) {
         FileChooser chooser = new FileChooser();
         chooser.setTitle(title);
         chooser.setInitialFileName(fileName);
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter(description, extension));
-        return chooser.showSaveDialog(getScene().getWindow());
+        return chooser.showSaveDialog(scene.getWindow());
     }
 
     void importCsv(File file) {
+        if (guard.isClosed()) {
+            return;
+        }
         try {
             List<Task> tasks = CsvTasks.fromCsv(Files.readString(file.toPath(), StandardCharsets.UTF_8));
             TaskService.ImportResult result = service.importTasks(tasks);
@@ -567,6 +639,9 @@ public class TaskBrowser extends BorderPane {
     }
 
     private void showImportDetails(TaskService.ImportResult result) {
+        if (guard.isClosed()) {
+            return;
+        }
         String rows = result.rejected().stream()
                 .map(row -> "Row " + row.row() + " (\"" + row.title() + "\"): " + row.reason())
                 .collect(Collectors.joining("\n"));
@@ -577,15 +652,16 @@ public class TaskBrowser extends BorderPane {
         details.setPrefRowCount(8);
 
         Alert alert = new Alert(Alert.AlertType.INFORMATION);
-        alert.initOwner(getScene().getWindow());
         alert.setTitle("CSV Import Details");
         alert.setHeaderText("Skipped CSV rows");
         alert.getDialogPane().setContent(details);
-        Theme.apply(alert);
-        alert.showAndWait();
+        showOwnedDialog(alert);
     }
 
     void exportCsv(File file) {
+        if (guard.isClosed()) {
+            return;
+        }
         try {
             Files.writeString(file.toPath(), CsvTasks.toCsv(allTasks), StandardCharsets.UTF_8);
             showStatus("Exported " + allTasks.size() + " tasks to " + file.getName());
@@ -595,26 +671,22 @@ public class TaskBrowser extends BorderPane {
     }
 
     void exportIcs(File file) {
+        if (guard.isClosed()) {
+            return;
+        }
         try {
             IcsExporter.ExportResult result = IcsExporter.export(allTasks, Instant.now());
             Files.writeString(file.toPath(), result.content(), StandardCharsets.UTF_8);
-            String summary = "Exported " + result.exported() + " unfinished tasks with due dates to " + file.getName();
-            int skipped = result.skippedUnsupportedDates();
-            if (skipped == 1) {
-                summary += ". 1 task with a date calendars cannot represent was not exported.";
-            } else if (skipped > 1) {
-                summary += ". " + skipped + " tasks with dates calendars cannot represent were not exported.";
-            }
-            showStatus(summary);
-            if (skipped > 0) {
-                statusLabel.setTooltip(new Tooltip(summary));
-            }
+            showStatus("Exported " + result.exported() + " unfinished tasks with due dates to " + file.getName());
         } catch (IOException ex) {
             showError("Could not write " + file.getName() + ": " + ex.getMessage());
         }
     }
 
     private void showShortcuts() {
+        if (guard.isClosed()) {
+            return;
+        }
         Alert help = new Alert(Alert.AlertType.INFORMATION);
         help.setTitle("Keyboard Shortcuts");
         help.setHeaderText("Keyboard shortcuts");
@@ -657,25 +729,88 @@ public class TaskBrowser extends BorderPane {
             }
         }
         help.getDialogPane().setContent(grid);
-        Theme.apply(help);
-        help.showAndWait();
+        showOwnedDialog(help);
     }
 
     // a new message replaces the old one, and only a delete shows the Undo button
     private void showStatus(String message) {
         statusLabel.setText(message);
-        statusLabel.setTooltip(null);
         importDetailsButton.setVisible(false);
         importDetailsButton.setOnAction(null);
         undoButton.setVisible(false);
     }
 
     private void showError(String message) {
+        if (guard.isClosed()) {
+            return;
+        }
         Alert alert = new Alert(Alert.AlertType.ERROR);
         alert.setTitle("Error");
         alert.setHeaderText(null);
         alert.setContentText(message);
-        Theme.apply(alert);
-        alert.showAndWait();
+        showOwnedDialog(alert);
+    }
+
+    private <T> Optional<T> showOwnedDialog(Dialog<T> dialog) {
+        if (guard.isClosed()) {
+            return Optional.empty();
+        }
+        if (dialog.getOwner() == null && getScene() != null && getScene().getWindow() != null) {
+            dialog.initOwner(getScene().getWindow());
+        }
+        Theme.apply(dialog);
+        return guard.runDialog(dialog::showAndWait, () -> {
+            if (dialog.isShowing()) {
+                dialog.setResult(null);
+                dialog.close();
+            }
+        });
+    }
+
+    /** Tracks whether this workspace view is active and closes owned dialogs on sign-out. */
+    static final class WorkspaceGuard {
+        private boolean closed;
+        private final List<Runnable> closeHooks = new ArrayList<>();
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            List<Runnable> hooks = new ArrayList<>(closeHooks);
+            closeHooks.clear();
+            for (Runnable hook : hooks) {
+                hook.run();
+            }
+        }
+
+        void registerCloseHook(Runnable hook) {
+            if (closed) {
+                hook.run();
+                return;
+            }
+            closeHooks.add(hook);
+        }
+
+        void unregisterCloseHook(Runnable hook) {
+            closeHooks.remove(hook);
+        }
+
+        <T> Optional<T> runDialog(Supplier<Optional<T>> showDialog, Runnable closeDialog) {
+            if (closed) {
+                return Optional.empty();
+            }
+            registerCloseHook(closeDialog);
+            try {
+                Optional<T> result = showDialog.get();
+                return closed ? Optional.empty() : result;
+            } finally {
+                unregisterCloseHook(closeDialog);
+            }
+        }
     }
 }

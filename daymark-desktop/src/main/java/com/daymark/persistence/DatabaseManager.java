@@ -1,54 +1,45 @@
 package com.daymark.persistence;
 
 import org.sqlite.SQLiteConfig;
+import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 import java.io.IOException;
-import java.nio.channels.FileChannel;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFileAttributeView;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
-import static java.nio.file.StandardOpenOption.CREATE;
-import static java.nio.file.StandardOpenOption.WRITE;
 
 public class DatabaseManager implements AutoCloseable {
 
-    private static final String DATABASE_NAME = "daymark.db";
-    private static final String SNAPSHOT_NAME = DATABASE_NAME + ".migrating";
-    private static final MigrationObserver NO_MIGRATION_OBSERVER = new MigrationObserver() {};
+    static final String DATABASE_NAME = "daymark.db";
 
     private final Connection connection;
+    private int transactionDepth;
+    private final List<Runnable> afterCommitHooks = new ArrayList<>();
 
     public DatabaseManager() {
-        this(Path.of(""), appDataDirectory(System.getProperty("os.name"),
-                Path.of(System.getProperty("user.home")), System::getenv));
+        this(defaultAppDataDirectory());
     }
 
-    DatabaseManager(Path launchDirectory, Path dataDirectory) {
-        this(launchDirectory, dataDirectory, NO_MIGRATION_OBSERVER);
+    public static Path defaultAppDataDirectory() {
+        return appDataDirectory(System.getProperty("os.name"),
+                Path.of(System.getProperty("user.home")), System::getenv);
     }
 
-    DatabaseManager(Path launchDirectory, Path dataDirectory, MigrationObserver observer) {
-        connection = openApplicationDatabase(launchDirectory, dataDirectory, observer);
-    }
-
-    interface MigrationObserver {
-        default void beforePublish(Path destination, Path snapshot) throws IOException {}
-
-        default void afterPublish(Path destination) throws IOException {}
+    DatabaseManager(Path dataDirectory) {
+        connection = openApplicationDatabase(dataDirectory);
     }
 
     // path can also be ":memory:" which is handy for tests
@@ -56,7 +47,7 @@ public class DatabaseManager implements AutoCloseable {
         try {
             connection = openDatabase(path);
         } catch (SQLException e) {
-            throw new IllegalStateException("Could not open the Daymark database at " + path, e);
+            throw new IllegalStateException("Could not open the Daymark database at " + path + ". " + e.getMessage(), e);
         }
     }
 
@@ -83,150 +74,45 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
-    private static synchronized Connection openApplicationDatabase(
-            Path launchDirectory, Path dataDirectory, MigrationObserver observer) {
+    private static Connection openApplicationDatabase(Path dataDirectory) {
         Path appData = dataDirectory.toAbsolutePath().normalize();
         Path destination = appData.resolve(DATABASE_NAME);
-        Path legacy = launchDirectory.toAbsolutePath().normalize().resolve(DATABASE_NAME);
-        Path snapshot = appData.resolve(SNAPSHOT_NAME);
-        List<Path> stagingFiles = List.of(snapshot, appData.resolve(SNAPSHOT_NAME + "-journal"),
-                appData.resolve(SNAPSHOT_NAME + "-wal"), appData.resolve(SNAPSHOT_NAME + "-shm"));
         try {
             Files.createDirectories(appData);
-            if (Files.exists(destination, NOFOLLOW_LINKS)
-                    && stagingFiles.stream().allMatch(file -> Files.notExists(file, NOFOLLOW_LINKS))) {
-                return openExistingDatabase(destination);
-            }
-
-            // Serialize migration across app processes. Keep the lock file so another process
-            // cannot open a different lock file while someone is still waiting on this one.
-            Path lockFile = destination.resolveSibling(DATABASE_NAME + ".migration.lock");
-            try (FileChannel channel = FileChannel.open(lockFile, CREATE, WRITE);
-                 var lock = channel.lock()) {
-                if (!Files.notExists(destination, NOFOLLOW_LINKS)) {
-                    discardStagingFilesAfterPublication(stagingFiles);
-                    return openExistingDatabase(destination);
+            String uri = destination.toUri().toString();
+            if (!Files.notExists(destination, NOFOLLOW_LINKS)) {
+                // Reject unsupported schemas before opening the file for writes.
+                try (Connection existing = openConfiguredConnection("jdbc:sqlite:" + uri + "?mode=ro")) {
+                    SQLiteSchemaMigration.checkSupported(existing);
+                } catch (SQLException roFailure) {
+                    if (!isHotJournalFailure(roFailure)) {
+                        throw roFailure;
+                    }
+                    // A hot rollback journal blocks mode=ro with SQLITE_READONLY_ROLLBACK.
+                    // Open rw without creating and verify inside BEGIN IMMEDIATE so only journal recovery runs.
+                    try (Connection recovering = openConfiguredConnection("jdbc:sqlite:" + uri + "?mode=rw")) {
+                        SQLiteSchemaMigration.checkSupportedInTransaction(recovering);
+                    }
                 }
-                discardStagingFiles(stagingFiles);
-                if (!destination.equals(legacy) && !Files.notExists(legacy)) {
-                    migrateLegacyDatabase(legacy, destination, snapshot, stagingFiles, observer);
-                    return openExistingDatabase(destination);
-                }
-
-                return openDatabase(destination.toUri().toString());
+                // Fail if the checked file disappears before the writable open.
+                uri += "?mode=rw";
             }
+            return openDatabase(uri);
         } catch (IOException | SQLException e) {
-            throw new IllegalStateException("Could not prepare the Daymark database at " + destination
-                    + ". If you are upgrading, your original database stays at " + legacy + ". "
-                    + e.getMessage(), e);
+            throw new IllegalStateException("Could not open the Daymark database at " + destination
+                    + ". " + e.getMessage(), e);
         }
     }
 
-    private static void migrateLegacyDatabase(Path legacy, Path destination, Path snapshot,
-                                              List<Path> stagingFiles, MigrationObserver observer)
-            throws IOException, SQLException {
-        try {
-            if (Files.getFileStore(snapshot.getParent()).supportsFileAttributeView(PosixFileAttributeView.class)) {
-                Files.createFile(snapshot, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-            } else {
-                Files.createFile(snapshot);
-            }
-            SQLiteConfig readOnly = new SQLiteConfig();
-            readOnly.setReadOnly(true);
-            // SQLite takes a consistent snapshot, including committed rows still in a WAL file.
-            try (Connection source = DriverManager.getConnection("jdbc:sqlite:" + legacy.toUri(), readOnly.toProperties());
-                 PreparedStatement copy = source.prepareStatement("VACUUM INTO ?")) {
-                copy.setString(1, snapshot.toString());
-                copy.execute();
-            }
-            verifyAndUpgradeSnapshot(snapshot);
-            try (FileChannel channel = FileChannel.open(snapshot, WRITE)) {
-                channel.force(true);
-            }
-            publishSnapshot(destination, snapshot, observer);
-        } catch (IOException | SQLException e) {
-            try {
-                discardStagingFiles(stagingFiles);
-            } catch (IOException cleanupFailure) {
-                e.addSuppressed(cleanupFailure);
-            }
-            throw e;
-        }
-        discardStagingFilesAfterPublication(stagingFiles);
-    }
-
-    private static void verifyAndUpgradeSnapshot(Path snapshot) throws SQLException {
-        try (Connection staged = DriverManager.getConnection("jdbc:sqlite:" + snapshot.toUri());
-             Statement stmt = staged.createStatement()) {
-            try (ResultSet table = stmt.executeQuery(
-                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tasks' COLLATE NOCASE")) {
-                if (!table.next()) {
-                    throw new SQLException("The legacy database does not contain a tasks table.");
-                }
-            }
-            stmt.executeQuery("SELECT id, title, description, due_date, priority, done, created_at FROM tasks LIMIT 0").close();
-            // Publish a standalone database that does not depend on a staging WAL file.
-            try (ResultSet mode = stmt.executeQuery("PRAGMA journal_mode = DELETE")) {
-                if (!mode.next() || !"delete".equalsIgnoreCase(mode.getString(1))) {
-                    throw new SQLException("Could not prepare a standalone database snapshot.");
-                }
-            }
-            addMissingColumns(staged);
-            try (ResultSet check = stmt.executeQuery("PRAGMA quick_check")) {
-                if (!check.next() || !"ok".equals(check.getString(1)) || check.next()) {
-                    throw new SQLException("The database snapshot did not pass SQLite's integrity check.");
-                }
-            }
-        }
-    }
-
-    private static void publishSnapshot(Path destination, Path snapshot, MigrationObserver observer) throws IOException {
-        observer.beforePublish(destination, snapshot);
-        try {
-            Files.createLink(destination, snapshot);
-        } catch (FileAlreadyExistsException e) {
-            // A destination created during migration takes precedence too.
-            if (!Files.exists(destination, NOFOLLOW_LINKS)) {
-                throw e;
-            }
-            return;
-        } catch (UnsupportedOperationException e) {
-            throw new IOException("The application data directory must support hard links to publish the migration safely.", e);
-        }
-        observer.afterPublish(destination);
-    }
-
-    private static void discardStagingFiles(List<Path> stagingFiles) throws IOException {
-        for (Path file : stagingFiles) {
-            if (Files.notExists(file, NOFOLLOW_LINKS)) {
-                continue;
-            }
-            if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) {
-                throw new IOException("Unexpected entry at the reserved migration path " + file);
-            }
-            Files.deleteIfExists(file);
-        }
-    }
-
-    private static void discardStagingFilesAfterPublication(List<Path> stagingFiles) {
-        try {
-            discardStagingFiles(stagingFiles);
-        } catch (IOException e) {
-            // The destination is usable. Retry staging cleanup on the next launch.
-            System.err.println("Could not clean up the Daymark migration files. " + e.getMessage());
-        }
-    }
-
-    private static Connection openExistingDatabase(Path path) throws SQLException {
-        // If the file disappears before SQLite opens it, startup must fail instead of creating a blank database.
-        return openDatabase(path.toUri() + "?mode=rw");
+    private static boolean isHotJournalFailure(SQLException failure) {
+        return failure instanceof SQLiteException sqlite
+                && sqlite.getResultCode() == SQLiteErrorCode.SQLITE_READONLY_ROLLBACK;
     }
 
     private static Connection openDatabase(String path) throws SQLException {
-        Connection opened = DriverManager.getConnection("jdbc:sqlite:" + path);
+        Connection opened = openConfiguredConnection("jdbc:sqlite:" + path);
         try {
-            createTable(opened);
-            addMissingColumns(opened);
+            SQLiteSchemaMigration.initialize(opened);
             return opened;
         } catch (SQLException e) {
             try {
@@ -238,35 +124,128 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
-    private static void createTable(Connection connection) throws SQLException {
-        String sql = "CREATE TABLE IF NOT EXISTS tasks ("
-                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-                + "title TEXT NOT NULL,"
-                + "description TEXT,"
-                + "due_date TEXT,"
-                + "priority TEXT,"
-                + "done INTEGER DEFAULT 0,"
-                + "created_at TEXT,"
-                + "recurrence TEXT DEFAULT 'NONE'"
-                + ")";
-        try (Statement stmt = connection.createStatement()) {
-            stmt.execute(sql);
+    private static Connection openConfiguredConnection(String path) throws SQLException {
+        SQLiteConfig config = new SQLiteConfig();
+        config.enforceForeignKeys(true);
+        config.setTransactionMode(SQLiteConfig.TransactionMode.IMMEDIATE);
+        return DriverManager.getConnection(path, config.toProperties());
+    }
+
+    /**
+     * Reports whether this manager is currently inside a {@link #write(Supplier)} transaction.
+     */
+    public synchronized boolean inWriteTransaction() {
+        return transactionDepth > 0;
+    }
+
+    /**
+     * Registers an action to run after the outermost write transaction commits.
+     * Runs immediately if no write transaction is active, and is discarded if its
+     * enclosing savepoint or outermost transaction rolls back.
+     */
+    public synchronized void afterCommit(Runnable action) {
+        Objects.requireNonNull(action, "action");
+        if (transactionDepth == 0) {
+            action.run();
+        } else {
+            afterCommitHooks.add(action);
         }
     }
 
-    // A daymark.db made by an older version won't have the newer columns, and
-    // CREATE TABLE IF NOT EXISTS doesn't touch a table that already exists.
-    // So check what's there and add anything missing - existing tasks are kept.
-    private static void addMissingColumns(Connection connection) throws SQLException {
-        try (Statement stmt = connection.createStatement()) {
-            try (ResultSet rs = stmt.executeQuery("PRAGMA table_info(tasks)")) {
-                while (rs.next()) {
-                    if (rs.getString("name").equals("recurrence")) {
-                        return;
-                    }
+    /**
+     * Runs a group of writes on the same connection. Nested calls run inside a SQLite savepoint
+     * so an inner failure rolls back cleanly without leaking partial writes into the outer transaction.
+     */
+    public synchronized <T> T write(Supplier<T> work) {
+        if (transactionDepth > 0) {
+            String savepoint = "sp_" + transactionDepth;
+            executeStatement("SAVEPOINT " + savepoint, "Could not start database savepoint");
+            int hooksBefore = afterCommitHooks.size();
+            transactionDepth++;
+            try {
+                T result = work.get();
+                executeStatement("RELEASE SAVEPOINT " + savepoint, "Could not release database savepoint");
+                return result;
+            } catch (RuntimeException | Error failure) {
+                while (afterCommitHooks.size() > hooksBefore) {
+                    afterCommitHooks.removeLast();
                 }
+                rollbackToSavepoint(savepoint, failure);
+                throw failure;
+            } finally {
+                transactionDepth--;
             }
-            stmt.execute("ALTER TABLE tasks ADD COLUMN recurrence TEXT DEFAULT 'NONE'");
+        }
+
+        executeStatement("BEGIN IMMEDIATE", "Could not begin database transaction");
+        transactionDepth = 1;
+        List<Runnable> hooksToRun = List.of();
+        try {
+            T result = work.get();
+            commitTransaction();
+            hooksToRun = List.copyOf(afterCommitHooks);
+            return result;
+        } catch (RuntimeException | Error failure) {
+            rollback(failure);
+            throw failure;
+        } finally {
+            afterCommitHooks.clear();
+            transactionDepth = 0;
+            for (Runnable hook : hooksToRun) {
+                hook.run();
+            }
+        }
+    }
+
+    private void executeStatement(String sql, String errorMessage) {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute(sql);
+        } catch (SQLException e) {
+            throw new IllegalStateException(errorMessage, e);
+        }
+    }
+
+    private void commitTransaction() {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("COMMIT");
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Could not commit database transaction", failure);
+        }
+    }
+
+    private void rollbackToSavepoint(String savepoint, Throwable failure) {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("ROLLBACK TO SAVEPOINT " + savepoint);
+            stmt.execute("RELEASE SAVEPOINT " + savepoint);
+        } catch (SQLException rollbackFailure) {
+            String message = rollbackFailure.getMessage();
+            if (message != null && (message.toLowerCase(Locale.ROOT).contains("no transaction is active")
+                    || message.toLowerCase(Locale.ROOT).contains("no such savepoint"))) {
+                return;
+            }
+            failure.addSuppressed(rollbackFailure);
+            closeAfterFailure(failure);
+        }
+    }
+
+    private void rollback(Throwable failure) {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("ROLLBACK");
+        } catch (SQLException rollbackFailure) {
+            String message = rollbackFailure.getMessage();
+            if (message != null && message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+                return;
+            }
+            failure.addSuppressed(rollbackFailure);
+            closeAfterFailure(failure);
+        }
+    }
+
+    private void closeAfterFailure(Throwable failure) {
+        try {
+            connection.close();
+        } catch (SQLException closeFailure) {
+            failure.addSuppressed(closeFailure);
         }
     }
 

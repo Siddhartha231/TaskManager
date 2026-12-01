@@ -246,7 +246,7 @@ def isolated_profile(root, os_name):
     return environment, database, first_work, second_work
 
 
-def launch(launcher, work, runtime, database, environment):
+def launch(launcher, work, runtime, database, environment, *, reject_old_schema=False):
     with tempfile.TemporaryDirectory(prefix="markers-", dir=work.parent) as markers:
         database_marker = Path(markers) / "database.txt"
         runtime_marker = Path(markers) / "runtime.txt"
@@ -254,6 +254,11 @@ def launch(launcher, work, runtime, database, environment):
             [str(launcher), f"--startup-check={database_marker}", f"--startup-runtime-check={runtime_marker}"],
             work, environment,
         )
+        if reject_old_schema:
+            error = database_marker.read_text(encoding="utf-8") if database_marker.is_file() else ""
+            if "Unsupported Daymark database schema version 0." not in error or runtime_marker.exists():
+                raise ValueError(f"Expected Daymark to refuse the older database\n{error}\n{output}")
+            return
         if not database_marker.is_file() or not runtime_marker.is_file():
             raise ValueError(f"Missing launcher startup or shutdown confirmation\n{output}")
         actual_database = Path(database_marker.read_text(encoding="utf-8")).resolve()
@@ -273,10 +278,9 @@ def run_fixture(java, library, fixture_dir, action, database, environment):
 
 
 def assert_database_files(root, expected):
-    databases = set(root.rglob("daymark.db"))
-    sidecars = set(root.rglob("daymark.db-*")) | set(root.rglob("daymark.db.migrating*"))
-    if databases != set(expected) or sidecars:
-        raise ValueError(f"Unexpected database or unfinished SQLite files in {root}: {databases | sidecars}")
+    databases = set(root.rglob("daymark*.db*"))
+    if databases != set(expected):
+        raise ValueError(f"Unexpected database or unfinished SQLite files in {root}: {databases}")
 
 
 def smoke_archive(archive, fixture_dir):
@@ -305,29 +309,23 @@ def smoke_archive(archive, fixture_dir):
         environment, fresh, first, second = isolated_profile(fresh_root, os_name)
         launch(launcher, first, runtime, fresh, environment)
         assert_database_files(root, [fresh])
+        run_fixture(java, library, fixture_dir, "check-empty", fresh, environment)
         run_fixture(java, library, fixture_dir, "insert", fresh, environment)
         launch(launcher, second, runtime, fresh, environment)
         run_fixture(java, library, fixture_dir, "check-restart", fresh, environment)
         assert_database_files(root, [fresh])
 
-        legacy_root = root / "legacy-profile"
-        environment, migrated, first, second = isolated_profile(legacy_root, os_name)
-        legacy = first / "daymark.db"
-        run_fixture(java, library, fixture_dir, "legacy", legacy, environment)
-        original_hash = sha256(legacy)
-        launch(launcher, first, runtime, migrated, environment)
-        run_fixture(java, library, fixture_dir, "check-legacy", migrated, environment)
-        assert_database_files(root, [fresh, legacy, migrated])
-        if sha256(legacy) != original_hash:
-            raise ValueError("Legacy database changed during migration")
-        run_fixture(java, library, fixture_dir, "insert", migrated, environment)
-        for work in (second, first):
-            launch(launcher, work, runtime, migrated, environment)
-            run_fixture(java, library, fixture_dir, "check-legacy-restart", migrated, environment)
-            assert_database_files(root, [fresh, legacy, migrated])
-            if sha256(legacy) != original_hash:
-                raise ValueError("Legacy database changed during restart")
-    print(f"{archive.name} passed fresh-profile, persistence, and migration smoke checks.", flush=True)
+        old_file_root = root / "old-file-profile"
+        environment, old_db, first, _ = isolated_profile(old_file_root, os_name)
+        old_db.parent.mkdir(parents=True)
+        run_fixture(java, library, fixture_dir, "create-old", old_db, environment)
+        original = old_db.read_bytes()
+        launch(launcher, first, runtime, old_db, environment, reject_old_schema=True)
+        assert_database_files(root, [fresh, old_db])
+        if old_db.read_bytes() != original or set(old_db.parent.iterdir()) != {old_db}:
+            raise ValueError(f"Older database or its directory changed: {old_db}")
+    print(f"{archive.name} passed fresh-profile, persistence, and older database refusal smoke checks.",
+          flush=True)
 
 
 def main():

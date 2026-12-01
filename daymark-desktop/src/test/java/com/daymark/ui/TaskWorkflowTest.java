@@ -4,8 +4,9 @@ import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
+import com.daymark.persistence.AccountWorkspaceService;
 import com.daymark.persistence.DatabaseManager;
-import com.daymark.persistence.SQLiteTaskRepository;
+import com.daymark.persistence.SyncingTaskRepository;
 import com.daymark.service.TaskService;
 import javafx.animation.AnimationTimer;
 import javafx.application.Platform;
@@ -19,7 +20,6 @@ import javafx.scene.control.ComboBox;
 import javafx.scene.control.DatePicker;
 import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
-import javafx.scene.control.TableCell;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
@@ -43,11 +43,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
-import java.time.chrono.JapaneseChronology;
 import java.time.temporal.TemporalAdjusters;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -72,7 +70,9 @@ class TaskWorkflowTest {
     @Start
     private void start(Stage stage) {
         db = new DatabaseManager(":memory:");
-        service = new TaskService(new SQLiteTaskRepository(db));
+        long accountId = new AccountWorkspaceService(db).openAccount(
+                "https://daymark.example", new UUID(0, 1), "fixture");
+        service = new TaskService(new SyncingTaskRepository(db, accountId));
 
         browser = new TaskBrowser(service);
         Scene scene = new Scene(browser, 900, 600);
@@ -285,74 +285,6 @@ class TaskWorkflowTest {
     }
 
     @Test
-    void testFocusingAndLeavingTheDateFieldPreservesTheLegacyYear(FxRobot robot) throws Exception {
-        try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
-        }
-        robot.clickOn("#quickAddField").write("Fresh task").push(KeyCode.ENTER);
-        robot.clickOn("Year zero").clickOn("Edit");
-
-        DialogTarget title = waitFor(robot, "#titleField");
-        DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
-        robot.interact(() -> {
-            picker.requestFocus();
-            assertTrue(picker.isFocused());
-        });
-        robot.clickOn(title.point()).write(" revised");
-        robot.interact(() -> {
-            assertFalse(picker.isFocused());
-            assertEquals(LocalDate.of(0, 1, 1), picker.getValue());
-        });
-        clickDialogButton(robot, ButtonType.OK);
-
-        Label error = (Label) waitFor(robot, "#dueDateError").node();
-        assertTrue(error.getText().contains(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), error.getText());
-        Task stored = service.getAllTasks().getFirst();
-        assertEquals("Year zero", stored.title());
-        assertEquals(LocalDate.of(0, 1, 1), stored.dueDate());
-        clickDialogButton(robot, ButtonType.CANCEL);
-    }
-
-    @Test
-    void testClosingCalendarWithoutChoosingADatePreservesTheLegacyYear(FxRobot robot) throws Exception {
-        try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
-        }
-        robot.clickOn("#quickAddField").write("Fresh task").push(KeyCode.ENTER);
-
-        Locale originalLocale = Locale.getDefault(Locale.Category.FORMAT);
-        Locale.setDefault(Locale.Category.FORMAT, Locale.forLanguageTag("ja-JP-u-ca-japanese"));
-        try {
-            robot.clickOn("Year zero").clickOn("Edit");
-            DialogTarget title = waitFor(robot, "#titleField");
-            DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
-            robot.interact(() -> {
-                assertEquals(JapaneseChronology.INSTANCE, picker.getChronology());
-                assertNull(picker.getValue());
-                assertEquals("0000-01-01", picker.getEditor().getText());
-
-                picker.show();
-                assertTrue(picker.isShowing());
-                picker.hide();
-                assertFalse(picker.isShowing());
-            });
-            robot.clickOn(title.point()).write(" revised");
-            clickDialogButton(robot, ButtonType.OK);
-
-            Label error = (Label) waitFor(robot, "#dueDateError").node();
-            assertTrue(error.getText().contains(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), error.getText());
-            Task stored = service.getAllTasks().getFirst();
-            assertEquals("Year zero", stored.title());
-            assertEquals(LocalDate.of(0, 1, 1), stored.dueDate());
-            clickDialogButton(robot, ButtonType.CANCEL);
-        } finally {
-            Locale.setDefault(Locale.Category.FORMAT, originalLocale);
-        }
-    }
-
-    @Test
     void testInvalidTypedDateStaysVisibleAndPreventsSaving(FxRobot robot) {
         robot.clickOn("Add Task");
         robot.clickOn(waitFor(robot, "#titleField").point()).write("Check typed date");
@@ -385,48 +317,6 @@ class TaskWorkflowTest {
         assertTrue(service.getAllTasks().isEmpty());
         // the line is still there to be corrected
         assertEquals("essay due 0000-01-01", robot.lookup("#quickAddField").queryAs(TextField.class).getText());
-    }
-
-    @Test
-    void testLegacyRowWithAnOutOfRangeDateIsListedWithAWarningMarker(FxRobot robot) throws Exception {
-        // a row written by an earlier version, straight into the table
-        try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, description, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', NULL, '0000-02-29', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
-        }
-        // quick add reloads the list, so the legacy row shows up next to the new one
-        robot.clickOn("#quickAddField").write("Fresh task");
-        robot.push(KeyCode.ENTER);
-
-        List<Task> all = service.getAllTasks();
-        assertEquals(2, all.size());
-        assertEquals(LocalDate.of(0, 2, 29), all.get(0).dueDate(), "the stored date is kept as stored");
-        TableView<Task> table = table(robot);
-        assertEquals(2, table.getItems().size());
-
-        // exactly one cell is flagged: the legacy row's Due Date, showing the stored year as 0000
-        WaitForAsyncUtils.waitForFxEvents();
-        List<TableCell<?, ?>> flagged = new ArrayList<>();
-        for (Node cellNode : robot.from(table).lookup(".table-cell").queryAll()) {
-            if (cellNode instanceof TableCell<?, ?> cell && cell.getTooltip() != null) {
-                flagged.add(cell);
-            }
-        }
-        assertEquals(1, flagged.size());
-        assertEquals("02/29/0000 \u26a0", flagged.get(0).getText());
-        assertTrue(flagged.get(0).getTooltip().getText().contains(TaskValidation.DUE_DATE_RANGE));
-
-        // marking it done is refused with the explanation and the row is untouched
-        robot.clickOn("Year zero");
-        robot.clickOn("#doneButton");
-        Label message = (Label) waitFor(robot, ".content").node();
-        assertTrue(message.getText().contains("0000-02-29"), message.getText());
-        assertTrue(message.getText().contains("cannot be changed yet"), message.getText());
-        clickDialogButton(robot, ButtonType.OK);
-        all = service.getAllTasks();
-        assertEquals(2, all.size());
-        assertFalse(all.get(0).done());
-        assertEquals(LocalDate.of(0, 2, 29), all.get(0).dueDate());
     }
 
     // ---- keyboard shortcuts ----
@@ -616,10 +506,6 @@ class TaskWorkflowTest {
 
     @Test
     void testExportCalendarFile(FxRobot robot, @TempDir Path folder) throws Exception {
-        try (var statement = db.getConnection().createStatement()) {
-            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
-                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
-        }
         robot.clickOn("#quickAddField").write("essay due 2030-03-14 !high");
         robot.push(KeyCode.ENTER);
         addTask(robot, "No due date");
@@ -631,9 +517,8 @@ class TaskWorkflowTest {
         assertTrue(ics.contains("SUMMARY:essay"));
         assertTrue(ics.contains("DTSTART;VALUE=DATE:20300314"));
         assertFalse(ics.contains("No due date"));
-        assertFalse(ics.contains("Year zero"));
         String status = robot.lookup("#statusLabel").queryAs(Label.class).getText();
-        assertTrue(status.contains("1 task with a date calendars cannot represent was not exported."), status);
+        assertTrue(status.contains("Exported 1 unfinished tasks with due dates"), status);
     }
 
     private void addTask(FxRobot robot, String title) {

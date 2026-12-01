@@ -1,17 +1,20 @@
-package com.daymark.server;
+package com.daymark.domain;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Objects;
 import java.util.UUID;
 
-final class SuccessorIds {
-    private static final UUID NAMESPACE = UUID.fromString("06b42873-705a-5326-9736-67e185f60337");
+/** Derives deterministic RFC 9562 UUIDv5 successor identifiers for recurring tasks. */
+public final class SuccessorIds {
+    public static final UUID NAMESPACE = UUID.fromString("06b42873-705a-5326-9736-67e185f60337");
 
     private SuccessorIds() { }
 
-    static UUID forParent(UUID parent) {
+    public static UUID forParent(UUID parent) {
+        Objects.requireNonNull(parent, "parent");
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-1");
             digest.update(ByteBuffer.allocate(16).putLong(NAMESPACE.getMostSignificantBits())

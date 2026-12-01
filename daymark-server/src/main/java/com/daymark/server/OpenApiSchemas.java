@@ -104,10 +104,12 @@ final class OpenApiSchemas {
         schemas.addSchemas("DevicePending", object("status", "poll_after_seconds")
                 .addProperty("status", new StringSchema()._const("pending"))
                 .addProperty("poll_after_seconds", pollInterval(1)));
-        schemas.addSchemas("DeviceSignedIn", object("access_token", "token_type", "expires_in", "account")
+        schemas.addSchemas("DeviceSignedIn", object("access_token", "token_type", "expires_in", "refresh_token", "account")
                 .addProperty("access_token", new StringSchema().description("Daymark RS256 JWT. Keep it private and in memory."))
                 .addProperty("token_type", new StringSchema()._const("Bearer"))
                 .addProperty("expires_in", new IntegerSchema()._const(900).description("Token lifetime in seconds."))
+                .addProperty("refresh_token", new StringSchema().pattern("^[A-Za-z0-9_-]{43}$")
+                        .description("Long-lived rotating sign-in grant. Store only in the OS credential store."))
                 .addProperty("account", ref("DeviceAccount")));
         schemas.addSchemas("DeviceAccount", object("id", "github_login")
                 .addProperty("id", uuid().description("Daymark account UUID."))

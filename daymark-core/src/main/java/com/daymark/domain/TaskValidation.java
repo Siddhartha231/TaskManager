@@ -1,6 +1,7 @@
 package com.daymark.domain;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 
 /**
  * The validation rules every Daymark client applies before a task is written. They live in
@@ -19,6 +20,7 @@ public final class TaskValidation {
     public static final String DUE_DATE_RANGE = "0001-01-01 through 9999-12-31";
 
     public static final String DUE_DATE_OUT_OF_RANGE_MESSAGE = "Due date must be from " + DUE_DATE_RANGE;
+    public static final String CREATED_AT_OUT_OF_RANGE_MESSAGE = "Creation time must be from " + DUE_DATE_RANGE;
 
     private TaskValidation() { }
 
@@ -56,6 +58,20 @@ public final class TaskValidation {
             throw new IllegalArgumentException(DUE_DATE_OUT_OF_RANGE_MESSAGE);
         }
         return dueDate;
+    }
+
+    /**
+     * Ensures a task creation timestamp is non-null and has a calendar date within the supported
+     * 4-digit year range (0001-01-01 through 9999-12-31) before persisting or queuing a POST.
+     */
+    public static LocalDateTime checkCreatedAt(LocalDateTime createdAt) {
+        if (createdAt == null) {
+            throw new IllegalArgumentException("Created timestamp cannot be null");
+        }
+        if (!isSupportedDueDate(createdAt.toLocalDate())) {
+            throw new IllegalArgumentException(CREATED_AT_OUT_OF_RANGE_MESSAGE);
+        }
+        return createdAt;
     }
 
     /**
