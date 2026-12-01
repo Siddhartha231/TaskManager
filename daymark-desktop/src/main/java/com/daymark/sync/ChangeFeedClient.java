@@ -68,7 +68,9 @@ public final class ChangeFeedClient implements AutoCloseable {
         HttpRequest wire = HttpRequest.newBuilder(base.resolve("/api/v1/changes?" + query)).timeout(timeout)
                 .header("Accept", "application/json").header("Authorization", "Bearer " + bearer).GET().build();
         AtomicReference<HttpResponse.ResponseInfo> oversized = new AtomicReference<>();
+        AtomicReference<HttpResponse.ResponseInfo> head = new AtomicReference<>();
         CompletableFuture<HttpResponse<byte[]>> request = http.sendAsync(wire, headers -> {
+            head.set(headers);
             int maxBytes = headers.statusCode() == 200 ? MAX_PAGE_BYTES : SyncLimits.ERROR_RESPONSE_LIMIT_BYTES;
             return BoundedBody.bytes(maxBytes, () -> oversized.set(headers)).apply(headers);
         });
@@ -87,6 +89,9 @@ public final class ChangeFeedClient implements AutoCloseable {
                             new byte[0], cursor, limit));
                 } else if (oversizedResponse != null && limit > 1) {
                     attempt(base, bearer, cursor, limit / 2, result);
+                } else if (head.get() != null && (head.get().statusCode() == 429 || head.get().statusCode() == 503)) {
+                    // The throttling status and Retry-After header arrived even though the body did not.
+                    result.complete(new RetryLater(RetryAfter.read(head.get().headers(), Instant.now())));
                 } else {
                     result.complete(new TransportFailure());
                 }

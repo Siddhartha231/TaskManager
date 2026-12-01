@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Sends immutable outbox snapshots and interprets server receipts. */
 public final class OutboxDeliveryClient implements AutoCloseable {
@@ -100,17 +101,30 @@ public final class OutboxDeliveryClient implements AutoCloseable {
         }
         int receiptLimit = delete ? SyncLimits.MIN_RECEIPT_BYTES : SyncLimits.maxReceiptBytes(body.length);
         int successStatus = request.method().equals("POST") ? 201 : 200;
-        CompletableFuture<HttpResponse<byte[]>> inFlight = http.sendAsync(wire, headers ->
-                BoundedBody.bytes(headers.statusCode() == successStatus
-                        ? receiptLimit
-                        : SyncLimits.ERROR_RESPONSE_LIMIT_BYTES).apply(headers));
+        AtomicReference<HttpResponse.ResponseInfo> head = new AtomicReference<>();
+        CompletableFuture<HttpResponse<byte[]>> inFlight = http.sendAsync(wire, headers -> {
+            head.set(headers);
+            return BoundedBody.bytes(headers.statusCode() == successStatus
+                    ? receiptLimit
+                    : SyncLimits.ERROR_RESPONSE_LIMIT_BYTES).apply(headers);
+        });
         CompletableFuture<DeliveryResult> result = new CompletableFuture<>();
         inFlight.whenComplete((response, failure) -> {
-            if (failure != null) result.complete(new TransportFailure());
+            if (failure != null) result.complete(incomplete(head.get()));
             else result.complete(classify(response, request));
         });
         result.whenComplete((ignored, failure) -> { if (!inFlight.isDone()) inFlight.cancel(true); });
-        return result.completeOnTimeout(new TransportFailure(), timeout.toMillis(), TimeUnit.MILLISECONDS);
+        CompletableFuture.delayedExecutor(timeout.toMillis(), TimeUnit.MILLISECONDS)
+                .execute(() -> result.complete(incomplete(head.get())));
+        return result;
+    }
+
+    /** A throttling status and its Retry-After header still apply when the body never completes. */
+    private static DeliveryResult incomplete(HttpResponse.ResponseInfo head) {
+        if (head != null && (head.statusCode() == 429 || head.statusCode() == 503)) {
+            return new RetryLater(RetryAfter.read(head.headers(), Instant.now()));
+        }
+        return new TransportFailure();
     }
 
     private DeliveryResult classify(HttpResponse<byte[]> response, Request request) {

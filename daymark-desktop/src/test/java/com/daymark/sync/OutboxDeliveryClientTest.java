@@ -246,6 +246,37 @@ class OutboxDeliveryClientTest {
         }
     }
 
+    @Test void incompleteThrottlingBodyKeepsTheServerRetryWindow() throws Exception {
+        var mode = new AtomicReference<String>("interrupted");
+        String origin = serve(exchange -> {
+            exchange.getResponseHeaders().set("Retry-After", "120");
+            switch (mode.get()) {
+                case "interrupted" -> {
+                    exchange.sendResponseHeaders(503, 100);
+                    exchange.getResponseBody().write("{\"co".getBytes(StandardCharsets.UTF_8));
+                    exchange.getResponseBody().flush();
+                    exchange.close();
+                }
+                case "stalled" -> {
+                    exchange.sendResponseHeaders(429, 100);
+                    exchange.getResponseBody().flush();
+                    try { Thread.sleep(500); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    exchange.close();
+                }
+                default -> respond(exchange, 503, "x".repeat(SyncLimits.ERROR_RESPONSE_LIMIT_BYTES + 1));
+            }
+        });
+        try (var client = new OutboxDeliveryClient(Duration.ofMillis(250))) {
+            var expected = new OutboxDeliveryClient.RetryLater(Duration.ofSeconds(120));
+            assertEquals(expected, client.send(origin, "s", request("PUT")).get(3, TimeUnit.SECONDS));
+            mode.set("oversized");
+            assertEquals(expected, client.send(origin, "s", request("PUT")).get(3, TimeUnit.SECONDS));
+            // Last: the stalled handler occupies the fixture server's only thread until it closes.
+            mode.set("stalled");
+            assertEquals(expected, client.send(origin, "s", request("PUT")).get(3, TimeUnit.SECONDS));
+        }
+    }
+
     @Test void boundsBodyAndEntireResponseTime() throws Exception {
         var large = new java.util.concurrent.atomic.AtomicBoolean(true);
         String origin = serve(exchange -> {

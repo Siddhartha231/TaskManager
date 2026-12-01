@@ -195,6 +195,33 @@ class ChangeFeedClientTest {
         }
     }
 
+    @Test
+    void incompleteThrottlingBodyKeepsTheServerRetryWindow() throws Exception {
+        var release = new CountDownLatch(1);
+        var stall = new java.util.concurrent.atomic.AtomicBoolean(false);
+        HttpServer server = server(exchange -> {
+            exchange.getResponseHeaders().set("Retry-After", "120");
+            if (stall.get()) {
+                exchange.sendResponseHeaders(429, 100);
+                exchange.getResponseBody().flush();
+                waitFor(release);
+            } else {
+                exchange.sendResponseHeaders(503, 100);
+                exchange.getResponseBody().write("{\"co".getBytes(StandardCharsets.UTF_8));
+                exchange.getResponseBody().flush();
+            }
+            exchange.close();
+        });
+        try (var client = new ChangeFeedClient(Duration.ofSeconds(2))) {
+            assertEquals(new RetryLater(Duration.ofSeconds(120)), fetch(client, server, "kept", 1));
+            stall.set(true);
+            assertEquals(new RetryLater(Duration.ofSeconds(120)), fetch(client, server, "kept", 1));
+        } finally {
+            release.countDown();
+            server.stop(0);
+        }
+    }
+
     private static void retry(HttpExchange exchange, int status, String retryAfter) throws IOException {
         exchange.getResponseHeaders().set("Retry-After", retryAfter);
         reply(exchange, status, "");
