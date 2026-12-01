@@ -3,6 +3,7 @@ package com.daymark.sync;
 import com.daymark.auth.DeviceAuthClient;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SyncLimits;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 import com.daymark.http.BoundedBody;
@@ -29,8 +30,6 @@ import java.util.concurrent.TimeUnit;
 /** Sends immutable outbox snapshots and interprets server receipts. */
 public final class OutboxDeliveryClient implements AutoCloseable {
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(20);
-    private static final int RESPONSE_LIMIT = 65_536;
-    private static final int RECEIPT_METADATA_ALLOWANCE = 4_096;
     private final HttpClient http;
     private final Duration timeout;
     private final ObjectReader json = JsonMapper.builder().build().reader()
@@ -94,12 +93,12 @@ public final class OutboxDeliveryClient implements AutoCloseable {
         } catch (RuntimeException invalid) {
             return CompletableFuture.completedFuture(new TransportFailure());
         }
-        // Successful writes echo the submitted description, which has no API length limit.
-        int receiptLimit = delete ? RESPONSE_LIMIT : (int) Math.min(Integer.MAX_VALUE,
-                Math.max(RESPONSE_LIMIT, (long) body.length + RECEIPT_METADATA_ALLOWANCE));
+        int receiptLimit = delete ? SyncLimits.MIN_RECEIPT_BYTES : SyncLimits.maxReceiptBytes(body.length);
         int successStatus = request.method().equals("POST") ? 201 : 200;
         CompletableFuture<HttpResponse<byte[]>> inFlight = http.sendAsync(wire, headers ->
-                BoundedBody.bytes(headers.statusCode() == successStatus ? receiptLimit : RESPONSE_LIMIT).apply(headers));
+                BoundedBody.bytes(headers.statusCode() == successStatus
+                        ? receiptLimit
+                        : SyncLimits.ERROR_RESPONSE_LIMIT_BYTES).apply(headers));
         CompletableFuture<DeliveryResult> result = new CompletableFuture<>();
         inFlight.whenComplete((response, failure) -> {
             if (failure != null) result.complete(new TransportFailure());

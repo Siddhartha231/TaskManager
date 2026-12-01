@@ -1,12 +1,24 @@
 package com.daymark.sync;
 
+import com.daymark.domain.Priority;
+import com.daymark.domain.Recurrence;
+import com.daymark.domain.SyncLimits;
+import com.daymark.domain.Task;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import tools.jackson.core.json.JsonWriteFeature;
+import tools.jackson.databind.ObjectWriter;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.LocalDateTime;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -32,10 +44,15 @@ class OutboxDeliveryClientTest {
                 method.equals("POST") ? "/api/v1/tasks" : "/api/v1/tasks/" + task, method.equals("DELETE") ? null : body, 1);
     }
     private static void respond(com.sun.net.httpserver.HttpExchange exchange, int code, String body) throws java.io.IOException {
-        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        respondBytes(exchange, code, body.getBytes(StandardCharsets.UTF_8));
+    }
+    private static void respondBytes(com.sun.net.httpserver.HttpExchange exchange, int code, byte[] bytes) throws java.io.IOException {
         exchange.sendResponseHeaders(code, bytes.length);
-        exchange.getResponseBody().write(bytes);
-        exchange.close();
+        try (var out = exchange.getResponseBody()) {
+            out.write(bytes);
+        } catch (IOException ignored) {
+            // Expected when BoundedBody cancels an oversized response stream early.
+        }
     }
     private String live(UUID id) {
         return "{\"id\":\"" + id + "\",\"title\":\"Task\",\"description\":\"\",\"due_date\":null,"
@@ -115,17 +132,86 @@ class OutboxDeliveryClientTest {
     }
 
     @Test void acceptsAReceiptEchoingALargeValidDescription() throws Exception {
+        String title = "Café \ud83d\ude00";
         String description = "é".repeat(40_000);
+        byte[] receipt = escapedReceipt(task, title, description);
         String origin = serve(exchange -> {
             exchange.getRequestBody().readAllBytes();
-            respond(exchange, 201, live(task).replace("\"description\":\"\"", "\"description\":\"" + description + "\""));
+            respondBytes(exchange, 201, receipt);
         });
         try (var client = new OutboxDeliveryClient()) {
-            byte[] largeBody = ("{\"description\":\"" + description + "\"}").getBytes(StandardCharsets.UTF_8);
+            Task entity = new Task(0, title, description, null, Priority.MEDIUM, false,
+                    LocalDateTime.of(2026, 1, 1, 0, 0), Recurrence.NONE, task);
+            byte[] largeBody = OutboxOperation.fromTask("POST", entity).body().getBytes(StandardCharsets.UTF_8);
             var request = new OutboxDeliveryClient.Request(1, 2, operation, task, "POST", "/api/v1/tasks", largeBody, 1);
             var ack = assertInstanceOf(OutboxDeliveryClient.AckLiveTask.class, client.send(origin, "test-access", request).get());
+            assertEquals(title, ack.task().title());
             assertEquals(description, ack.task().description());
         }
+    }
+
+    @Test void acceptsEscapedMaximumSizeUnicodeReceiptAndRejectsOverBound() throws Exception {
+        String title = "é".repeat(20) + "\ud83d\ude00".repeat(40);
+        String unit = "é\ud83d\ude00";
+        int unitBytes = unit.getBytes(StandardCharsets.UTF_8).length;
+        int pairs = (SyncLimits.MAX_REQUEST_BYTES - 512) / unitBytes;
+        String description = unit.repeat(pairs);
+        byte[] receipt = escapedReceipt(task, title, description);
+        Task entity = new Task(0, title, description, null, Priority.MEDIUM, false,
+                LocalDateTime.of(2026, 1, 1, 0, 0), Recurrence.NONE, task);
+        byte[] maxRequestBody = OutboxOperation.fromTask("POST", entity).body().getBytes(StandardCharsets.UTF_8);
+        assertTrue(maxRequestBody.length <= SyncLimits.MAX_REQUEST_BYTES);
+        assertTrue(receipt.length <= SyncLimits.maxReceiptBytes(maxRequestBody.length));
+
+        String smallDescription = "é".repeat(40_000);
+        byte[] smallRequestBody = OutboxOperation.fromTask("POST", entity.withDescription(smallDescription))
+                .body().getBytes(StandardCharsets.UTF_8);
+        int perRequestBound = SyncLimits.maxReceiptBytes(smallRequestBody.length);
+
+        var responseBody = new AtomicReference<>(receipt);
+        String origin = serve(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respondBytes(exchange, 201, responseBody.get());
+        });
+        try (var client = new OutboxDeliveryClient()) {
+            var maxRequest = new OutboxDeliveryClient.Request(1, 2, operation, task, "POST",
+                    "/api/v1/tasks", maxRequestBody, 1);
+            var ack = assertInstanceOf(OutboxDeliveryClient.AckLiveTask.class,
+                    client.send(origin, "test-access", maxRequest).get(10, TimeUnit.SECONDS));
+            assertEquals(title, ack.task().title());
+            assertEquals(description, ack.task().description());
+
+            byte[] overRequestBound = new byte[perRequestBound + 1];
+            Arrays.fill(overRequestBound, (byte) ' ');
+            responseBody.set(overRequestBound);
+            var smallRequest = new OutboxDeliveryClient.Request(2, 2, operation, task, "POST",
+                    "/api/v1/tasks", smallRequestBody, 1);
+            assertInstanceOf(OutboxDeliveryClient.TransportFailure.class,
+                    client.send(origin, "test-access", smallRequest).get(10, TimeUnit.SECONDS));
+
+            byte[] overCeiling = new byte[SyncLimits.MAX_RECEIPT_BYTES + 1];
+            Arrays.fill(overCeiling, (byte) ' ');
+            responseBody.set(overCeiling);
+            assertInstanceOf(OutboxDeliveryClient.TransportFailure.class,
+                    client.send(origin, "test-access", maxRequest).get(10, TimeUnit.SECONDS));
+        }
+    }
+
+    private static byte[] escapedReceipt(UUID id, String title, String description) {
+        ObjectWriter escaped = JsonMapper.builder().build().writer().with(JsonWriteFeature.ESCAPE_NON_ASCII);
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("id", id.toString());
+        payload.put("title", title);
+        payload.put("description", description);
+        payload.put("due_date", null);
+        payload.put("priority", "MEDIUM");
+        payload.put("recurrence", "NONE");
+        payload.put("done", false);
+        payload.put("created_at", "2026-01-01T00:00:00");
+        payload.put("updated_at", "2026-01-01T00:00:00Z");
+        payload.put("deleted_at", null);
+        payload.put("version", "1");
+        return escaped.writeValueAsBytes(payload);
     }
 
     @Test void invalidStoredEnvelopeIsTerminalAndNeverSent() throws Exception {
