@@ -4,6 +4,7 @@ import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
+import com.daymark.io.CsvTasks;
 import com.daymark.service.TaskService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -434,6 +435,89 @@ class SyncingTaskRepositoryTest {
         try (DatabaseManager reopened = new DatabaseManager(existing)) {
             assertEquals(List.of(created), new SyncingTaskRepository(reopened, account).findAll());
             assertEquals(1, count(reopened.getConnection(), "sync_outbox"));
+        }
+    }
+
+    @Test
+    void accountCsvImportStopsOnSecondOutboxErrorAndImportsDoneRowWithoutSuccessor() throws Exception {
+        Path file = directory.resolve("account-csv-import.db");
+        String existing = file.toUri() + "?mode=rw";
+        long account;
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo);
+
+            List<Task> csvRows = CsvTasks.fromCsv("""
+                    title,description,due_date,priority,done,recurrence
+                    Row one,first,2026-12-01,HIGH,false,NONE
+                    Row two,second,2026-12-02,MEDIUM,false,NONE
+                    Row three,third,2026-12-03,LOW,false,NONE
+                    """);
+
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("""
+                        CREATE TRIGGER abort_second_outbox BEFORE INSERT ON sync_outbox
+                        WHEN (SELECT count(*) FROM sync_outbox) >= 1
+                        BEGIN
+                            SELECT RAISE(ABORT, 'second outbox failed');
+                        END
+                        """);
+            }
+            TaskService.ImportResult partial;
+            try {
+                partial = service.importTasks(csvRows);
+            } finally {
+                try (Statement stmt = db.getConnection().createStatement()) {
+                    stmt.execute("DROP TRIGGER IF EXISTS abort_second_outbox");
+                }
+            }
+
+            assertEquals(1, partial.imported());
+            assertEquals(2, partial.skipped());
+            assertEquals(2, partial.rejected().get(0).row());
+            assertEquals("Row two", partial.rejected().get(0).title());
+            assertTrue(partial.rejected().get(0).reason().contains("database"), partial.rejected().get(0).reason());
+            assertEquals(3, partial.rejected().get(1).row());
+            assertEquals("Row three", partial.rejected().get(1).title());
+            assertEquals("Import stopped after a database error.", partial.rejected().get(1).reason());
+
+            assertEquals(1, service.getAllTasks().size());
+            Task firstImported = service.getAllTasks().getFirst();
+            assertEquals("Row one", firstImported.title());
+            assertEquals(List.of("POST"), methods(db));
+            assertNotEquals(csvRows.getFirst().syncId(), firstImported.syncId());
+            assertEquals(firstImported.syncId(), envelope(db.getConnection()).task());
+            assertEquals(1, count(db.getConnection(), "task_rows"));
+            assertEquals(1, count(db.getConnection(), "sync_outbox_delivery"));
+
+            List<Task> doneRow = CsvTasks.fromCsv("""
+                    title,description,due_date,priority,done,recurrence
+                    Already done,,2026-12-05,LOW,true,DAILY
+                    """);
+            TaskService.ImportResult doneResult = service.importTasks(doneRow);
+            assertEquals(1, doneResult.imported());
+            assertEquals(0, doneResult.skipped());
+            assertEquals(2, service.getAllTasks().size());
+            Task importedDone = service.getAllTasks().get(1);
+            assertTrue(importedDone.done());
+            assertEquals(Recurrence.DAILY, importedDone.recurrence());
+            assertNotEquals(doneRow.getFirst().syncId(), importedDone.syncId());
+            assertEquals(List.of("POST", "POST"), methods(db));
+            List<Envelope> queued = envelopes(db.getConnection(), account);
+            assertEquals(List.of(firstImported.syncId(), importedDone.syncId()),
+                    queued.stream().map(Envelope::task).toList());
+            String body = new String(queued.getLast().body(), StandardCharsets.UTF_8);
+            assertTrue(body.contains("\"done\":true"), body);
+        }
+
+        try (DatabaseManager reopened = new DatabaseManager(existing)) {
+            List<Task> saved = new SyncingTaskRepository(reopened, account).findAll();
+            assertEquals(List.of("Row one", "Already done"), saved.stream().map(Task::title).toList());
+            assertEquals(saved.stream().map(Task::syncId).toList(),
+                    envelopes(reopened.getConnection(), account).stream().map(Envelope::task).toList());
         }
     }
 

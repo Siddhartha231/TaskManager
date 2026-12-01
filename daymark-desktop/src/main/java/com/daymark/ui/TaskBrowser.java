@@ -10,6 +10,7 @@ import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
@@ -24,6 +25,7 @@ import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
+import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyCode;
@@ -48,6 +50,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 public class TaskBrowser extends BorderPane {
 
@@ -72,6 +75,7 @@ public class TaskBrowser extends BorderPane {
 
     // bottom right: says what just happened, with an Undo button after a delete
     private final Label statusLabel = new Label();
+    private final Button importDetailsButton = new Button("Import Details");
     private final Button undoButton = new Button("Undo");
 
     public TaskBrowser(TaskService service) {
@@ -147,6 +151,7 @@ public class TaskBrowser extends BorderPane {
     private MenuBar buildMenuBar() {
         Menu fileMenu = new Menu("File");
         fileMenu.getItems().addAll(
+                menuItem("Import CSV...", shortcut(KeyCode.I), this::chooseImportCsv),
                 menuItem("Export CSV...", shortcut(KeyCode.S), this::chooseExportCsv),
                 menuItem("Export Calendar (.ics)...", shiftShortcut(KeyCode.S), this::chooseExportIcs));
 
@@ -336,7 +341,12 @@ public class TaskBrowser extends BorderPane {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel, undoButton);
+        importDetailsButton.setId("importDetailsButton");
+        importDetailsButton.setVisible(false);
+        importDetailsButton.managedProperty().bind(importDetailsButton.visibleProperty());
+
+        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel,
+                importDetailsButton, undoButton);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(10, 15, 15, 15));
         return bar;
@@ -521,9 +531,21 @@ public class TaskBrowser extends BorderPane {
         }
     }
 
-    // ---- export ----
+    // ---- import / export ----
     // The choose... methods just ask for a file. The methods that take a File do the
     // work, which keeps them testable without a file dialog.
+
+    private void chooseImportCsv() {
+        Scene scene = getScene();
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Import tasks from CSV");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV files", "*.csv"));
+        File file = chooser.showOpenDialog(scene.getWindow());
+        // Sign-out can detach this workspace while the chooser is open.
+        if (file != null && getScene() == scene) {
+            importCsv(file);
+        }
+    }
 
     private void chooseExportCsv() {
         TaskService captured = service;
@@ -547,6 +569,45 @@ public class TaskBrowser extends BorderPane {
         chooser.setInitialFileName(fileName);
         chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter(description, extension));
         return chooser.showSaveDialog(getScene().getWindow());
+    }
+
+    void importCsv(File file) {
+        try {
+            List<Task> tasks = CsvTasks.fromCsv(Files.readString(file.toPath(), StandardCharsets.UTF_8));
+            TaskService.ImportResult result = service.importTasks(tasks);
+            loadTasks();
+            String summary = "Imported " + result.imported() + " tasks";
+            if (result.skipped() == 0) {
+                showStatus(summary);
+            } else {
+                showStatus(summary + ", skipped " + result.skipped());
+                importDetailsButton.setOnAction(event -> showImportDetails(result));
+                importDetailsButton.setVisible(true);
+            }
+        } catch (IOException ex) {
+            showError("Could not read " + file.getName() + ": " + ex.getMessage());
+        } catch (IllegalArgumentException ex) {
+            showError(ex.getMessage());
+        }
+    }
+
+    private void showImportDetails(TaskService.ImportResult result) {
+        String rows = result.rejected().stream()
+                .map(row -> "Row " + row.row() + " (\"" + row.title() + "\"): " + row.reason())
+                .collect(Collectors.joining("\n"));
+        TextArea details = new TextArea(rows);
+        details.setId("importDetails");
+        details.setEditable(false);
+        details.setWrapText(true);
+        details.setPrefRowCount(8);
+
+        Alert alert = new Alert(Alert.AlertType.INFORMATION);
+        alert.initOwner(getScene().getWindow());
+        alert.setTitle("CSV Import Details");
+        alert.setHeaderText("Skipped CSV rows");
+        alert.getDialogPane().setContent(details);
+        Theme.apply(alert);
+        alert.showAndWait();
     }
 
     void exportCsv(File file) {
@@ -582,6 +643,7 @@ public class TaskBrowser extends BorderPane {
                 {"Ctrl+F", "Search (Esc clears it)"},
                 {"Ctrl+1 / 2 / 3", "Today / All Tasks / Completed"},
                 {"Ctrl+Shift+D", "Dark mode on / off"},
+                {"Ctrl+I", "Import CSV"},
                 {"Ctrl+S", "Export CSV"},
                 {"Ctrl+Shift+S", "Export calendar (.ics)"},
                 {"F1", "This list"},
@@ -617,6 +679,8 @@ public class TaskBrowser extends BorderPane {
     // a new message replaces the old one, and only a delete shows the Undo button
     private void showStatus(String message) {
         statusLabel.setText(message);
+        importDetailsButton.setVisible(false);
+        importDetailsButton.setOnAction(null);
         undoButton.setVisible(false);
     }
 

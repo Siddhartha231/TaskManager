@@ -367,6 +367,60 @@ class TaskServiceTest {
     // ---- import ----
 
     @Test
+    void testImportSkipsTasksWithBadTitles() {
+        List<Task> fromFile = List.of(
+                new Task("  Finish lab 4  ", "  ", null, Priority.HIGH),
+                new Task("   ", null, null, Priority.LOW),
+                new Task("x".repeat(101), null, null, Priority.LOW),
+                new Task("Buy groceries", null, null, Priority.LOW).withDone(true));
+
+        TaskService.ImportResult result = service.importTasks(fromFile);
+
+        assertEquals(2, result.imported());
+        assertEquals(2, result.skipped());
+        assertEquals(List.of(2, 3),
+                result.rejected().stream().map(TaskService.ImportResult.RejectedRow::row).toList());
+        assertEquals(List.of("Title cannot be empty", "Title is too long (max 100 characters)"),
+                result.rejected().stream().map(TaskService.ImportResult.RejectedRow::reason).toList());
+        List<Task> all = service.getAllTasks();
+        assertEquals(2, all.size());
+        assertEquals("Finish lab 4", all.get(0).title());
+        assertNull(all.get(0).description());
+        // a finished task stays finished
+        assertTrue(all.get(1).done());
+    }
+
+    @Test
+    void testImportSkipsRowsWithOutOfRangeDatesAndReportsWhichOnes() {
+        List<Task> fromFile = List.of(
+                new Task("Finish lab 4", null, LocalDate.of(1, 1, 1), Priority.HIGH),
+                new Task("Year zero", "  notes  ", LocalDate.of(0, 2, 29), Priority.LOW),
+                new Task("Far future", null, LocalDate.of(10000, 1, 1), Priority.LOW),
+                new Task("Leap day", null, LocalDate.of(2000, 2, 29), Priority.LOW).withDone(true),
+                new Task("No date", null, null, Priority.LOW));
+
+        TaskService.ImportResult result = service.importTasks(fromFile);
+
+        assertEquals(3, result.imported());
+        assertEquals(2, result.skipped());
+        assertEquals(List.of(2, 3),
+                result.rejected().stream().map(TaskService.ImportResult.RejectedRow::row).toList());
+        assertEquals(List.of("Year zero", "Far future"),
+                result.rejected().stream().map(TaskService.ImportResult.RejectedRow::title).toList());
+        for (TaskService.ImportResult.RejectedRow row : result.rejected()) {
+            assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, row.reason());
+        }
+        // the good rows were saved with their dates (or without one) exactly as given
+        List<Task> all = service.getAllTasks();
+        assertEquals(List.of("Finish lab 4", "Leap day", "No date"),
+                all.stream().map(Task::title).toList());
+        assertEquals(LocalDate.of(1, 1, 1), all.get(0).dueDate());
+        assertEquals(LocalDate.of(2000, 2, 29), all.get(1).dueDate());
+        assertTrue(all.get(1).done());
+        assertNull(all.get(2).dueDate());
+    }
+
+    @Test
     void testQuickAdd() {
         Task task = service.quickAdd("essay due fri !high");
 

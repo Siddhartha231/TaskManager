@@ -11,6 +11,7 @@ import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -85,6 +86,56 @@ public class TaskService {
         Task parsed = quickAddParser.parse(text, LocalDate.now(clock));
         return createTask(parsed.title(), parsed.description(), parsed.dueDate(),
                 parsed.priority(), parsed.recurrence());
+    }
+
+    /**
+     * What an import did: how many rows were saved, and which rows were not and why.
+     * {@code row} is the row's position among the data rows of the file (the header is not
+     * counted and blank lines are skipped), so the user can find it in a spreadsheet.
+     */
+    public record ImportResult(int imported, List<RejectedRow> rejected) {
+        public record RejectedRow(int row, String title, String reason) { }
+
+        public int skipped() {
+            return rejected.size();
+        }
+    }
+
+    /**
+     * Saves tasks that came from a file. Each one goes through the same title and due-date
+     * checks as everything else, and the ones that fail are skipped instead of stopping the
+     * import. Returns how many were saved and why each skipped row was refused, so the UI can
+     * report the affected rows instead of failing silently. Each insert saves one new task
+     * and queues its create operation together in the account repository.
+     */
+    public ImportResult importTasks(List<Task> tasks) {
+        List<ImportResult.RejectedRow> rejected = new ArrayList<>();
+        int imported = 0;
+        int row = 0;
+        for (Task task : tasks) {
+            row++;
+            try {
+                Task clean = task.asNewTask()
+                        .withTitle(checkTitle(task.title()))
+                        .withDescription(cleanDescription(task.description()));
+                checkDueDate(clean.dueDate());
+                repository.insert(clean);
+                imported++;
+            } catch (IllegalArgumentException e) {
+                // bad title or due date: skip this row, but say which one and why
+                rejected.add(new ImportResult.RejectedRow(row,
+                        task.title() == null ? "" : task.title().trim(), e.getMessage()));
+            } catch (IllegalStateException e) {
+                rejected.add(new ImportResult.RejectedRow(row,
+                        task.title() == null ? "" : task.title().trim(), e.getMessage()));
+                for (int unattempted = row; unattempted < tasks.size(); unattempted++) {
+                    rejected.add(new ImportResult.RejectedRow(unattempted + 1,
+                            tasks.get(unattempted).title(), "Import stopped after a database error."));
+                }
+                break;
+            }
+        }
+        return new ImportResult(imported, List.copyOf(rejected));
     }
 
     public Task updateTask(Task task) {

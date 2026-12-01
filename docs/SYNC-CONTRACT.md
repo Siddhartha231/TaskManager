@@ -48,7 +48,7 @@ Both clients accept a `due_date` from `0001-01-01` through `9999-12-31`, inclusi
 
 Desktop rules that follow from it:
 
-- **New writes.** Creating, editing and quick add refuse out-of-range dates with the shared message.
+- **New writes.** Creating, editing, quick add and CSV import refuse out-of-range dates with the shared message. CSV import skips invalid rows and continues. The status line shows the count, and **Import Details** lists each skipped data row with its reason.
 - **Recurring completion.** The desktop service checks the successor date before writing anything. If the next occurrence would fall after `9999-12-31`, the service refuses the completion and the task stays undone. On successful validation in an account workspace, the desktop queues the parent update and inserts at most one local next occurrence in the same transaction with the deterministic UUIDv5 ID (`SuccessorIds.forParent(parent.syncId())`) and UTC date/creation time without queuing a `POST`.
 
 ## Examples
@@ -99,6 +99,12 @@ for replay in order, with an `AFTER INSERT` trigger creating the matching pendin
 delivery row in `sync_outbox_delivery`. Deleting a task hides it locally, and
 Undo restores the hidden task's fields, including its original creation time and
 due date, with a new local ID and task UUID and queues a create (`POST`).
+
+CSV import creates tasks in the signed-in account. Each accepted row gets a
+fresh task UUID and commits with one queued `POST` in its own transaction.
+An imported completed task retains its completion state and creates no next
+occurrence. If a database write fails, the import stops and earlier committed
+rows remain saved.
 
 Completing a repeating task in an account workspace validates that the next due
 date (computed in UTC) is in range, queues the parent `PUT`, and inserts at most

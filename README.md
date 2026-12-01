@@ -57,7 +57,7 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 - Repeating tasks (daily, weekly, monthly) - finishing one queues the completion and creates one local next occurrence using the deterministic UUIDv5 ID
 - Undo for delete
 - Keyboard shortcuts for everything (press F1 in the app for the list)
-- Export tasks as CSV and due dates as an `.ics` calendar file
+- Import and export tasks as CSV, and export due dates as an `.ics` calendar file
 - Light and dark theme (View > Dark Mode), and it remembers which one you picked
 - Everything is saved to a local SQLite file so it persists between runs
 
@@ -93,12 +93,19 @@ On a Mac use Cmd instead of Ctrl.
 | Ctrl+F | Search (Esc clears it) |
 | Ctrl+1 / 2 / 3 | Today / All Tasks / Completed |
 | Ctrl+Shift+D | Dark mode on / off |
+| Ctrl+I | Import CSV |
 | Ctrl+S | Export CSV |
 | Ctrl+Shift+S | Export calendar (.ics) |
 | F1 | Show this list |
 
-## Exporting tasks
+## Import and export
 
+- **Import CSV** creates new tasks in the signed-in account and queues them for sync.
+  The file needs a header row with a `title` column. The `description`, `due_date`,
+  `priority`, `repeats`, `done` and `created_at` columns are optional.
+  Rows with an invalid title or a recognizable due date outside `0001-01-01` through
+  `9999-12-31` are skipped. The status line shows the count, and **Import Details** lists
+  each skipped data row and its reason. Unparseable date text is imported as a blank due date.
 - **Export CSV** writes every task to a file you can open in Excel or Google Sheets.
 - **Export Calendar** writes a `.ics` file that Google Calendar, Outlook and Apple Calendar
   can import. Unfinished tasks with due dates become all-day events, and repeating
@@ -295,11 +302,11 @@ There are tests for every layer:
   with the date pinned so "today" and "this Friday" always mean the same thing, including a
   clock pinned to `9999-12-31` for completing a repeating task at the end of the supported range. `QuickAddParserTest` covers the quick add syntax,
   including words that only look like keywords and typed dates outside the range.
-- **Export** - `CsvTasksTest` and `IcsExporterTest` check column values, escaping,
-  and that the calendar file follows the format's rules.
+- **Import and export** - `CsvTasksTest` checks CSV parsing, date handling, and escaping.
+  `IcsExporterTest` checks that the calendar file follows the format's rules.
 - **UI** - `TaskWorkflowTest` uses TestFX to open the real window and click and type
   through it: adding, editing, deleting and undoing, quick add, keyboard shortcuts,
-  dark mode and export. It goes through every layer down to the database and
+  dark mode and import/export. It goes through every layer down to the database and
   controls the mouse while it runs.
 
 ## Project structure
@@ -315,7 +322,7 @@ I split the code into layers on purpose to get some practice with it:
   and the mark done / undone logic, repeating tasks and undo. The UI only ever talks to
   this layer, and this layer only knows about `TaskRepository`, not SQLite.
   `QuickAddParser` turns a line of text into a task.
-- `io` - `CsvTasks` writes CSV, `IcsExporter` writes the calendar file. Both only
+- `io` - `CsvTasks` reads and writes CSV, `IcsExporter` writes the calendar file. Both only
   deal with text, so they're tested without touching the disk.
 - `ui` - `DaymarkShell` switches between `HomePage` (signed-out view) and `TaskBrowser` (signed-in task list), `AccountController` runs GitHub device sign-in, `TaskEditor` is the add/edit dialog, and `Theme` switches between light and dark. All the styling is in `daymark.css`, where each theme is just a set of color variables.
 - `app` - `DaymarkApplication` just wires everything together and starts JavaFX

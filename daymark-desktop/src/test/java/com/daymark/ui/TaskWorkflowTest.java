@@ -1,6 +1,7 @@
 package com.daymark.ui;
 
 import com.daymark.domain.Priority;
+import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 import com.daymark.persistence.AccountWorkspaceService;
@@ -20,6 +21,7 @@ import javafx.scene.control.DatePicker;
 import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.TableView;
+import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
 import javafx.stage.Screen;
@@ -42,6 +44,7 @@ import java.nio.file.Path;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.temporal.TemporalAdjusters;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -443,13 +446,62 @@ class TaskWorkflowTest {
     // operating system's file dialog)
 
     @Test
-    void testExportCsv(FxRobot robot, @TempDir Path folder) throws IOException {
-        addTask(robot, "Buy milk");
+    void testExportThenImportCsv(FxRobot robot, @TempDir Path folder) throws IOException {
+        addTask(robot, "Finish lab 4");
+        robot.clickOn("#quickAddField").write("pay rent due 12/1 every month !high");
+        robot.push(KeyCode.ENTER);
 
-        Path file = folder.resolve("tasks.csv");
-        robot.interact(() -> browser.exportCsv(file.toFile()));
+        File file = folder.resolve("tasks.csv").toFile();
+        robot.interact(() -> browser.exportCsv(file));
+        assertTrue(Files.readString(file.toPath()).contains("pay rent"));
 
-        assertTrue(Files.readString(file).contains("Buy milk"));
+        // importing the same file again doubles the list
+        robot.interact(() -> browser.importCsv(file));
+        assertEquals(4, table(robot).getItems().size());
+        assertEquals("Imported 2 tasks", robot.lookup("#statusLabel").queryAs(Label.class).getText());
+        assertEquals(Recurrence.MONTHLY, service.getAllTasks().get(3).recurrence());
+    }
+
+    @Test
+    void testImportFileWithoutTitleColumnShowsError(FxRobot robot, @TempDir Path folder) throws IOException {
+        File file = folder.resolve("wrong.csv").toFile();
+        Files.writeString(file.toPath(), "name,when\nFinish lab 4,friday\n");
+
+        // runLater instead of interact: the error dialog blocks until it is closed
+        Platform.runLater(() -> browser.importCsv(file));
+        waitFor(robot, "The file needs a header row with a \"title\" column");
+        clickDialogButton(robot, ButtonType.OK);
+        assertTrue(service.getAllTasks().isEmpty());
+    }
+
+    @Test
+    void testImportSkipsRowsWithDatesOutsideTheRangeAndReportsThem(FxRobot robot, @TempDir Path folder)
+            throws IOException {
+        File file = folder.resolve("dates.csv").toFile();
+        Files.writeString(file.toPath(), "title,due_date\n"
+                + "Finish lab 4,2026-03-14\n"
+                + "Year zero,0000-02-29\n"
+                + "Last day,9999-12-31\n"
+                + "Signed year,+10000-01-01\n"
+                + "Slash year zero,1/1/0000\n"
+                + "Far future,10000-01-01\n");
+
+        robot.interact(() -> browser.importCsv(file));
+
+        assertEquals(List.of("Finish lab 4", "Last day"),
+                service.getAllTasks().stream().map(Task::title).toList());
+        String status = robot.lookup("#statusLabel").queryAs(Label.class).getText();
+        assertEquals("Imported 2 tasks, skipped 4", status);
+
+        robot.clickOn("#importDetailsButton");
+        TextArea details = (TextArea) waitFor(robot, "#importDetails").node();
+        String reason = TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE;
+        assertEquals(List.of(
+                "Row 2 (\"Year zero\"): " + reason,
+                "Row 4 (\"Signed year\"): " + reason,
+                "Row 5 (\"Slash year zero\"): " + reason,
+                "Row 6 (\"Far future\"): " + reason), details.getText().lines().toList());
+        clickDialogButton(robot, ButtonType.OK);
     }
 
     @Test
