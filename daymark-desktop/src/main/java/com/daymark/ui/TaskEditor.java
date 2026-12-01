@@ -14,19 +14,29 @@ import javafx.scene.control.Dialog;
 import javafx.scene.control.Label;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.GridPane;
+import javafx.util.StringConverter;
+
+import java.time.LocalDate;
+import java.time.chrono.IsoChronology;
+import java.time.format.DateTimeParseException;
+import java.util.Locale;
 
 /**
  * Dialog for adding or editing a task. Returns a Task object with whatever
  * the user typed - validation happens in TaskService, not here. The one
- * exception is a due date outside the shared range: the dialog keeps itself
- * open and explains, so the user can fix the date instead of losing the form.
+ * exception is an invalid due date: the dialog stays open so the user can fix the date.
  */
 public class TaskEditor extends Dialog<Task> {
+
+    private static final String INVALID_DATE_MESSAGE = "Enter a valid due date, pick one from the calendar, or clear the field.";
 
     private final TextField titleField = new TextField();
     private final TextArea descriptionArea = new TextArea();
     private final DatePicker dueDatePicker = new DatePicker();
+    private final DueDateConverter dueDateConverter = new DueDateConverter(Locale.getDefault(Locale.Category.FORMAT));
     private final Label dueDateError = new Label();
     private final ComboBox<Priority> priorityBox = new ComboBox<>();
     private final ComboBox<Recurrence> repeatBox = new ComboBox<>();
@@ -50,13 +60,38 @@ public class TaskEditor extends Dialog<Task> {
         repeatBox.setId("repeatBox");
         titleField.setPrefWidth(300);
 
-        // shown under the date when the picked date is outside the shared range
+        // shown under the date when the text is invalid or the date is outside the shared range
         dueDateError.setId("dueDateError");
         dueDateError.getStyleClass().add("field-error");
         dueDateError.setWrapText(true);
         dueDateError.setVisible(false);
         dueDateError.setManaged(false);
+        dueDatePicker.setChronology(IsoChronology.INSTANCE);
         dueDatePicker.valueProperty().addListener((obs, oldDate, newDate) -> hideDueDateError());
+        dueDatePicker.getEditor().textProperty().addListener((obs, oldText, newText) -> hideDueDateError());
+        dueDatePicker.setConverter(new StringConverter<>() {
+            @Override
+            public String toString(LocalDate date) {
+                return dueDateConverter.toString(date);
+            }
+
+            @Override
+            public LocalDate fromString(String text) {
+                try {
+                    return dueDateConverter.fromString(text);
+                } catch (DateTimeParseException ex) {
+                    // DatePicker calls the converter on focus loss. Keep the old value and the user's text.
+                    showDueDateError(INVALID_DATE_MESSAGE);
+                    return dueDatePicker.getValue();
+                }
+            }
+        });
+        dueDatePicker.addEventFilter(KeyEvent.ANY, event -> {
+            if (event.getCode() == KeyCode.ENTER && !commitDueDate()) {
+                // The skin would otherwise replace invalid text with the last valid date on Enter.
+                event.consume();
+            }
+        });
 
         if (existing != null) {
             titleField.setText(existing.title());
@@ -90,12 +125,8 @@ public class TaskEditor extends Dialog<Task> {
         // user keeps what they typed and can simply change or clear the date.
         Node okButton = getDialogPane().lookupButton(ButtonType.OK);
         okButton.addEventFilter(ActionEvent.ACTION, event -> {
-            String problem = dueDateProblem();
-            if (problem != null) {
+            if (!commitDueDate()) {
                 event.consume();
-                dueDateError.setText(problem + " Clear the date or pick one in that range.");
-                dueDateError.setVisible(true);
-                dueDateError.setManaged(true);
             }
         });
 
@@ -117,14 +148,24 @@ public class TaskEditor extends Dialog<Task> {
         });
     }
 
-    // null when there is no date or it is inside the shared range, otherwise the shared message
-    private String dueDateProblem() {
+    private boolean commitDueDate() {
         try {
-            TaskValidation.checkDueDate(dueDatePicker.getValue());
-            return null;
+            LocalDate date = dueDateConverter.fromString(dueDatePicker.getEditor().getText());
+            TaskValidation.checkDueDate(date);
+            dueDatePicker.setValue(date);
+            return true;
+        } catch (DateTimeParseException ex) {
+            showDueDateError(INVALID_DATE_MESSAGE);
         } catch (IllegalArgumentException ex) {
-            return ex.getMessage();
+            showDueDateError(ex.getMessage() + " Clear the date or pick one in that range.");
         }
+        return false;
+    }
+
+    private void showDueDateError(String message) {
+        dueDateError.setText(message);
+        dueDateError.setVisible(true);
+        dueDateError.setManaged(true);
     }
 
     private void hideDueDateError() {

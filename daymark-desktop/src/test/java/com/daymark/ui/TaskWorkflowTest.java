@@ -282,6 +282,59 @@ class TaskWorkflowTest {
     }
 
     @Test
+    void testFocusingAndLeavingTheDateFieldPreservesTheLegacyYear(FxRobot robot) throws Exception {
+        try (var statement = db.getConnection().createStatement()) {
+            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
+                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+        }
+        robot.clickOn("#quickAddField").write("Fresh task").push(KeyCode.ENTER);
+        robot.clickOn("Year zero").clickOn("Edit");
+
+        DialogTarget title = waitFor(robot, "#titleField");
+        DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
+        robot.interact(() -> {
+            picker.requestFocus();
+            assertTrue(picker.isFocused());
+        });
+        robot.clickOn(title.point()).write(" revised");
+        robot.interact(() -> {
+            assertFalse(picker.isFocused());
+            assertEquals(LocalDate.of(0, 1, 1), picker.getValue());
+        });
+        clickDialogButton(robot, ButtonType.OK);
+
+        Label error = (Label) waitFor(robot, "#dueDateError").node();
+        assertTrue(error.getText().contains(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), error.getText());
+        Task stored = service.getAllTasks().getFirst();
+        assertEquals("Year zero", stored.title());
+        assertEquals(LocalDate.of(0, 1, 1), stored.dueDate());
+        clickDialogButton(robot, ButtonType.CANCEL);
+    }
+
+    @Test
+    void testInvalidTypedDateStaysVisibleAndPreventsSaving(FxRobot robot) {
+        robot.clickOn("Add Task");
+        robot.clickOn(waitFor(robot, "#titleField").point()).write("Check typed date");
+        DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
+        robot.interact(() -> {
+            picker.requestFocus();
+            picker.getEditor().setText("not a date");
+        });
+        robot.push(KeyCode.ENTER);
+        robot.clickOn(waitFor(robot, "#titleField").point());
+        clickDialogButton(robot, ButtonType.OK);
+
+        Label error = (Label) waitFor(robot, "#dueDateError").node();
+        assertTrue(error.getText().contains("Enter a valid due date"), error.getText());
+        assertEquals("not a date", picker.getEditor().getText());
+        assertTrue(service.getAllTasks().isEmpty());
+
+        robot.interact(() -> picker.getEditor().clear());
+        clickDialogButton(robot, ButtonType.OK);
+        assertNull(service.getAllTasks().getFirst().dueDate());
+    }
+
+    @Test
     void testQuickAddWithADateOutsideTheRangeShowsTheMessageAndSavesNothing(FxRobot robot) {
         robot.clickOn("#quickAddField").write("essay due 0000-01-01");
         robot.push(KeyCode.ENTER);

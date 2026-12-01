@@ -202,7 +202,7 @@ public class QuickAddParser {
             if (text.matches("\\d{1,2}/\\d{1,2}/(\\d{2}|\\d{4,})")) {
                 String[] parts = text.split("/");
                 int year = Integer.parseInt(parts[2]);
-                if (year < 100) {
+                if (parts[2].length() == 2) {
                     year += 2000;
                 }
                 return LocalDate.of(year, Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));

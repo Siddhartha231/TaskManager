@@ -76,6 +76,17 @@ class QuickAddParserTest {
     }
 
     @Test
+    void testOnlyTwoDigitSlashYearsUseTheCurrentCenturyShorthand() {
+        assertEquals(LocalDate.of(2000, 1, 1), parser.parse("essay due 1/1/00", today).dueDate());
+        assertEquals(LocalDate.of(2026, 3, 14), parser.parse("essay due 3/14/26", today).dueDate());
+        assertEquals(LocalDate.of(1, 1, 1), parser.parse("essay due 1/1/0001", today).dueDate());
+
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> parser.parse("essay due 1/1/0000", today));
+        assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, error.getMessage());
+    }
+
+    @Test
     void testDateWithNoYearThatAlreadyPassedMeansNextYear() {
         assertEquals(LocalDate.of(2026, 1, 15), parser.parse("essay due 1/15", today).dueDate());
         assertEquals(LocalDate.of(2026, 2, 1), parser.parse("essay due feb 1", today).dueDate());
