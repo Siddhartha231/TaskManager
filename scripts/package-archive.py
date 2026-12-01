@@ -238,11 +238,11 @@ def isolated_profile(root, os_name):
     if shutil.which("java", path=environment["PATH"]):
         raise ValueError("A separate java command is still available on the launcher PATH")
     if os_name == "windows":
-        database = root / "local-data/Daymark/daymark.db"
+        database = root / "local-data/Daymark/daymark-accounts.db"
     elif os_name == "macos":
-        database = home / "Library/Application Support/Daymark/daymark.db"
+        database = home / "Library/Application Support/Daymark/daymark-accounts.db"
     else:
-        database = root / "data/daymark/daymark.db"
+        database = root / "data/daymark/daymark-accounts.db"
     return environment, database, first_work, second_work
 
 
@@ -273,10 +273,9 @@ def run_fixture(java, library, fixture_dir, action, database, environment):
 
 
 def assert_database_files(root, expected):
-    databases = set(root.rglob("daymark.db"))
-    sidecars = set(root.rglob("daymark.db-*")) | set(root.rglob("daymark.db.migrating*"))
-    if databases != set(expected) or sidecars:
-        raise ValueError(f"Unexpected database or unfinished SQLite files in {root}: {databases | sidecars}")
+    databases = set(root.rglob("daymark*.db*"))
+    if databases != set(expected):
+        raise ValueError(f"Unexpected database or unfinished SQLite files in {root}: {databases}")
 
 
 def smoke_archive(archive, fixture_dir):
@@ -305,29 +304,33 @@ def smoke_archive(archive, fixture_dir):
         environment, fresh, first, second = isolated_profile(fresh_root, os_name)
         launch(launcher, first, runtime, fresh, environment)
         assert_database_files(root, [fresh])
+        run_fixture(java, library, fixture_dir, "check-empty", fresh, environment)
         run_fixture(java, library, fixture_dir, "insert", fresh, environment)
         launch(launcher, second, runtime, fresh, environment)
         run_fixture(java, library, fixture_dir, "check-restart", fresh, environment)
         assert_database_files(root, [fresh])
 
-        legacy_root = root / "legacy-profile"
-        environment, migrated, first, second = isolated_profile(legacy_root, os_name)
-        legacy = first / "daymark.db"
-        run_fixture(java, library, fixture_dir, "legacy", legacy, environment)
-        original_hash = sha256(legacy)
-        launch(launcher, first, runtime, migrated, environment)
-        run_fixture(java, library, fixture_dir, "check-legacy", migrated, environment)
-        assert_database_files(root, [fresh, legacy, migrated])
-        if sha256(legacy) != original_hash:
-            raise ValueError("Legacy database changed during migration")
-        run_fixture(java, library, fixture_dir, "insert", migrated, environment)
+        old_file_root = root / "old-file-profile"
+        environment, account_db, first, second = isolated_profile(old_file_root, os_name)
+        account_db.parent.mkdir(parents=True, exist_ok=True)
+        old_databases = (account_db.with_name("daymark.db"), first / "daymark.db")
+        for old_db in old_databases:
+            run_fixture(java, library, fixture_dir, "create-old", old_db, environment)
+        original_hashes = {old_db: sha256(old_db) for old_db in old_databases}
+        expected_files = [fresh, account_db, *old_databases]
+        launch(launcher, first, runtime, account_db, environment)
+        run_fixture(java, library, fixture_dir, "check-empty", account_db, environment)
+        assert_database_files(root, expected_files)
+        run_fixture(java, library, fixture_dir, "insert", account_db, environment)
         for work in (second, first):
-            launch(launcher, work, runtime, migrated, environment)
-            run_fixture(java, library, fixture_dir, "check-legacy-restart", migrated, environment)
-            assert_database_files(root, [fresh, legacy, migrated])
-            if sha256(legacy) != original_hash:
-                raise ValueError("Legacy database changed during restart")
-    print(f"{archive.name} passed fresh-profile, persistence, and migration smoke checks.", flush=True)
+            launch(launcher, work, runtime, account_db, environment)
+            run_fixture(java, library, fixture_dir, "check-restart", account_db, environment)
+            assert_database_files(root, expected_files)
+            for old_db, original_hash in original_hashes.items():
+                if sha256(old_db) != original_hash:
+                    raise ValueError(f"Older database changed: {old_db}")
+    print(f"{archive.name} passed fresh-profile, persistence, and older database preservation smoke checks.",
+          flush=True)
 
 
 def main():

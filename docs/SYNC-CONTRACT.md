@@ -2,7 +2,7 @@
 
 This document records the approved behavior for future synchronization. The JavaFX desktop app and the web app will work offline and synchronize through one shared API backed by PostgreSQL. Desktop data lives in SQLite and web data lives in IndexedDB. Calendar subscribers consume feeds from the API and have no role in task writes.
 
-Today, [`Task`](../daymark-core/src/main/java/com/daymark/domain/Task.java) holds an integer ID and a local creation time. [`TaskRepository`](../daymark-desktop/src/main/java/com/daymark/persistence/TaskRepository.java) looks up and deletes tasks by integer ID, and [`SQLiteTaskRepository`](../daymark-desktop/src/main/java/com/daymark/persistence/SQLiteTaskRepository.java) generates IDs on insert and physically deletes rows. The approved behavior below describes the future implementation.
+The desktop keeps a local integer ID for each task row and a stable UUID for synchronization. A task row always references a Daymark account.
 
 ## Approved decisions
 
@@ -10,11 +10,9 @@ Today, [`Task`](../daymark-core/src/main/java/com/daymark/domain/Task.java) hold
 
 Each task has a UUID shared by every client and the server. The creating client assigns it before the first local save, including offline creation. Edits and immutable task copies preserve it. The API identifies tasks by UUID. Every synchronization operation also has its own UUID, so multiple edits to one task can be acknowledged and retried separately.
 
-### 2. Migration of existing SQLite task IDs
+### 2. Account-only SQLite storage
 
-Keep existing SQLite integer primary keys as local identifiers. A versioned SQLite migration assigns a unique, required `sync_id` to each existing task in a single transaction. It preserves the integer IDs, task fields, and historical creation times. Reopening or retrying after a successful migration reuses the stored UUIDs. An interrupted migration rolls back as a unit.
-
-Require explicit account linking before uploading existing local tasks. Two independently migrated copies of the same old database can receive different UUIDs and produce duplicates if both are uploaded. There is no automatic matching by title or integer ID. Copies made after migration carry the stored UUIDs.
+Daymark opens `daymark-accounts.db` in the platform app-data directory and creates the current schema in an empty database. `task_rows.sync_account_id` is required and references `sync_accounts.id`. Older `daymark.db` files in app data and the working directory are left untouched and never opened. Daymark refuses an account database with an unsupported schema version.
 
 ### 3. Server-controlled modification timestamps
 
@@ -44,16 +42,14 @@ Create, update, and delete are explicit operations. A create for an existing tas
 
 The UI reads and writes local storage. Each local mutation and its queued operation commit together before the UI reports that the edit was saved locally. The outbox survives application restarts, and related operations such as a create followed by an edit keep their order when sent. Pending edits remain separate from the last confirmed server state, so pulls do not erase pending work. Acknowledgments clear the matching pending operation. Applying a remote change never creates an outbox entry. Tasks, pending operations, and cursors are scoped to the account on both clients.
 
-### 9. Due-date write range and legacy rows
+### 9. Due-date write range
 
 Both clients accept a `due_date` from `0001-01-01` through `9999-12-31`, inclusive, or `null`. The desktop and server share the range defined in [`TaskValidation`](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java). For new operations, the API returns `422 validation_failed` on `due_date` with the code `invalid_date` for malformed dates, including `10000-01-01` and `+10000-01-01` because the wire format requires exactly four year digits. A valid calendar date that passes wire syntax but falls outside the range, such as `0000-12-31`, gets `out_of_range`. An identical retry of an operation committed before the rule replays its stored response. A server completion whose successor would fall outside the range rolls back as a whole.
 
 Desktop rules that follow from it:
 
-- **New writes.** Creating, editing, quick add and CSV import refuse out-of-range dates with the shared message. CSV import skips invalid rows and imports the rest. The status line shows the count, and **Import Details** lists each skipped data row with its reason.
+- **New writes.** Creating, editing and quick add refuse out-of-range dates with the shared message.
 - **Recurring completion.** The desktop service checks the successor date before writing anything. If the next occurrence would fall after `9999-12-31`, the service refuses the completion and the task stays undone. On successful validation in an account workspace, the desktop queues the parent update and inserts at most one local next occurrence in the same transaction with the deterministic UUIDv5 ID (`SuccessorIds.forParent(parent.syncId())`) and UTC date/creation time without queuing a `POST`.
-- **Legacy rows.** The desktop reads and lists dates from earlier versions as stored and marks out-of-range dates with ⚠ and a tooltip. CSV export preserves those dates. Calendar export omits unfinished tasks with those dates and reports how many it omitted. The user must change or clear an out-of-range date before saving other edits, changing completion status, or importing the row from CSV. Undoing a delete re-creates the row exactly as stored.
-- **Linking older data.** Every task belongs to a signed-in Daymark account; there are no device-only tasks. After sign-in, if unowned rows from an earlier version exist on the computer, a one-time confirmation dialog lists any broken rows (out-of-range or malformed due date, invalid title, or missing/malformed `created_at`) and keeps confirmation disabled until each broken row is fixed or deleted. Nothing is uploaded, corrected, or removed automatically.
 
 ## Examples
 
@@ -71,28 +67,20 @@ The [Phase 1 task API contract](API-CONTRACT.md) defines the endpoint paths, req
 
 ## Unresolved questions
 
-- How should the UI show an initial upload preview, help users handle independently migrated duplicates and the legacy out-of-range rows that decision 9 keeps out of the first upload, and present terminal conflicts or blocked follow-up edits?
+- How should the UI present terminal conflicts and blocked follow-up edits?
 - When should a later release compact history, and how will clients resynchronize after an expired cursor or a server restore while preserving pending work?
 
 ## Verification for future implementation
 
-Use temporary SQLite fixtures and real PostgreSQL integration tests to cover migration rollback and reopen, lost and concurrent retries, and two writers committing while another client pulls. Exercise both edit orders and both edit-versus-delete orders, concurrent recurring completion, restart with pending writes, pull-page replay, first-time synchronization, and account isolation. Include browser restart coverage for the IndexedDB outbox and cursor.
+Use temporary SQLite fixtures and real PostgreSQL integration tests to cover local transaction rollback and reopen, lost and concurrent retries, and two writers committing while another client pulls. Exercise both edit orders and both edit-versus-delete orders, concurrent recurring completion, restart with pending writes, pull-page replay, first-time synchronization, and account isolation. Include browser restart coverage for the IndexedDB outbox and cursor.
 
 ## Desktop durable queue
 
-Desktop SQLite schema version 1 moves tasks into `task_rows`, replaces `tasks`
-with an empty placeholder view, and assigns a persistent task UUID to each
-existing row while preserving its integer ID and stored task fields. Downgrading
-to an older desktop build is unsupported: older builds fail closed at startup on
-the placeholder view rather than reading hidden linked rows or bypassing the
-outbox.
-
-Every task belongs to a signed-in Daymark account; there are no device-only
-tasks. When signed out, the window shows a home page with the app name, a
-one-line description, and a "Sign in with GitHub" button, with no tasks shown or
-created. An account workspace is identified by the normalized API origin and
-Daymark account UUID, and shows only that account's tasks; other accounts' rows
-and outbox entries stay stored and hidden. Sign-in lasts until explicit Sign
+Every task belongs to a signed-in Daymark account. When signed out, the window
+shows a home page with the app name, a one-line description, and a "Sign in with
+GitHub" button. The task list and task creation are available after sign-in. The
+normalized API origin and Daymark account UUID identify the workspace. Other
+accounts' rows and outbox entries stay stored and hidden. Sign-in lasts until explicit Sign
 out, server revocation, or reuse detection. Access tokens renew in the
 background, and an expired or unrenewable access token never hides tasks while
 the sign-in grant is valid. Restarting the desktop app reopens the last signed-in
@@ -104,32 +92,13 @@ boundaries explicitly with SQL `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK`. If
 beginning a transaction fails (for example, on a busy lock), nothing is left
 open and the database manager stays usable for subsequent writes.
 
-Right after sign-in, if unowned rows from an earlier version exist
-(`sync_account_id IS NULL` and `hidden = 0`), Daymark shows a one-time
-confirmation dialog naming the GitHub login, server origin, and task count
-("Add N tasks from this computer to `<login>` at `<origin>`?"). Broken legacy
-rows (a due date outside `0001-01-01` through `9999-12-31`, a malformed due
-date, an invalid title, or a missing/malformed `created_at`) are listed with
-per-row **Edit**, **Delete**, and (for missing/malformed `created_at`) **Use now
-as creation date** actions, and **Confirm** stays disabled until every broken
-row is fixed or deleted. Cancelling leaves all unowned rows unowned, queues
-nothing, opens the account's task list, and offers the dialog again on the next
-sign-in. Confirming rechecks the unowned set inside the write transaction and
-links all of them together in ascending ID order with one queued `POST` each.
-If legacy recurring pairs (`sync_local_successors` rows whose parent and
-successor are both unowned) are present, the dialog notes that completed
-parents stop repeating (`NONE` in both the row and its `POST` body) so the
-server never creates a second next occurrence. Independently migrated copies can
-have different UUIDs, so review before confirming.
-
 For an account workspace, each local write and its API request envelope commit
 together. The outbox stores a separate operation UUID, the API method (`POST`,
 `PUT`, or `DELETE`) and path, the original UTF-8 body, and the SQLite sequence
 for replay in order, with an `AFTER INSERT` trigger creating the matching pending
 delivery row in `sync_outbox_delivery`. Deleting a task hides it locally, and
-Undo copies the hidden row's stored columns verbatim (including raw
-`created_at` and `due_date`) with a new local ID and a fresh UUID, queuing a
-create (`POST`).
+Undo restores the hidden task's fields, including its original creation time and
+due date, with a new local ID and task UUID and queues a create (`POST`).
 
 Completing a repeating task in an account workspace validates that the next due
 date (computed in UTC) is in range, queues the parent `PUT`, and inserts at most

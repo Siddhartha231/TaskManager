@@ -54,7 +54,8 @@ function Invoke-Launch([string]$WorkDir, [string]$DataDir, [string]$ExpectedData
     }
 }
 function Assert-DatabaseFiles([string]$ProfileDir, [string[]]$ExpectedDatabases) {
-    $files = @(Get-ChildItem -LiteralPath $ProfileDir -Filter 'daymark.db' -Recurse -Force -File | ForEach-Object FullName)
+    $files = @(Get-ChildItem -LiteralPath $ProfileDir -Filter 'daymark*.db*' -Recurse -Force -File |
+        ForEach-Object FullName)
     if (Compare-Object -ReferenceObject $ExpectedDatabases -DifferenceObject $files) {
         throw "Unexpected database files in '$ProfileDir': $($files -join ', ')"
     }
@@ -64,40 +65,47 @@ try {
     $freshFirstWork = Join-Path $freshProfile 'first-work'
     $freshSecondWork = Join-Path $freshProfile 'second-work'
     $freshData = Join-Path $freshProfile 'local-data'
-    $legacyProfile = Join-Path $testRoot 'legacy-profile'
-    $legacyFirstWork = Join-Path $legacyProfile 'first-work'
-    $legacySecondWork = Join-Path $legacyProfile 'second-work'
-    $legacyData = Join-Path $legacyProfile 'local-data'
-    New-Item -ItemType Directory -Path $freshFirstWork, $freshSecondWork, $legacyFirstWork, $legacySecondWork -Force | Out-Null
-    $freshDb = Join-Path $freshData 'Daymark\daymark.db'
+    $oldFileProfile = Join-Path $testRoot 'old-file-profile'
+    $oldFirstWork = Join-Path $oldFileProfile 'first-work'
+    $oldSecondWork = Join-Path $oldFileProfile 'second-work'
+    $oldData = Join-Path $oldFileProfile 'local-data'
+    $oldAppDir = Join-Path $oldData 'Daymark'
+    New-Item -ItemType Directory -Path $freshFirstWork, $freshSecondWork, $oldFirstWork, $oldSecondWork, $oldAppDir -Force | Out-Null
+    $freshDb = Join-Path $freshData 'Daymark\daymark-accounts.db'
     Write-Host 'Opening the packaged app with a fresh profile.'
     Invoke-Launch $freshFirstWork $freshData $freshDb
     Assert-DatabaseFiles $freshProfile @($freshDb)
+    Invoke-Fixture 'check-empty' $freshDb
     Invoke-Fixture 'insert' $freshDb
     Invoke-Launch $freshSecondWork $freshData $freshDb
     Invoke-Fixture 'check-restart' $freshDb
     Assert-DatabaseFiles $freshProfile @($freshDb)
     Write-Host 'Fresh restart retained both tasks and created no working-directory database.'
-    $legacyDb = Join-Path $legacyFirstWork 'daymark.db'
-    $migratedDb = Join-Path $legacyData 'Daymark\daymark.db'
-    Write-Host 'Opening the packaged app with a legacy database fixture.'
-    Invoke-Fixture 'legacy' $legacyDb
-    $legacyHash = (Get-FileHash -LiteralPath $legacyDb -Algorithm SHA256).Hash
-    Invoke-Launch $legacyFirstWork $legacyData $migratedDb
-    if ((Get-FileHash -LiteralPath $legacyDb -Algorithm SHA256).Hash -ne $legacyHash) { throw 'Legacy database changed during migration.' }
-    Invoke-Fixture 'check-legacy' $migratedDb
-    Assert-DatabaseFiles $legacyProfile @($legacyDb, $migratedDb)
-    Invoke-Fixture 'insert' $migratedDb
-    # Return to the first directory too, where the legacy file is still present.
-    foreach ($workDir in @($legacySecondWork, $legacyFirstWork)) {
-        Invoke-Launch $workDir $legacyData $migratedDb
-        Invoke-Fixture 'check-legacy-restart' $migratedDb
-        if ((Get-FileHash -LiteralPath $legacyDb -Algorithm SHA256).Hash -ne $legacyHash) { throw 'Legacy database changed during restart.' }
-        Assert-DatabaseFiles $legacyProfile @($legacyDb, $migratedDb)
+    $oldAppDb = Join-Path $oldAppDir 'daymark.db'
+    $oldLaunchDb = Join-Path $oldFirstWork 'daymark.db'
+    $accountDb = Join-Path $oldAppDir 'daymark-accounts.db'
+    Write-Host 'Opening the packaged app with older databases in app data and the working directory.'
+    $oldHashes = @{}
+    foreach ($oldDb in @($oldAppDb, $oldLaunchDb)) {
+        Invoke-Fixture 'create-old' $oldDb
+        $oldHashes[$oldDb] = (Get-FileHash -LiteralPath $oldDb -Algorithm SHA256).Hash
     }
-    Write-Host 'Legacy restarts retained the migrated and added tasks, preserved the original, and created no second database.'
+    Invoke-Launch $oldFirstWork $oldData $accountDb
+    Invoke-Fixture 'check-empty' $accountDb
+    Assert-DatabaseFiles $oldFileProfile @($oldAppDb, $oldLaunchDb, $accountDb)
+    Invoke-Fixture 'insert' $accountDb
+    foreach ($workDir in @($oldSecondWork, $oldFirstWork)) {
+        Invoke-Launch $workDir $oldData $accountDb
+        Invoke-Fixture 'check-restart' $accountDb
+        foreach ($oldDb in $oldHashes.Keys) {
+            if ((Get-FileHash -LiteralPath $oldDb -Algorithm SHA256).Hash -ne $oldHashes[$oldDb]) {
+                throw "Older database changed: $oldDb"
+            }
+        }
+        Assert-DatabaseFiles $oldFileProfile @($oldAppDb, $oldLaunchDb, $accountDb)
+    }
     $passed = $true
-    Write-Host 'Packaged launcher, fresh profile, legacy migration, and restart smoke checks passed.'
+    Write-Host 'Packaged launcher, fresh profile, older database preservation, and restart smoke checks passed.'
 } finally {
     foreach ($name in $originalEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name], 'Process')

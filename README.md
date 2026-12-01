@@ -46,8 +46,7 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 
 - Sign in with GitHub to open your Daymark account's tasks. Restarting Daymark reopens the same workspace, even offline, while access-token renewal runs in the background. Sign out returns you to the home page and keeps your local tasks and queued edits for the next sign-in. If the OS credential store is unavailable, Daymark tells you that sign-in lasts only for the current run.
 - Separate task lists and outboxes per account and server origin on the same computer
-- One-time linking of tasks from older Daymark versions right after sign-in, requiring any broken legacy rows (invalid title, malformed or out-of-range due date, or missing/malformed creation date) to be fixed or deleted first
-- Add, edit and delete tasks (title, description, due date, priority)
+- Create, edit and delete tasks in your signed-in account
 - Due dates anywhere from `0001-01-01` through `9999-12-31`, the same range the Daymark API
   accepts, so a task saved here can always be synced
 - Mark tasks done / undone
@@ -58,7 +57,7 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 - Repeating tasks (daily, weekly, monthly) - finishing one queues the completion and creates one local next occurrence using the deterministic UUIDv5 ID
 - Undo for delete
 - Keyboard shortcuts for everything (press F1 in the app for the list)
-- Import and export tasks as CSV, and export a `.ics` file to put due dates on a calendar
+- Export tasks as CSV and due dates as an `.ics` calendar file
 - Light and dark theme (View > Dark Mode), and it remembers which one you picked
 - Everything is saved to a local SQLite file so it persists between runs
 
@@ -94,24 +93,16 @@ On a Mac use Cmd instead of Ctrl.
 | Ctrl+F | Search (Esc clears it) |
 | Ctrl+1 / 2 / 3 | Today / All Tasks / Completed |
 | Ctrl+Shift+D | Dark mode on / off |
-| Ctrl+I | Import CSV |
 | Ctrl+S | Export CSV |
 | Ctrl+Shift+S | Export calendar (.ics) |
 | F1 | Show this list |
 
-## Import and export
+## Exporting tasks
 
 - **Export CSV** writes every task to a file you can open in Excel or Google Sheets.
-- **Import CSV** adds tasks from a file. It needs a header row with a `title` column;
-  `description`, `due_date`, `priority`, `repeats`, `done` and `created_at` are optional.
-  Rows with a missing title or a recognizable due date outside `0001-01-01` through
-  `9999-12-31` are skipped. The status line shows the count, and **Import Details** lists
-  each skipped data row and why. Unparseable date text is imported as a blank due date.
-  Importing leaves existing tasks in place.
 - **Export Calendar** writes a `.ics` file that Google Calendar, Outlook and Apple Calendar
-  can import. Unfinished tasks with supported due dates become all-day events, and repeating
-  tasks become repeating events. The export reports how many unfinished tasks it omitted
-  because their dates were outside the supported range. The file is a one-time copy.
+  can import. Unfinished tasks with due dates become all-day events, and repeating
+  tasks become repeating events. The file is a one-time copy.
 
 ## Running from source
 
@@ -122,21 +113,16 @@ mvn -pl daymark-desktop -am -DskipTests install
 mvn -f daymark-desktop/pom.xml javafx:run
 ```
 
-Daymark stores its database at `%LOCALAPPDATA%\Daymark\daymark.db` on Windows
-(falling back to `~\AppData\Local\Daymark\daymark.db`),
-`~/Library/Application Support/Daymark/daymark.db` on macOS, and
-`$XDG_DATA_HOME/daymark/daymark.db` on Linux when that variable is an absolute path
-(otherwise `~/.local/share/daymark/daymark.db`).
+Daymark stores its account database at `%LOCALAPPDATA%\Daymark\daymark-accounts.db`
+on Windows (falling back to `~\AppData\Local\Daymark\daymark-accounts.db`),
+`~/Library/Application Support/Daymark/daymark-accounts.db` on macOS, and
+`$XDG_DATA_HOME/daymark/daymark-accounts.db` on Linux when that variable is an absolute
+path (otherwise `~/.local/share/daymark/daymark-accounts.db`).
 
-An existing database in the user data directory takes precedence, even if it has no
-tasks. To upgrade an older installation, close the old app and launch the new version
-from the working directory containing the old `daymark.db`. Daymark validates a
-SQLite snapshot before making it active and preserves the original database.
-
-If startup reports a migration error, it shows both database paths. Fix the reported
-problem and relaunch from the same directory to retry. The app-data filesystem must
-support hard links for migration so a completed snapshot can be published without
-overwriting a database already there.
+Every task belongs to a signed-in Daymark account. Daymark creates the account
+database when it is missing. Older `daymark.db` files in app data or the working
+directory are left untouched and never opened. Startup reports an error if the
+account database has an unsupported schema.
 
 ## Building application images from source
 
@@ -153,8 +139,8 @@ With JDK 21 in `JAVA_HOME`, Maven, and WiX Toolset 3 on `PATH`, run
 `./scripts/package-windows.ps1 -Type msi` from PowerShell. The installer goes into
 `target/dist/`. Use `-Type app-image` to build a self-contained launcher without WiX.
 The smoke script runs the launcher against temporary profiles and SQLite fixtures.
-It checks that fresh and migrated profiles reopen the same database and retain their
-tasks when the working directory changes, and that migration preserves the legacy source.
+It checks that profiles reopen the same account database and retain their tasks when the
+working directory changes, and that older database files stay byte-for-byte unchanged.
 
 ```powershell
 ./scripts/package-windows.ps1 -Type app-image
@@ -301,20 +287,19 @@ There are tests for every layer:
   methods return copies, and next-due-date math (including a monthly task on the 31st).
   `TaskValidationTest` covers the shared due-date range, `0001-01-01` through `9999-12-31`,
   including both boundaries, leap days and the dates just outside it.
-- **Persistence** - `SQLiteTaskRepositoryTest` runs against a real in-memory SQLite
-  database, including rows with malformed dates written straight into the table.
-  `DatabaseManagerTest` covers fresh installs, legacy migration and restart, committed WAL
-  rows, and preserving the original when migration fails.
+- **Persistence** - `SQLiteTaskRepositoryTest` runs against account-scoped SQLite.
+  `DatabaseManagerTest` covers fresh databases, required account ownership and schema refusal.
+  `DatabaseStartupTest` verifies that older files stay untouched and the account database
+  reopens from a different working directory.
 - **Service** - `TaskServiceTest` runs on `InMemoryTaskRepository` instead of SQLite,
   with the date pinned so "today" and "this Friday" always mean the same thing, including a
-  clock pinned to `9999-12-31` for completing a repeating task at the end of the supported range
-  and rows with legacy out-of-range dates. `QuickAddParserTest` covers the quick add syntax,
+  clock pinned to `9999-12-31` for completing a repeating task at the end of the supported range. `QuickAddParserTest` covers the quick add syntax,
   including words that only look like keywords and typed dates outside the range.
-- **Import / export** - `CsvTasksTest` and `IcsExporterTest` check round trips, escaping,
+- **Export** - `CsvTasksTest` and `IcsExporterTest` check column values, escaping,
   and that the calendar file follows the format's rules.
 - **UI** - `TaskWorkflowTest` uses TestFX to open the real window and click and type
   through it: adding, editing, deleting and undoing, quick add, keyboard shortcuts,
-  dark mode and import/export. It goes through every layer down to the database and
+  dark mode and export. It goes through every layer down to the database and
   controls the mouse while it runs.
 
 ## Project structure
@@ -325,14 +310,14 @@ I split the code into layers on purpose to get some practice with it:
   Tasks are immutable, changing one means making a copy with `withTitle(...)` etc.
 - `persistence` - `TaskRepository` is the interface the rest of the app uses.
   `DatabaseManager` opens the SQLite connection and runs `SQLiteSchemaMigration`.
-  `SyncingTaskRepository` scopes tasks to a signed-in account and queues operations in `SQLiteOutbox`, while `AccountWorkspaceService` manages account workspaces and one-time linking of older unowned rows.
+  `SyncingTaskRepository` scopes tasks to a signed-in account and queues operations in `SQLiteOutbox`, while `AccountWorkspaceService` opens workspaces by account and server origin.
 - `service` - `TaskService` has the validation rules (empty title, max length, due-date range etc.)
   and the mark done / undone logic, repeating tasks and undo. The UI only ever talks to
   this layer, and this layer only knows about `TaskRepository`, not SQLite.
   `QuickAddParser` turns a line of text into a task.
-- `io` - `CsvTasks` reads and writes CSV, `IcsExporter` writes the calendar file. Both only
+- `io` - `CsvTasks` writes CSV, `IcsExporter` writes the calendar file. Both only
   deal with text, so they're tested without touching the disk.
-- `ui` - `DaymarkShell` switches between `HomePage` (signed-out view) and `TaskBrowser` (signed-in task list), `LegacyLinkDialog` handles one-time linking of older unowned tasks, `AccountController` runs GitHub device sign-in, `TaskEditor` is the add/edit dialog, and `Theme` switches between light and dark. All the styling is in `daymark.css`, where each theme is just a set of color variables.
+- `ui` - `DaymarkShell` switches between `HomePage` (signed-out view) and `TaskBrowser` (signed-in task list), `AccountController` runs GitHub device sign-in, `TaskEditor` is the add/edit dialog, and `Theme` switches between light and dark. All the styling is in `daymark.css`, where each theme is just a set of color variables.
 - `app` - `DaymarkApplication` just wires everything together and starts JavaFX
 
 ## Things I want to add
