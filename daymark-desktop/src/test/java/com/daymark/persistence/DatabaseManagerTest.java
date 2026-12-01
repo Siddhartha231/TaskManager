@@ -13,6 +13,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -108,6 +109,85 @@ class DatabaseManagerTest {
             var error = assertThrows(IllegalStateException.class, () -> new DatabaseManager(data));
             assertTrue(error.getMessage().contains("Unsupported Daymark database schema version " + version + "."));
             assertArrayEquals(original, Files.readAllBytes(file));
+        }
+    }
+
+    @Test
+    void rejectsForeignSchemasMarkedVersion2WithoutChangingTheFile(@TempDir Path folder) throws Exception {
+        Path foreignWithoutAppId = Files.createDirectory(folder.resolve("foreign-no-app-id"));
+        Path file1 = foreignWithoutAppId.resolve(DatabaseManager.DATABASE_NAME);
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + file1.toUri());
+             var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE tasks (title TEXT NOT NULL)");
+            statement.execute("INSERT INTO tasks VALUES ('Foreign fixture')");
+            statement.execute("PRAGMA user_version = " + SQLiteSchemaMigration.CURRENT_VERSION);
+        }
+        byte[] original1 = Files.readAllBytes(file1);
+        var error1 = assertThrows(IllegalStateException.class, () -> new DatabaseManager(foreignWithoutAppId));
+        assertTrue(error1.getMessage().contains("application_id"), error1.getMessage());
+        assertArrayEquals(original1, Files.readAllBytes(file1));
+
+        Path foreignWithAppId = Files.createDirectory(folder.resolve("foreign-with-app-id"));
+        Path file2 = foreignWithAppId.resolve(DatabaseManager.DATABASE_NAME);
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + file2.toUri());
+             var statement = connection.createStatement()) {
+            statement.execute("CREATE TABLE tasks (title TEXT NOT NULL)");
+            statement.execute("PRAGMA application_id = " + SQLiteSchemaMigration.APPLICATION_ID);
+            statement.execute("PRAGMA user_version = " + SQLiteSchemaMigration.CURRENT_VERSION);
+        }
+        byte[] original2 = Files.readAllBytes(file2);
+        var error2 = assertThrows(IllegalStateException.class, () -> new DatabaseManager(foreignWithAppId));
+        assertTrue(error2.getMessage().contains("missing table"), error2.getMessage());
+        assertArrayEquals(original2, Files.readAllBytes(file2));
+
+        Path missingColumn = Files.createDirectory(folder.resolve("missing-column"));
+        Path file3 = missingColumn.resolve(DatabaseManager.DATABASE_NAME);
+        try (var db = new DatabaseManager(missingColumn)) {
+            assertEquals(SQLiteSchemaMigration.APPLICATION_ID,
+                    readPragmaInt(db.getConnection(), "PRAGMA application_id"));
+        }
+        try (var connection = DriverManager.getConnection("jdbc:sqlite:" + file3.toUri());
+             var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE task_rows DROP COLUMN provisional_of");
+        }
+        byte[] original3 = Files.readAllBytes(file3);
+        var error3 = assertThrows(IllegalStateException.class, () -> new DatabaseManager(missingColumn));
+        assertTrue(error3.getMessage().contains("missing expected columns"), error3.getMessage());
+        assertArrayEquals(original3, Files.readAllBytes(file3));
+    }
+
+    @Test
+    void nestedWriteSavepointRollsBackInnerFailureAndDefersAfterCommitUntilOutermostCommit() {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            var repo = repository(db);
+            List<String> events = new ArrayList<>();
+
+            db.write(() -> {
+                Task outer = repo.insert(new Task("Outer task", null, null, Priority.MEDIUM));
+                db.afterCommit(() -> events.add("outer:" + outer.title()));
+
+                assertThrows(IllegalStateException.class, () -> db.write(() -> {
+                    repo.insert(new Task("Inner failed", null, null, Priority.HIGH));
+                    db.afterCommit(() -> events.add("inner-failed"));
+                    throw new IllegalStateException("inner boom");
+                }));
+
+                // Inner failure rolled back its task and discarded its hook without affecting outer state.
+                assertEquals(List.of("Outer task"), repo.findAll().stream().map(Task::title).toList());
+                assertTrue(events.isEmpty(), "after-commit hooks must wait for outermost commit");
+                return null;
+            });
+
+            assertEquals(List.of("outer:Outer task"), events);
+            assertEquals(List.of("Outer task"), repo.findAll().stream().map(Task::title).toList());
+        }
+    }
+
+    private static int readPragmaInt(Connection connection, String pragma) throws SQLException {
+        try (var statement = connection.createStatement();
+             var rs = statement.executeQuery(pragma)) {
+            assertTrue(rs.next());
+            return rs.getInt(1);
         }
     }
 

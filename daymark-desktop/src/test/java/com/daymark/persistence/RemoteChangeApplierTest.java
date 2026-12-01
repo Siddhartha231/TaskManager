@@ -184,9 +184,13 @@ class RemoteChangeApplierTest {
             applierTwo.applyServerDeletion(aliceTask.syncId());
             assertEquals(List.of(aliceTask), repoOne.findAll());
 
-            // Account two attempting to overwrite Alice's UUID fails without touching Alice's task.
-            assertThrows(IllegalStateException.class, () -> applierTwo.applyConfirmedTask(
-                    aliceTask.withTitle("Hijacked")));
+            // Account two can hold the same UUID independently without touching Alice's task.
+            Task bobWithSharedUuid = applierTwo.applyConfirmedTask(aliceTask.withTitle("Bob copy"));
+            assertNotEquals(aliceTask.id(), bobWithSharedUuid.id());
+            assertEquals(aliceTask.syncId(), bobWithSharedUuid.syncId());
+            assertEquals(List.of(aliceTask), repoOne.findAll());
+            assertEquals(List.of(bobWithSharedUuid), repoTwo.findAll());
+            applierTwo.applyServerDeletion(bobWithSharedUuid.syncId());
             assertEquals(List.of(aliceTask), repoOne.findAll());
             assertTrue(repoTwo.findAll().isEmpty());
 

@@ -1,6 +1,8 @@
 package com.daymark.persistence;
 
 import org.sqlite.SQLiteConfig;
+import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -10,7 +12,10 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -21,7 +26,8 @@ public class DatabaseManager implements AutoCloseable {
     static final String DATABASE_NAME = "daymark.db";
 
     private final Connection connection;
-    private boolean writeTransactionActive;
+    private int transactionDepth;
+    private final List<Runnable> afterCommitHooks = new ArrayList<>();
 
     public DatabaseManager() {
         this(appDataDirectory(System.getProperty("os.name"),
@@ -74,6 +80,15 @@ public class DatabaseManager implements AutoCloseable {
                 // Reject unsupported schemas before opening the file for writes.
                 try (Connection existing = openConfiguredConnection("jdbc:sqlite:" + uri + "?mode=ro")) {
                     SQLiteSchemaMigration.checkSupported(existing);
+                } catch (SQLException roFailure) {
+                    if (!isHotJournalFailure(roFailure)) {
+                        throw roFailure;
+                    }
+                    // A hot rollback journal blocks mode=ro with SQLITE_READONLY_ROLLBACK.
+                    // Open rw without creating and verify inside BEGIN IMMEDIATE so only journal recovery runs.
+                    try (Connection recovering = openConfiguredConnection("jdbc:sqlite:" + uri + "?mode=rw")) {
+                        SQLiteSchemaMigration.checkSupportedInTransaction(recovering);
+                    }
                 }
                 // Fail if the checked file disappears before the writable open.
                 uri += "?mode=rw";
@@ -83,6 +98,11 @@ public class DatabaseManager implements AutoCloseable {
             throw new IllegalStateException("Could not open the Daymark database at " + destination
                     + ". " + e.getMessage(), e);
         }
+    }
+
+    private static boolean isHotJournalFailure(SQLException failure) {
+        return failure instanceof SQLiteException sqlite
+                && sqlite.getResultCode() == SQLiteErrorCode.SQLITE_READONLY_ROLLBACK;
     }
 
     private static Connection openDatabase(String path) throws SQLException {
@@ -111,32 +131,73 @@ public class DatabaseManager implements AutoCloseable {
      * Reports whether this manager is currently inside a {@link #write(Supplier)} transaction.
      */
     public synchronized boolean inWriteTransaction() {
-        return writeTransactionActive;
+        return transactionDepth > 0;
     }
 
     /**
-     * Runs a group of writes on the same connection. Nested calls join the outer transaction.
+     * Registers an action to run after the outermost write transaction commits.
+     * Runs immediately if no write transaction is active, and is discarded if its
+     * enclosing savepoint or outermost transaction rolls back.
+     */
+    public synchronized void afterCommit(Runnable action) {
+        Objects.requireNonNull(action, "action");
+        if (transactionDepth == 0) {
+            action.run();
+        } else {
+            afterCommitHooks.add(action);
+        }
+    }
+
+    /**
+     * Runs a group of writes on the same connection. Nested calls run inside a SQLite savepoint
+     * so an inner failure rolls back cleanly without leaking partial writes into the outer transaction.
      */
     public synchronized <T> T write(Supplier<T> work) {
-        if (writeTransactionActive) {
-            return work.get();
-        }
-        try (Statement stmt = connection.createStatement()) {
-            stmt.execute("BEGIN IMMEDIATE");
-        } catch (SQLException e) {
-            throw new IllegalStateException("Could not begin database transaction", e);
+        if (transactionDepth > 0) {
+            String savepoint = "sp_" + transactionDepth;
+            executeStatement("SAVEPOINT " + savepoint, "Could not start database savepoint");
+            int hooksBefore = afterCommitHooks.size();
+            transactionDepth++;
+            try {
+                T result = work.get();
+                executeStatement("RELEASE SAVEPOINT " + savepoint, "Could not release database savepoint");
+                return result;
+            } catch (RuntimeException | Error failure) {
+                while (afterCommitHooks.size() > hooksBefore) {
+                    afterCommitHooks.removeLast();
+                }
+                rollbackToSavepoint(savepoint, failure);
+                throw failure;
+            } finally {
+                transactionDepth--;
+            }
         }
 
-        writeTransactionActive = true;
+        executeStatement("BEGIN IMMEDIATE", "Could not begin database transaction");
+        transactionDepth = 1;
+        List<Runnable> hooksToRun = List.of();
         try {
             T result = work.get();
             commitTransaction();
+            hooksToRun = List.copyOf(afterCommitHooks);
             return result;
         } catch (RuntimeException | Error failure) {
             rollback(failure);
             throw failure;
         } finally {
-            writeTransactionActive = false;
+            afterCommitHooks.clear();
+            transactionDepth = 0;
+            for (Runnable hook : hooksToRun) {
+                hook.run();
+            }
+        }
+    }
+
+    private void executeStatement(String sql, String errorMessage) {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute(sql);
+        } catch (SQLException e) {
+            throw new IllegalStateException(errorMessage, e);
         }
     }
 
@@ -145,6 +206,21 @@ public class DatabaseManager implements AutoCloseable {
             stmt.execute("COMMIT");
         } catch (SQLException failure) {
             throw new IllegalStateException("Could not commit database transaction", failure);
+        }
+    }
+
+    private void rollbackToSavepoint(String savepoint, Throwable failure) {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("ROLLBACK TO SAVEPOINT " + savepoint);
+            stmt.execute("RELEASE SAVEPOINT " + savepoint);
+        } catch (SQLException rollbackFailure) {
+            String message = rollbackFailure.getMessage();
+            if (message != null && (message.toLowerCase(Locale.ROOT).contains("no transaction is active")
+                    || message.toLowerCase(Locale.ROOT).contains("no such savepoint"))) {
+                return;
+            }
+            failure.addSuppressed(rollbackFailure);
+            closeAfterFailure(failure);
         }
     }
 

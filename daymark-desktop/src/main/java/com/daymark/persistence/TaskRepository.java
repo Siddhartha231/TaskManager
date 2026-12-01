@@ -3,6 +3,7 @@ package com.daymark.persistence;
 import com.daymark.domain.Task;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -30,6 +31,14 @@ public interface TaskRepository {
     void delete(int id);
 
     <T> T inTransaction(Function<TaskRepository, T> action);
+
+    /**
+     * Registers an action to run after the outermost transaction commits (or immediately if no
+     * transaction is active or the repository executes hooks immediately).
+     */
+    default void afterCommit(Runnable action) {
+        Objects.requireNonNull(action, "action").run();
+    }
 
     /**
      * Inserts a local provisional next occurrence for a completed repeating parent without

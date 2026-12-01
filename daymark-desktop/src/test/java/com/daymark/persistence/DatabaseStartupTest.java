@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Exercises the public startup path in a fresh JVM, with its own home and working directory. */
 public class DatabaseStartupTest {
     private static final String CHILD_MODE = "database-startup-child";
+    private static final String CRASH_CHILD_MODE = "database-startup-crash-child";
     private static final String SAVED_TASK = "Account task";
 
     @Test
@@ -73,9 +74,62 @@ public class DatabaseStartupTest {
         assertEquals(List.of(database), databaseFiles(temp));
     }
 
+    @Test
+    void recoversHotRollbackJournalAfterMidTransactionCrash(@TempDir Path temp) throws Exception {
+        Path home = Files.createDirectory(temp.resolve("home"));
+        Path crashWork = Files.createDirectory(temp.resolve("crash-work"));
+        Path reopenWork = Files.createDirectory(temp.resolve("reopen-work"));
+        Path selectedData = Files.createDirectory(temp.resolve("selected-data"));
+        Path appData = dataDirectory(home, selectedData);
+        Path database = appData.resolve("daymark.db");
+        Path journal = appData.resolve("daymark.db-journal");
+
+        runChild(crashWork, home, selectedData, "LOCALAPPDATA", CRASH_CHILD_MODE, 42);
+        assertTrue(Files.isRegularFile(database), "database file should exist after crash");
+        assertTrue(Files.isRegularFile(journal), "hot rollback journal should remain after Runtime.halt");
+
+        assertSuccessfulStartup(reopenWork, home, selectedData, "LOCALAPPDATA", "Committed before crash");
+        assertFalse(Files.exists(journal), "reopening must recover and remove the hot rollback journal");
+
+        try (var db = new DatabaseManager(database.toUri() + "?mode=rw");
+             var stmt = db.getConnection().createStatement()) {
+            long account = new AccountWorkspaceService(db).openAccount(
+                    "https://daymark.example", new UUID(0, 99), "crash-user");
+            List<Task> tasks = new SyncingTaskRepository(db, account).findAll();
+            assertEquals(1, tasks.size());
+            assertEquals("Committed before crash", tasks.getFirst().title());
+
+            try (var outbox = stmt.executeQuery("SELECT task_uuid, method FROM sync_outbox")) {
+                assertTrue(outbox.next());
+                assertEquals(tasks.getFirst().syncId().toString(), outbox.getString(1));
+                assertEquals("POST", outbox.getString(2));
+                assertFalse(outbox.next(), "uncommitted outbox row must not survive crash");
+            }
+        }
+    }
+
     /** Child entry point: this deliberately invokes the real no-argument constructor. */
     public static void main(String[] args) throws Exception {
-        if (args.length != 1 || !CHILD_MODE.equals(args[0])) {
+        if (args.length != 1) {
+            throw new IllegalArgumentException("Expected child mode");
+        }
+        if (CRASH_CHILD_MODE.equals(args[0])) {
+            DatabaseManager database = new DatabaseManager();
+            long account = new AccountWorkspaceService(database).openAccount(
+                    "https://daymark.example", new UUID(0, 99), "crash-user");
+            SyncingTaskRepository repo = new SyncingTaskRepository(database, account);
+            repo.insert(new Task("Committed before crash", null, null, Priority.MEDIUM));
+            try (Statement statement = database.getConnection().createStatement()) {
+                statement.execute("PRAGMA cache_size = 1");
+            }
+            database.write(() -> {
+                repo.insert(new Task("Uncommitted crash write", "x".repeat(16_000), null, Priority.HIGH));
+                Runtime.getRuntime().halt(42);
+                return null;
+            });
+            return;
+        }
+        if (!CHILD_MODE.equals(args[0])) {
             throw new IllegalArgumentException("Expected child mode");
         }
         try (DatabaseManager database = new DatabaseManager();
@@ -83,6 +137,11 @@ public class DatabaseStartupTest {
             try (var version = statement.executeQuery("PRAGMA user_version")) {
                 if (!version.next() || version.getInt(1) != SQLiteSchemaMigration.CURRENT_VERSION) {
                     throw new IllegalStateException("Startup did not open the current schema");
+                }
+            }
+            try (var appId = statement.executeQuery("PRAGMA application_id")) {
+                if (!appId.next() || appId.getInt(1) != SQLiteSchemaMigration.APPLICATION_ID) {
+                    throw new IllegalStateException("Startup did not verify the Daymark application_id");
                 }
             }
             try (var rows = statement.executeQuery("SELECT title FROM task_rows")) {
@@ -104,9 +163,14 @@ public class DatabaseStartupTest {
 
     private static String runChild(Path workingDirectory, Path home, Path dataRoot, String localAppDataKey,
                                    int expectedExitCode) throws Exception {
+        return runChild(workingDirectory, home, dataRoot, localAppDataKey, CHILD_MODE, expectedExitCode);
+    }
+
+    private static String runChild(Path workingDirectory, Path home, Path dataRoot, String localAppDataKey,
+                                   String mode, int expectedExitCode) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", isWindows() ? "java.exe" : "java").toString();
         ProcessBuilder builder = new ProcessBuilder(java, "-Duser.home=" + home,
-                "-cp", absoluteClassPath(), DatabaseStartupTest.class.getName(), CHILD_MODE);
+                "-cp", absoluteClassPath(), DatabaseStartupTest.class.getName(), mode);
         builder.directory(workingDirectory.toFile());
         builder.environment().remove("JAVA_TOOL_OPTIONS");
         builder.environment().remove("JDK_JAVA_OPTIONS");

@@ -4,17 +4,46 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /** Creates the account database schema and checks its version on subsequent opens. */
 final class SQLiteSchemaMigration {
     static final int CURRENT_VERSION = 2;
+    static final int APPLICATION_ID = 0x4441594D;
+
+    private static final Map<String, Set<String>> EXPECTED_SCHEMA = Map.of(
+            "sync_accounts", Set.of("id", "api_origin", "account_uuid", "github_login", "pull_cursor"),
+            "task_rows", Set.of("id", "title", "description", "due_date", "priority", "done",
+                    "created_at", "recurrence", "sync_id", "sync_account_id", "hidden", "provisional_of"),
+            "sync_confirmed_tasks", Set.of("sync_account_id", "task_uuid", "version", "updated_at",
+                    "deleted_at", "task_json"),
+            "sync_outbox", Set.of("sequence", "sync_account_id", "operation_uuid", "task_uuid",
+                    "method", "request_path", "body", "format_version"),
+            "sync_outbox_delivery", Set.of("sequence", "state", "error_code"),
+            "desktop_session", Set.of("id", "sync_account_id")
+    );
 
     private SQLiteSchemaMigration() {}
 
     static void checkSupported(Connection connection) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             checkedVersion(statement);
+        }
+    }
+
+    static void checkSupportedInTransaction(Connection connection) throws SQLException {
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("BEGIN IMMEDIATE");
+            try {
+                checkedVersion(statement);
+                statement.execute("ROLLBACK");
+            } catch (SQLException | RuntimeException failure) {
+                rollbackQuietly(statement, failure);
+                throw failure;
+            }
         }
     }
 
@@ -39,32 +68,74 @@ final class SQLiteSchemaMigration {
                 createTasks(statement);
                 createSyncTables(statement);
                 createDesktopSession(statement);
+                statement.execute("PRAGMA application_id = " + APPLICATION_ID);
                 statement.execute("PRAGMA user_version = " + CURRENT_VERSION);
                 statement.execute("COMMIT");
             } catch (SQLException | RuntimeException failure) {
-                try {
-                    statement.execute("ROLLBACK");
-                } catch (SQLException rollbackFailure) {
-                    String message = rollbackFailure.getMessage();
-                    if (message == null || !message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
-                        failure.addSuppressed(rollbackFailure);
-                    }
-                }
+                rollbackQuietly(statement, failure);
                 throw failure;
             }
         }
     }
 
-    private static int checkedVersion(Statement statement) throws SQLException {
-        int version;
-        try (ResultSet result = statement.executeQuery("PRAGMA user_version")) {
-            version = result.next() ? result.getInt(1) : 0;
+    private static void rollbackQuietly(Statement statement, Throwable failure) {
+        try {
+            statement.execute("ROLLBACK");
+        } catch (SQLException rollbackFailure) {
+            String message = rollbackFailure.getMessage();
+            if (message == null || !message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+                failure.addSuppressed(rollbackFailure);
+            }
         }
-        if (version != CURRENT_VERSION && (version != 0 || hasSchema(statement))) {
+    }
+
+    private static int checkedVersion(Statement statement) throws SQLException {
+        int version = readPragmaInt(statement, "PRAGMA user_version");
+        int applicationId = readPragmaInt(statement, "PRAGMA application_id");
+        if (version == 0 && !hasSchema(statement) && applicationId == 0) {
+            return 0;
+        }
+        if (version != CURRENT_VERSION) {
             throw new SQLException("Unsupported Daymark database schema version " + version
                     + ". This application requires schema version " + CURRENT_VERSION + ".");
         }
+        if (applicationId != APPLICATION_ID) {
+            throw new SQLException("Unsupported Daymark database schema version " + version
+                    + ": unrecognized application_id " + applicationId + ".");
+        }
+        verifyExpectedTablesAndColumns(statement);
         return version;
+    }
+
+    private static int readPragmaInt(Statement statement, String pragma) throws SQLException {
+        try (ResultSet result = statement.executeQuery(pragma)) {
+            return result.next() ? result.getInt(1) : 0;
+        }
+    }
+
+    private static void verifyExpectedTablesAndColumns(Statement statement) throws SQLException {
+        Set<String> tables = new HashSet<>();
+        try (ResultSet result = statement.executeQuery("SELECT name FROM sqlite_schema WHERE type = 'table'")) {
+            while (result.next()) {
+                tables.add(result.getString(1));
+            }
+        }
+        for (Map.Entry<String, Set<String>> expected : EXPECTED_SCHEMA.entrySet()) {
+            String table = expected.getKey();
+            if (!tables.contains(table)) {
+                throw new SQLException("Unsupported Daymark database schema: missing table " + table + ".");
+            }
+            Set<String> columns = new HashSet<>();
+            try (ResultSet info = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
+                while (info.next()) {
+                    columns.add(info.getString("name"));
+                }
+            }
+            if (!columns.containsAll(expected.getValue())) {
+                throw new SQLException("Unsupported Daymark database schema: missing expected columns in "
+                        + table + ".");
+            }
+        }
     }
 
     private static boolean hasSchema(Statement statement) throws SQLException {
@@ -93,7 +164,7 @@ final class SQLiteSchemaMigration {
                     done INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     recurrence TEXT NOT NULL DEFAULT 'NONE',
-                    sync_id TEXT NOT NULL UNIQUE,
+                    sync_id TEXT NOT NULL,
                     sync_account_id INTEGER NOT NULL REFERENCES sync_accounts(id),
                     hidden INTEGER NOT NULL DEFAULT 0,
                     provisional_of TEXT,
