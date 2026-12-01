@@ -26,7 +26,7 @@ A server delete leaves a tombstone with the task UUID, deletion time, and change
 
 Each account has an append-only change log and a transactionally updated counter. All writers for that account hold the same counter-row lock through commit. The task mutation, change event, and operation receipt commit together. A higher change number can become visible only after lower committed changes are visible. An event carries the resulting state or tombstone for every task affected by the operation.
 
-A first-time client replays from zero. Each pull returns a page of changes in increasing order after the client's saved cursor. The client applies the page and saves its last processed position in one local transaction. Applying a page twice is safe because each task's version prevents older data from replacing newer state. An empty page keeps the cursor where it is. A push acknowledgment never advances the pull cursor, since it can arrive before earlier changes have been pulled. V1 retains change events, tombstones, and operation receipts.
+A first-time client replays from zero. Each pull returns a page of changes in increasing order after the client's saved cursor. The client applies the page and saves its last processed position in one local transaction. Applying a page twice is safe because each task's version prevents older data from replacing newer state. The first empty page supplies an account-bound zero cursor. Subsequent empty pages return the cursor they received. A push acknowledgment never advances the pull cursor, since it can arrive before earlier changes have been pulled. V1 retains change events, tombstones, and operation receipts.
 
 A timestamp query with a UUID tie-breaker needs less storage, but a write with an earlier timestamp can commit after a client has already moved past it. The ordered log avoids that gap at the cost of log storage and serializing writes within one account.
 
@@ -121,14 +121,13 @@ no queued `POST` (the server creates it in the same event as the parent `PUT`).
 Inserting a provisional successor requires the parent task to exist and be marked
 done in that account and the successor UUID to equal
 `SuccessorIds.forParent(parent.syncId())`. While `provisional_of` is set,
-`due_date` and `created_at` are local estimates (computed from the local UTC date
-at completion); the confirmed server copy replaces them unless a pending `PUT`
-from the user overrides, and `provisional_of` is cleared when the server copy is
-applied. If a row with that UUID already exists in the account (including hidden
-rows), nothing is inserted so undone/done toggles produce at most one successor. Later edits or deletes of
-that local next occurrence preserve `provisional_of` and queue normal `PUT` or
-`DELETE`, and undoing a delete of that next occurrence creates a fresh UUID
-with `provisional_of = NULL` and queues a `POST`.
+`due_date` and `created_at` are local estimates computed in UTC at completion.
+Confirmation adopts the server creation time, retains any queued replacement
+of the due date, and clears `provisional_of`. A row with that UUID in the account
+(including a hidden row) or a confirmed tombstone for that UUID prevents another
+provisional insert. Local edits and deletes before confirmation preserve
+`provisional_of` and queue a `PUT` or `DELETE`. Undoing a delete creates a fresh
+UUID with `provisional_of = NULL` and queues a `POST`.
 
 ### Desktop outbound delivery
 
@@ -143,9 +142,10 @@ characters), successful `POST` and `PUT` receipts are bounded by
 `6 * requestBodyBytes` plus a 4 KiB allowance for server-added fields, floored at
 64 KiB and capped at `SyncLimits.MAX_RECEIPT_BYTES` (derived from the 2 MiB
 `SyncLimits.MAX_REQUEST_BYTES` ceiling). Each successful receipt removes the acknowledged
-envelope and records the confirmed task or tombstone in one transaction. A
-newer confirmed version or a remaining operation for that task protects the
-local view from an older receipt. Push never advances the pull cursor.
+envelope and records the confirmed task or tombstone if its version is newer.
+In the same transaction, the projector rebuilds the task from the newest stored
+snapshot and any remaining outbound operations. Push never advances the pull
+cursor.
 
 A success response with unparseable JSON, a missing version, or a mismatched
 task UUID is a transport failure. The envelope stays pending and retries with
@@ -165,6 +165,32 @@ and UUID when available, HTTP method, delivery state, and error code. The dialog
 is read-only. **Account → Sync Now** resumes pending work during local transport
 backoff. Server retry windows still apply.
 
-The sync label reports outbound delivery. Pull processing and changes from other
-devices follow in Lesson 15, including server confirmation of provisional
-successors that have no receipt of their own.
+### Desktop inbound pages and task projection
+
+The desktop decodes and validates the entire change page before opening a write
+transaction. Events arrive in strictly increasing version order. The parent and
+successor of a recurring completion travel together at the same version. Pull
+and acknowledgment receipts use the same snapshot decoder, which accepts
+historical server dates. The new-write date range still applies to desktop edits.
+
+Inside one SQLite write, the desktop checks the account and session fence and
+compares the stored pull cursor with the cursor sent in the request. A response
+for an obsolete session or cursor is discarded. The transaction records only
+newer task snapshots, rebuilds the affected rows, and saves the returned cursor.
+The cursor advances even when outbound receipts already confirmed every task in
+the page. A failure rolls back the whole page and leaves earlier committed pages
+durable. Workspace change notifications run after commit.
+
+The projector starts with the newest confirmed snapshot for each account and
+task UUID. It replays retained outbox envelopes in sequence order, including
+pending, failed, and blocked writes. A local-only `POST` supplies creation
+history. A `PUT` replaces all six editable fields while preserving the base
+creation time. A `DELETE` hides the row. Existing rows keep their integer IDs.
+Confirming a provisional successor clears its provisional marker and retains
+its queued edits or deletion. Projection writes directly to task storage and
+creates no outbox entries.
+
+A confirmed tombstone takes precedence over every queued operation and remains
+stored even when there is no local row. It hides any existing row and prevents
+later upserts or local recurrence from restoring the UUID. Retained envelopes
+stay in the outbox for delivery or inspection according to their delivery state.

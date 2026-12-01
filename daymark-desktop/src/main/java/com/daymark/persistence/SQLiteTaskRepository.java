@@ -43,6 +43,12 @@ public abstract class SQLiteTaskRepository implements TaskRepository {
     }
 
     protected Task insertRow(Task task, UUID provisionalOf) {
+        if (ConfirmedTaskProjector.hasTombstone(conn, accountId, task.syncId())) {
+            if (provisionalOf != null) {
+                return null;
+            }
+            throw new IllegalStateException("A deleted task UUID cannot be reused.");
+        }
         Task clean = validateEditableFields(task);
         TaskValidation.checkCreatedAt(clean.createdAt());
         String sql = """
@@ -266,7 +272,7 @@ public abstract class SQLiteTaskRepository implements TaskRepository {
         return new IllegalStateException("Could not complete the Daymark database operation.", cause);
     }
 
-    private Task rowToTask(ResultSet rs) throws SQLException {
+    static Task rowToTask(ResultSet rs) throws SQLException {
         String due = rs.getString("due_date");
         return new Task(
                 rs.getInt("id"),

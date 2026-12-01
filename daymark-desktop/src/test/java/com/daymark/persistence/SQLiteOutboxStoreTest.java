@@ -8,42 +8,94 @@ import com.daymark.sync.OutboxDeliveryClient.AckTombstone;
 import com.daymark.sync.OutboxDeliveryClient.Request;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.file.Path;
 import java.sql.ResultSet;
 import java.sql.Statement;
-import java.time.LocalDateTime;
+import java.time.LocalDate;
 import java.util.UUID;
 
+import static com.daymark.persistence.SyncStorageFixtures.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class SQLiteOutboxStoreTest {
     @TempDir Path temp;
-    private static final String TIME = "2026-12-01T00:00:00Z";
 
     @Test
-    void acknowledgementsPreserveNewerEditsAndCursorAndCompareVersionsNumerically() throws Exception {
-        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+    void acknowledgementsPreserveNewerEditsAndLeaveTheCursorAlone() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(temp.resolve("ack.db").toString())) {
             initialize(db);
-            Task original = task(UUID.randomUUID(), "Local edit");
-            new RemoteChangeApplier(db, 1).applyConfirmedTask(original);
-            enqueue(db, original, "POST");
-            enqueue(db, original, "PUT");
+            var repo = new SyncingTaskRepository(db, 1);
+            Task original = repo.insert(task(UUID.randomUUID(), "Local create"));
+            repo.update(original.withTitle("Local edit"));
             SQLiteOutboxStore store = new SQLiteOutboxStore(db);
             Request first = store.peek(1);
-            assertFalse(store.acknowledge(first, new AckLiveTask(task(original.syncId(), "Old"), 2, TIME, "{}")));
+            assertFalse(store.acknowledge(first, new AckLiveTask(live(original.withTitle("Old"), 2))));
             assertEquals("Local edit", scalar(db, "SELECT title FROM task_rows"));
             assertEquals("2", scalar(db, "SELECT version FROM sync_confirmed_tasks"));
             assertEquals(1, store.counts(1).pending());
-            execute(db, "UPDATE sync_confirmed_tasks SET version = 10");
-            assertFalse(store.acknowledge(store.peek(1), new AckLiveTask(task(original.syncId(), "Stale"), 5, TIME, "{}")));
-            assertEquals("10", scalar(db, "SELECT version FROM sync_confirmed_tasks"));
-            assertEquals("Local edit", scalar(db, "SELECT title FROM task_rows"));
-            enqueue(db, original, "DELETE");
-            assertTrue(store.acknowledge(store.peek(1), new AckTombstone(original.syncId(), 11, TIME, TIME, "{}")));
+            assertEquals("cursor-existing", scalar(db, "SELECT pull_cursor FROM sync_accounts WHERE id = 1"));
+            assertTrue(store.acknowledge(store.peek(1), new AckLiveTask(live(original.withTitle("Server edit"), 5))));
+            assertEquals("Server edit", repo.findById(original.id()).title());
+            assertEquals("cursor-existing", scalar(db, "SELECT pull_cursor FROM sync_accounts WHERE id = 1"));
+            repo.delete(original.id());
+            assertFalse(store.acknowledge(store.peek(1), new AckTombstone(tombstone(original.syncId(), 11))));
             assertEquals("1", scalar(db, "SELECT hidden FROM task_rows"));
-            assertEquals("cursor-existing", scalar(db, "SELECT pull_cursor FROM sync_accounts"));
+            assertEquals("cursor-existing", scalar(db, "SELECT pull_cursor FROM sync_accounts WHERE id = 1"));
             assertNull(store.peek(1));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void oldAckAndNewPullConvergeInBothArrivalOrders(boolean pullFirst, boolean retainEdit) throws Exception {
+        try (DatabaseManager db = new DatabaseManager(temp.resolve("arrival-order.db").toString())) {
+            initialize(db);
+            var repo = new SyncingTaskRepository(db, 1);
+            var outbox = new SQLiteOutboxStore(db);
+            var pages = new SQLiteChangePageStore(db, () -> {});
+            Task created = repo.insert(task(UUID.randomUUID(), "Offline create"));
+            Task edited = created.withTitle("Offline edit").withDescription("retained details")
+                    .withDueDate(LocalDate.of(2026, 12, 30)).withPriority(Priority.HIGH)
+                    .withDone(true).withRecurrence(Recurrence.DAILY);
+            if (retainEdit) {
+                repo.update(edited);
+            }
+            Request sent = outbox.peek(1);
+            Task receipt = new Task(0, "Version five", null, null, Priority.MEDIUM, false,
+                    created.createdAt().minusDays(1), Recurrence.NONE, created.syncId());
+            Task pulled = receipt.withTitle("Version ten");
+            var ack = new AckLiveTask(live(receipt, 5));
+            var page = page("cursor-ten", event(live(pulled, 10)));
+
+            if (pullFirst) {
+                assertEquals(SQLiteChangePageStore.ApplyResult.APPLIED,
+                        pages.applyPage(1, () -> true, "cursor-existing", page));
+                assertEquals(retainEdit ? edited.title() : created.title(), repo.findById(created.id()).title());
+                outbox.acknowledge(sent, ack);
+                assertEquals("cursor-ten", pages.readCursor(1));
+            } else {
+                outbox.acknowledge(sent, ack);
+                assertEquals("cursor-existing", pages.readCursor(1));
+                assertEquals(SQLiteChangePageStore.ApplyResult.APPLIED,
+                        pages.applyPage(1, () -> true, "cursor-existing", page));
+            }
+            assertFalse(outbox.acknowledge(sent, ack));
+            assertEquals("10", scalar(db, "SELECT version FROM sync_confirmed_tasks"));
+            assertEquals(retainEdit ? 1 : 0, outbox.counts(1).pending());
+            Task visible = repo.findById(created.id());
+            assertEquals(receipt.createdAt(), visible.createdAt());
+            assertEquals(retainEdit ? edited.title() : pulled.title(), visible.title());
+            if (retainEdit) {
+                assertEquals("PUT", outbox.peek(1).method());
+                assertEquals(edited.description(), visible.description());
+                assertEquals(edited.dueDate(), visible.dueDate());
+                assertEquals(edited.priority(), visible.priority());
+                assertEquals(edited.done(), visible.done());
+                assertEquals(edited.recurrence(), visible.recurrence());
+            }
         }
     }
 
@@ -79,20 +131,17 @@ class SQLiteOutboxStoreTest {
             initialize(db); enqueue(db, task, "POST");
             execute(db, "CREATE TRIGGER fail_confirm BEFORE INSERT ON sync_confirmed_tasks BEGIN SELECT RAISE(ABORT, 'injected'); END");
             SQLiteOutboxStore store = new SQLiteOutboxStore(db);
-            assertThrows(IllegalStateException.class, () -> store.acknowledge(store.peek(1), new AckLiveTask(task, 1, TIME, "{}")));
+            assertThrows(IllegalStateException.class,
+                    () -> store.acknowledge(store.peek(1), new AckLiveTask(live(task, 1))));
         }
-        try (DatabaseManager db = new DatabaseManager(path.toString())) {
+        try (DatabaseManager db = new DatabaseManager(path.toUri() + "?mode=rw")) {
             SQLiteOutboxStore store = new SQLiteOutboxStore(db);
             assertEquals(1, store.counts(1).pending());
             assertEquals("0", scalar(db, "SELECT COUNT(*) FROM sync_confirmed_tasks"));
-            assertEquals("cursor-existing", scalar(db, "SELECT pull_cursor FROM sync_accounts"));
+            assertEquals("cursor-existing", scalar(db, "SELECT pull_cursor FROM sync_accounts WHERE id = 1"));
         }
     }
 
-    private static Task task(UUID id, String title) {
-        return new Task(0, title, null, null, Priority.MEDIUM, false,
-                LocalDateTime.of(2026, 1, 1, 0, 0), Recurrence.NONE, id);
-    }
     private static void initialize(DatabaseManager db) throws Exception {
         execute(db, "INSERT INTO sync_accounts(id, api_origin, account_uuid, pull_cursor) VALUES "
                 + "(1, 'https://example.test', '00000000-0000-0000-0000-000000000001', 'cursor-existing'), "

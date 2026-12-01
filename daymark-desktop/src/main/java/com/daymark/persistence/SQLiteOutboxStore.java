@@ -4,6 +4,7 @@ import com.daymark.sync.OutboxDeliveryClient.Request;
 import com.daymark.sync.OutboxDeliveryClient.DeliveryResult;
 import com.daymark.sync.OutboxDeliveryClient.AckLiveTask;
 import com.daymark.sync.OutboxDeliveryClient.AckTombstone;
+import com.daymark.sync.ServerTaskSnapshot;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -21,10 +22,12 @@ public final class SQLiteOutboxStore {
 
     private final DatabaseManager db;
     private final Connection conn;
+    private final ConfirmedTaskProjector projector;
 
     public SQLiteOutboxStore(DatabaseManager db) {
         this.db = Objects.requireNonNull(db);
         this.conn = db.getConnection();
+        this.projector = new ConfirmedTaskProjector(db);
     }
 
     public Request peek(long accountId) {
@@ -83,53 +86,32 @@ public final class SQLiteOutboxStore {
         }
     }
 
+    /** Removes the matching pending operation and returns whether the visible workspace changed. */
     public boolean acknowledge(Request request, DeliveryResult ack) {
         Objects.requireNonNull(request);
         Objects.requireNonNull(ack);
-        UUID taskUuid;
-        long version;
-        String updatedAt, deletedAt, taskJson;
-        if (ack instanceof AckLiveTask live) {
-            taskUuid = live.task().syncId(); version = live.version(); updatedAt = live.updatedAt();
-            deletedAt = null; taskJson = live.taskJson();
-        } else if (ack instanceof AckTombstone tombstone) {
-            taskUuid = tombstone.taskUuid(); version = tombstone.version(); updatedAt = tombstone.updatedAt();
-            deletedAt = tombstone.deletedAt(); taskJson = tombstone.taskJson();
-        } else throw new IllegalArgumentException("Expected an acknowledgement");
-        if ((ack instanceof AckTombstone) != request.method().equals("DELETE"))
+        ServerTaskSnapshot snapshot = switch (ack) {
+            case AckLiveTask live -> live.snapshot();
+            case AckTombstone tombstone -> tombstone.snapshot();
+            default -> throw new IllegalArgumentException("Expected an acknowledgement");
+        };
+        UUID taskUuid = snapshot.taskUuid();
+        if (snapshot.isTombstone() != request.method().equals("DELETE"))
             throw new IllegalArgumentException("Acknowledgement method mismatch");
         if (!request.taskUuid().equals(taskUuid)) throw new IllegalArgumentException("Acknowledgement task mismatch");
         return db.write(() -> {
             try {
                 String delete = "DELETE FROM sync_outbox WHERE sequence = ? AND sync_account_id = ? "
-                        + "AND operation_uuid = ? AND task_uuid = ? AND EXISTS "
+                        + "AND operation_uuid = ? AND task_uuid = ? AND method = ? AND EXISTS "
                         + "(SELECT 1 FROM sync_outbox_delivery WHERE sequence = sync_outbox.sequence AND state = 'pending')";
                 try (PreparedStatement ps = conn.prepareStatement(delete)) {
                     ps.setLong(1, request.sequence()); ps.setLong(2, request.accountId());
                     ps.setString(3, request.operationUuid().toString()); ps.setString(4, taskUuid.toString());
+                    ps.setString(5, request.method());
                     if (ps.executeUpdate() == 0) return false;
                 }
-                String upsert = "INSERT INTO sync_confirmed_tasks(sync_account_id, task_uuid, version, updated_at, deleted_at, task_json) "
-                        + "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(sync_account_id, task_uuid) DO UPDATE SET "
-                        + "version = excluded.version, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at, "
-                        + "task_json = excluded.task_json WHERE CAST(excluded.version AS INTEGER) > CAST(sync_confirmed_tasks.version AS INTEGER)";
-                try (PreparedStatement ps = conn.prepareStatement(upsert)) {
-                    ps.setLong(1, request.accountId()); ps.setString(2, taskUuid.toString()); ps.setLong(3, version);
-                    ps.setString(4, updatedAt); ps.setString(5, deletedAt); ps.setString(6, taskJson); ps.executeUpdate();
-                }
-                String check = "SELECT version, EXISTS(SELECT 1 FROM sync_outbox WHERE sync_account_id = ? AND task_uuid = ?) "
-                        + "FROM sync_confirmed_tasks WHERE sync_account_id = ? AND task_uuid = ?";
-                try (PreparedStatement ps = conn.prepareStatement(check)) {
-                    ps.setLong(1, request.accountId()); ps.setString(2, taskUuid.toString());
-                    ps.setLong(3, request.accountId()); ps.setString(4, taskUuid.toString());
-                    try (ResultSet rs = ps.executeQuery()) {
-                        if (!rs.next() || rs.getLong(1) > version || rs.getBoolean(2)) return false;
-                    }
-                }
-                RemoteChangeApplier applier = new RemoteChangeApplier(db, request.accountId());
-                if (ack instanceof AckLiveTask live) applier.applyConfirmedTask(live.task());
-                else applier.applyServerDeletion(taskUuid);
-                return true;
+                projector.recordSnapshot(request.accountId(), snapshot);
+                return projector.project(request.accountId(), taskUuid);
             } catch (SQLException e) { throw SQLiteTaskRepository.storageFailure(e); }
         });
     }

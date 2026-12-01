@@ -4,9 +4,11 @@ import com.daymark.domain.SyncLimits;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 import tools.jackson.core.JacksonException;
+import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -79,6 +81,20 @@ public record OutboxOperation(UUID operationUuid, UUID taskUuid, String method,
         }
         return new OutboxOperation(UUID.randomUUID(), taskUuid, normalizedMethod, path,
                 body, CURRENT_FORMAT_VERSION);
+    }
+
+    /** Overlays a stored POST or PUT on the current projected task. DELETE carries no task fields. */
+    public static Task projectWrite(String method, UUID taskUuid, int formatVersion, byte[] body, Task base) {
+        if (formatVersion != CURRENT_FORMAT_VERSION || !(method.equals("POST") || method.equals("PUT"))) {
+            throw new IllegalStateException("Unsupported outbox write");
+        }
+        if (base == null && method.equals("PUT")) {
+            throw new IllegalStateException("Outbox update has no task to project");
+        }
+        JsonNode node = ServerTaskSnapshot.JSON.readTree(body);
+        LocalDateTime createdAt = base == null
+                ? LocalDateTime.parse(ServerTaskSnapshot.requiredString(node, "created_at")) : base.createdAt();
+        return ServerTaskSnapshot.readLiveTask(node, taskUuid, createdAt);
     }
 
     private static String encode(Map<String, Object> values) {
