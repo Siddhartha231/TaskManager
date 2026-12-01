@@ -12,12 +12,13 @@ import java.sql.SQLException;
 public final class SQLiteOutbox {
     private SQLiteOutbox() { }
 
-    static OutboxOperation enqueue(Connection connection, long syncAccountId,
+    static OutboxOperation enqueue(DatabaseManager db, long syncAccountId,
                                    String method, Task task) throws SQLException {
-        OutboxOperation operation = OutboxOperation.fromTask(method, task);
-        if (connection.getAutoCommit()) {
+        if (!db.inWriteTransaction()) {
             throw new SQLException("Outbox entries must be enqueued inside the local write transaction");
         }
+        Connection connection = db.getConnection();
+        OutboxOperation operation = OutboxOperation.fromTask(method, task);
         String insert = "INSERT INTO sync_outbox "
                 + "(sync_account_id, operation_uuid, task_uuid, method, request_path, body, format_version) "
                 + "VALUES (?, ?, ?, ?, ?, ?, ?)";

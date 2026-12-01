@@ -75,7 +75,7 @@ public final class SyncingTaskRepository extends SQLiteTaskRepository {
 
     private void enqueue(String method, Task task) {
         try {
-            SQLiteOutbox.enqueue(conn, accountId, method, task);
+            SQLiteOutbox.enqueue(db, accountId, method, task);
         } catch (SQLException e) {
             throw storageFailure(e);
         }

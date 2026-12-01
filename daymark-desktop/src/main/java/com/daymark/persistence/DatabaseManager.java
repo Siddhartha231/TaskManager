@@ -247,50 +247,54 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     /**
+     * Reports whether this manager is currently inside a {@link #write(Supplier)} transaction.
+     */
+    public synchronized boolean inWriteTransaction() {
+        return writeTransactionActive;
+    }
+
+    /**
      * Runs a group of writes on the same connection. Nested calls join the outer transaction.
      */
     public synchronized <T> T write(Supplier<T> work) {
         if (writeTransactionActive) {
             return work.get();
         }
-        try {
-            if (!connection.getAutoCommit()) {
-                throw new IllegalStateException("Daymark could not take ownership of the database transaction.");
-            }
-            connection.setAutoCommit(false);
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("BEGIN IMMEDIATE");
         } catch (SQLException e) {
             throw new IllegalStateException("Could not begin database transaction", e);
         }
 
         writeTransactionActive = true;
-        T result;
         try {
-            result = work.get();
-            connection.commit();
-        } catch (SQLException failure) {
-            var wrapped = new IllegalStateException("Could not commit database transaction", failure);
-            rollback(wrapped);
-            throw wrapped;
+            T result = work.get();
+            commitTransaction();
+            return result;
         } catch (RuntimeException | Error failure) {
             rollback(failure);
             throw failure;
         } finally {
             writeTransactionActive = false;
         }
-        try {
-            connection.setAutoCommit(true);
+    }
+
+    private void commitTransaction() {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("COMMIT");
         } catch (SQLException failure) {
-            // The write already committed. Close the connection so it cannot serve later operations.
-            closeAfterFailure(failure);
+            throw new IllegalStateException("Could not commit database transaction", failure);
         }
-        return result;
     }
 
     private void rollback(Throwable failure) {
-        try {
-            connection.rollback();
-            connection.setAutoCommit(true);
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("ROLLBACK");
         } catch (SQLException rollbackFailure) {
+            String message = rollbackFailure.getMessage();
+            if (message != null && message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+                return;
+            }
             failure.addSuppressed(rollbackFailure);
             closeAfterFailure(failure);
         }

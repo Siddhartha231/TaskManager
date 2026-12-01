@@ -403,6 +403,41 @@ class DatabaseManagerTest {
         }
     }
 
+    @Test
+    void failedTransactionBeginLeavesDatabaseManagerUsableForLaterWrites(@TempDir Path folder) throws Exception {
+        Path file = folder.resolve("busy-lock.db");
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            try (Statement pragma = db.getConnection().createStatement()) {
+                pragma.execute("PRAGMA busy_timeout = 50");
+            }
+            var repo = new SQLiteTaskRepository(db);
+            try (Connection holder = DriverManager.getConnection("jdbc:sqlite:" + file);
+                 Statement holderStmt = holder.createStatement()) {
+                holderStmt.execute("BEGIN IMMEDIATE");
+                try {
+                    IllegalStateException failure = assertThrows(IllegalStateException.class,
+                            () -> repo.insert(new Task("Blocked write", null, null, Priority.MEDIUM)));
+                    assertEquals("Could not begin database transaction", failure.getMessage());
+                    assertTrue(db.getConnection().getAutoCommit());
+                    assertFalse(db.inWriteTransaction());
+                } finally {
+                    holderStmt.execute("ROLLBACK");
+                }
+            }
+
+            Task saved = repo.insert(new Task("Saved after lock release", null, null, Priority.HIGH));
+            assertTrue(saved.id() > 0);
+            assertTrue(db.getConnection().getAutoCommit());
+            try (Connection observer = DriverManager.getConnection("jdbc:sqlite:" + file);
+                 Statement observerStmt = observer.createStatement();
+                 var rows = observerStmt.executeQuery("SELECT title FROM tasks WHERE id = " + saved.id())) {
+                assertTrue(rows.next());
+                assertEquals("Saved after lock release", rows.getString(1));
+                assertFalse(rows.next());
+            }
+        }
+    }
+
     private void assertLegacyFields(Task expected, Task actual) {
         assertEquals(expected.id(), actual.id());
         assertEquals(expected.title(), actual.title());

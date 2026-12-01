@@ -5,6 +5,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 
@@ -15,32 +16,38 @@ final class SQLiteSchemaMigration {
     private SQLiteSchemaMigration() {}
 
     static void migrate(Connection connection) throws SQLException {
-        boolean autoCommit = connection.getAutoCommit();
-        connection.setAutoCommit(false);
         try (Statement statement = connection.createStatement()) {
-            int version;
-            try (ResultSet result = statement.executeQuery("PRAGMA user_version")) {
-                version = result.next() ? result.getInt(1) : 0;
+            statement.execute("BEGIN IMMEDIATE");
+            try {
+                int version;
+                try (ResultSet result = statement.executeQuery("PRAGMA user_version")) {
+                    version = result.next() ? result.getInt(1) : 0;
+                }
+                if (version > CURRENT_VERSION) {
+                    throw new SQLException("Database schema version " + version + " is newer than this application supports.");
+                }
+                if (version == CURRENT_VERSION) {
+                    statement.execute("COMMIT");
+                    return;
+                }
+                statement.execute("CREATE TABLE IF NOT EXISTS sync_accounts (" +
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, api_origin TEXT NOT NULL, account_uuid TEXT NOT NULL, " +
+                        "github_login TEXT, pull_cursor TEXT, UNIQUE(api_origin, account_uuid))");
+                migrateTasks(connection, statement);
+                createSyncTables(statement);
+                statement.execute("PRAGMA user_version = " + CURRENT_VERSION);
+                statement.execute("COMMIT");
+            } catch (SQLException | RuntimeException failure) {
+                try {
+                    statement.execute("ROLLBACK");
+                } catch (SQLException rollbackFailure) {
+                    String message = rollbackFailure.getMessage();
+                    if (message == null || !message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+                        failure.addSuppressed(rollbackFailure);
+                    }
+                }
+                throw failure;
             }
-            if (version > CURRENT_VERSION) {
-                throw new SQLException("Database schema version " + version + " is newer than this application supports.");
-            }
-            if (version == CURRENT_VERSION) {
-                connection.commit();
-                return;
-            }
-            statement.execute("CREATE TABLE IF NOT EXISTS sync_accounts (" +
-                    "id INTEGER PRIMARY KEY AUTOINCREMENT, api_origin TEXT NOT NULL, account_uuid TEXT NOT NULL, " +
-                    "github_login TEXT, pull_cursor TEXT, UNIQUE(api_origin, account_uuid))");
-            migrateTasks(connection, statement);
-            createSyncTables(statement);
-            statement.execute("PRAGMA user_version = " + CURRENT_VERSION);
-            connection.commit();
-        } catch (SQLException | RuntimeException failure) {
-            try { connection.rollback(); } catch (SQLException rollbackFailure) { failure.addSuppressed(rollbackFailure); }
-            throw failure;
-        } finally {
-            connection.setAutoCommit(autoCommit);
         }
     }
 

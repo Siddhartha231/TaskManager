@@ -149,7 +149,7 @@ public final class AccountWorkspaceService {
             ps.setString(4, candidate.taskUuid().toString());
             requireOneRow(ps.executeUpdate());
             if (candidate.blockedReason() == null) {
-                SQLiteOutbox.enqueue(connection, accountId, "POST", candidate.snapshot());
+                SQLiteOutbox.enqueue(db, accountId, "POST", candidate.snapshot());
             }
         } catch (SQLException e) {
             throw storageFailure(e);

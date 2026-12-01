@@ -33,7 +33,7 @@ class SQLiteOutboxTest {
                 statement.execute("INSERT INTO sync_accounts (id, api_origin, account_uuid) "
                         + "VALUES (12, 'https://api.example.test', '00000000-0000-0000-0000-000000000012')");
             }
-            OutboxOperation operation = database.write(() -> enqueue(connection, task, "post"));
+            OutboxOperation operation = database.write(() -> enqueue(database, task, "post"));
 
             assertEquals("POST", operation.method());
             assertEquals("/api/v1/tasks", operation.requestPath());
@@ -55,7 +55,7 @@ class SQLiteOutboxTest {
                 assertNull(row.getString("error_code"));
             }
 
-            OutboxOperation delete = database.write(() -> enqueue(connection, task, "DELETE"));
+            OutboxOperation delete = database.write(() -> enqueue(database, task, "DELETE"));
             try (Statement statement = connection.createStatement();
                  ResultSet row = statement.executeQuery("SELECT body FROM sync_outbox WHERE operation_uuid='"
                          + delete.operationUuid() + "'")) {
@@ -63,6 +63,8 @@ class SQLiteOutboxTest {
                 assertNull(row.getBytes("body"));
                 assertFalse(row.next());
             }
+
+            assertThrows(java.sql.SQLException.class, () -> SQLiteOutbox.enqueue(database, 12, "POST", task));
         }
     }
 
@@ -83,9 +85,9 @@ class SQLiteOutboxTest {
         assertThrows(IllegalArgumentException.class, () -> OutboxOperation.fromTask("PATCH", task));
     }
 
-    private OutboxOperation enqueue(Connection connection, Task task, String method) {
+    private OutboxOperation enqueue(DatabaseManager database, Task task, String method) {
         try {
-            return SQLiteOutbox.enqueue(connection, 12, method, task);
+            return SQLiteOutbox.enqueue(database, 12, method, task);
         } catch (java.sql.SQLException e) {
             throw new IllegalStateException(e);
         }
