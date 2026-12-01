@@ -4,6 +4,7 @@ import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
+import com.daymark.io.CsvTasks;
 import com.daymark.service.TaskService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -14,6 +15,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -22,6 +24,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.UUID;
 
@@ -287,6 +290,415 @@ class SyncingTaskRepositoryTest {
             String body = new String(post.body(), StandardCharsets.UTF_8);
             assertTrue(body.contains("\"created_at\":\"" + originalCreatedAt + "\""), body);
         }
+    }
+
+    @Test
+    void atomicRollbackPerMutationPathLeavesTablesUnchangedAndRetrySucceeds() throws Exception {
+        Path file = directory.resolve("atomic-rollback-paths.db");
+        String existing = file.toUri() + "?mode=rw";
+        Clock utcClock = Clock.fixed(Instant.parse("2026-11-30T12:00:00Z"), ZoneOffset.UTC);
+        long account;
+        DbSnapshot finalExpected;
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo, utcClock);
+
+            assertProbeTriggerRollsBackAndRetrySucceeds(db, existing, () ->
+                    service.createTask("Created task", "notes", LocalDate.of(2026, 12, 1),
+                            Priority.HIGH, Recurrence.DAILY));
+            Task created = service.getAllTasks().getFirst();
+
+            assertProbeTriggerRollsBackAndRetrySucceeds(db, existing, () ->
+                    service.quickAdd("Quick task due tomorrow !low"));
+            assertEquals(2, service.getAllTasks().size());
+
+            assertProbeTriggerRollsBackAndRetrySucceeds(db, existing, () ->
+                    service.updateTask(created.withTitle("Updated task")));
+            assertEquals("Updated task", repo.findById(created.id()).title());
+
+            assertProbeTriggerRollsBackAndRetrySucceeds(db, existing, () ->
+                    service.markDone(created.id()));
+            assertTrue(repo.findById(created.id()).done());
+            assertEquals(3, service.getAllTasks().size());
+
+            assertProbeTriggerRollsBackAndRetrySucceeds(db, existing, () ->
+                    service.markUndone(created.id()));
+            assertFalse(repo.findById(created.id()).done());
+
+            Task quickTask = service.getAllTasks().get(1);
+            assertProbeTriggerRollsBackAndRetrySucceeds(db, existing, () ->
+                    service.deleteTask(quickTask.id()));
+            assertNull(repo.findById(quickTask.id()));
+            assertTrue(service.canUndoDelete());
+
+            DbSnapshot beforeUndo = snapshot(db.getConnection());
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("CREATE TRIGGER probe BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT,'probe'); END");
+            }
+            try {
+                assertThrows(IllegalStateException.class, service::undoDelete);
+                assertEquals(beforeUndo, snapshot(db.getConnection()));
+                try (Connection observer = DriverManager.getConnection("jdbc:sqlite:" + existing)) {
+                    assertEquals(beforeUndo, snapshot(observer));
+                }
+                assertTrue(service.canUndoDelete());
+            } finally {
+                try (Statement stmt = db.getConnection().createStatement()) {
+                    stmt.execute("DROP TRIGGER IF EXISTS probe");
+                }
+            }
+            Task restored = service.undoDelete();
+            assertNotNull(restored);
+            assertFalse(service.canUndoDelete());
+            assertNotEquals(beforeUndo, snapshot(db.getConnection()));
+            finalExpected = snapshot(db.getConnection());
+        }
+
+        try (DatabaseManager reopened = new DatabaseManager(existing)) {
+            assertEquals(finalExpected, snapshot(reopened.getConnection()));
+        }
+    }
+
+    @Test
+    void nextOccurrenceInsertFailureRollsBackParentCompletionAndPut() throws Exception {
+        Path file = directory.resolve("next-occurrence-failure.db");
+        String existing = file.toUri() + "?mode=rw";
+        Clock utcClock = Clock.fixed(Instant.parse("2026-11-30T12:00:00Z"), ZoneOffset.UTC);
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo, utcClock);
+            Task parent = service.createTask("Repeat daily", null, LocalDate.of(2026, 11, 30),
+                    Priority.MEDIUM, Recurrence.DAILY);
+
+            DbSnapshot before = snapshot(db.getConnection());
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("CREATE TRIGGER abort_next_occurrence BEFORE INSERT ON task_rows "
+                        + "BEGIN SELECT RAISE(ABORT, 'next occurrence failed'); END");
+            }
+            try {
+                assertThrows(IllegalStateException.class, () -> service.markDone(parent.id()));
+                assertEquals(before, snapshot(db.getConnection()));
+                try (Connection observer = DriverManager.getConnection("jdbc:sqlite:" + existing)) {
+                    assertEquals(before, snapshot(observer));
+                }
+                assertFalse(repo.findById(parent.id()).done());
+            } finally {
+                try (Statement stmt = db.getConnection().createStatement()) {
+                    stmt.execute("DROP TRIGGER IF EXISTS abort_next_occurrence");
+                }
+            }
+
+            service.markDone(parent.id());
+            assertTrue(repo.findById(parent.id()).done());
+            assertEquals(2, service.getAllTasks().size());
+            assertEquals(List.of("POST", "PUT"), methods(db));
+        }
+    }
+
+    @Test
+    void linkedQuickAddQueuesOnePostWithParsedFields() throws Exception {
+        Path file = directory.resolve("linked-quick-add.db");
+        String existing = file.toUri() + "?mode=rw";
+        Clock utcClock = Clock.fixed(Instant.parse("2026-11-30T09:15:00Z"), ZoneOffset.UTC);
+        long account;
+        Task created;
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var service = new TaskService(new SyncingTaskRepository(db, account), utcClock);
+
+            created = service.quickAdd("essay due tomorrow !high");
+            assertEquals("essay", created.title());
+            assertEquals(LocalDate.of(2026, 12, 1), created.dueDate());
+            assertEquals(Priority.HIGH, created.priority());
+            assertEquals(Recurrence.NONE, created.recurrence());
+            assertFalse(created.done());
+
+            assertEquals(List.of("POST"), methods(db));
+            Envelope post = envelope(db.getConnection());
+            assertEquals(account, post.account());
+            assertEquals(created.syncId(), post.task());
+            String body = new String(post.body(), StandardCharsets.UTF_8);
+            assertTrue(body.contains("\"title\":\"essay\""), body);
+            assertTrue(body.contains("\"due_date\":\"2026-12-01\""), body);
+            assertTrue(body.contains("\"priority\":\"HIGH\""), body);
+            assertTrue(body.contains("\"recurrence\":\"NONE\""), body);
+            assertTrue(body.contains("\"done\":false"), body);
+        }
+
+        try (DatabaseManager reopened = new DatabaseManager(existing)) {
+            assertEquals(List.of(created), new SyncingTaskRepository(reopened, account).findAll());
+            assertEquals(1, count(reopened.getConnection(), "sync_outbox"));
+        }
+    }
+
+    @Test
+    void linkedCsvImportStopsOnSecondOutboxErrorAndImportsDoneRowWithoutSuccessor() throws Exception {
+        Path file = directory.resolve("linked-csv-import.db");
+        String existing = file.toUri() + "?mode=rw";
+        long account;
+        Task firstImported;
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo);
+
+            List<Task> csvRows = CsvTasks.fromCsv("""
+                    title,description,due_date,priority,done,recurrence
+                    Row one,first,2026-12-01,HIGH,false,NONE
+                    Row two,second,2026-12-02,MEDIUM,false,NONE
+                    Row three,third,2026-12-03,LOW,false,NONE
+                    """);
+
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("""
+                        CREATE TRIGGER abort_second_outbox BEFORE INSERT ON sync_outbox
+                        WHEN (SELECT count(*) FROM sync_outbox) >= 1
+                        BEGIN
+                            SELECT RAISE(ABORT, 'second outbox failed');
+                        END
+                        """);
+            }
+            TaskService.ImportResult partial;
+            try {
+                partial = service.importTasks(csvRows);
+            } finally {
+                try (Statement stmt = db.getConnection().createStatement()) {
+                    stmt.execute("DROP TRIGGER IF EXISTS abort_second_outbox");
+                }
+            }
+
+            assertEquals(1, partial.imported());
+            assertEquals(2, partial.skipped());
+            assertEquals(2, partial.rejected().get(0).row());
+            assertEquals("Row two", partial.rejected().get(0).title());
+            assertTrue(partial.rejected().get(0).reason().contains("database"), partial.rejected().get(0).reason());
+            assertEquals(3, partial.rejected().get(1).row());
+            assertEquals("Row three", partial.rejected().get(1).title());
+            assertEquals("Import stopped after a database error.", partial.rejected().get(1).reason());
+
+            assertEquals(1, service.getAllTasks().size());
+            firstImported = service.getAllTasks().getFirst();
+            assertEquals("Row one", firstImported.title());
+            assertEquals(List.of("POST"), methods(db));
+            assertEquals(firstImported.syncId(), envelope(db.getConnection()).task());
+
+            clearOutbox(db.getConnection());
+            List<Task> doneRow = CsvTasks.fromCsv("""
+                    title,description,due_date,priority,done,recurrence
+                    Already done,,2026-12-05,LOW,true,DAILY
+                    """);
+            TaskService.ImportResult doneResult = service.importTasks(doneRow);
+            assertEquals(1, doneResult.imported());
+            assertEquals(0, doneResult.skipped());
+            assertEquals(2, service.getAllTasks().size());
+            Task importedDone = service.getAllTasks().get(1);
+            assertTrue(importedDone.done());
+            assertEquals(List.of("POST"), methods(db));
+            assertEquals(importedDone.syncId(), envelope(db.getConnection()).task());
+        }
+
+        try (DatabaseManager reopened = new DatabaseManager(existing)) {
+            assertEquals(2, new SyncingTaskRepository(reopened, account).findAll().size());
+        }
+    }
+
+    @Test
+    void outboxRowsAreImmutableAndSubsequentEditsPreserveOriginalPostBytes() throws Exception {
+        Path file = directory.resolve("outbox-immutable.db");
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var service = new TaskService(new SyncingTaskRepository(db, account));
+
+            Task created = service.createTask("Original", "v1", LocalDate.of(2026, 12, 1), Priority.MEDIUM);
+            Envelope originalPost = envelope(db.getConnection());
+
+            SQLException updateError = assertThrows(SQLException.class, () -> {
+                try (PreparedStatement ps = db.getConnection().prepareStatement(
+                        "UPDATE sync_outbox SET body = ? WHERE sequence = ?")) {
+                    ps.setBytes(1, "{\"tampered\":true}".getBytes(StandardCharsets.UTF_8));
+                    ps.setLong(2, originalPost.sequence());
+                    ps.executeUpdate();
+                }
+            });
+            assertTrue(updateError.getMessage().contains("immutable"), updateError.getMessage());
+
+            service.updateTask(created.withTitle("Edited"));
+            List<Envelope> afterEdit = envelopes(db.getConnection(), account);
+            assertEquals(2, afterEdit.size());
+            assertEquals(originalPost.sequence(), afterEdit.get(0).sequence());
+            assertEquals(originalPost.operation(), afterEdit.get(0).operation());
+            assertArrayEquals(originalPost.body(), afterEdit.get(0).body());
+            assertEquals(List.of("POST", "PUT"), methods(db));
+        }
+    }
+
+    @Test
+    void provisionalMarkerPersistsAcrossEditsClearsOnUndoAndNeverDuplicatesOnReopen() throws Exception {
+        Path file = directory.resolve("provisional-marker.db");
+        String existing = file.toUri() + "?mode=rw";
+        Clock utcClock = Clock.fixed(Instant.parse("2026-12-01T02:00:00Z"), ZoneOffset.UTC);
+        long account;
+        int restoredId;
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo, utcClock);
+
+            Task parent = service.createTask("Water plants", null, LocalDate.of(2026, 11, 29),
+                    Priority.HIGH, Recurrence.DAILY);
+            service.markDone(parent.id());
+
+            Task next = service.getAllTasks().get(1);
+            assertFalse(repo.isProvisional(parent.id()));
+            assertTrue(repo.isProvisional(next.id()));
+            assertTrue(repo.provisionalTaskIds().contains(next.id()));
+            assertEquals(parent.syncId().toString(), provisionalOfColumn(db.getConnection(), next.id()));
+
+            Task editedNext = service.updateTask(next.withTitle("Water indoor plants"));
+            assertTrue(repo.isProvisional(editedNext.id()));
+            assertEquals(parent.syncId().toString(), provisionalOfColumn(db.getConnection(), editedNext.id()));
+
+            service.markUndone(parent.id());
+            service.markDone(parent.id());
+            assertEquals(2, service.getAllTasks().size());
+
+            service.deleteTask(editedNext.id());
+            service.markUndone(parent.id());
+            service.markDone(parent.id());
+            assertEquals(1, service.getAllTasks().size());
+
+            Task restored = service.undoDelete();
+            restoredId = restored.id();
+            assertNotEquals(next.syncId(), restored.syncId());
+            assertFalse(repo.isProvisional(restoredId));
+            assertFalse(repo.provisionalTaskIds().contains(restoredId));
+            assertNull(provisionalOfColumn(db.getConnection(), restoredId));
+        }
+
+        try (DatabaseManager reopened = new DatabaseManager(existing)) {
+            var repo = new SyncingTaskRepository(reopened, account);
+            assertFalse(repo.isProvisional(restoredId));
+            assertTrue(repo.provisionalTaskIds().isEmpty());
+        }
+    }
+
+    private void assertProbeTriggerRollsBackAndRetrySucceeds(
+            DatabaseManager db, String existingUri, Runnable mutation) throws Exception {
+        DbSnapshot before = snapshot(db.getConnection());
+        try (Statement stmt = db.getConnection().createStatement()) {
+            stmt.execute("CREATE TRIGGER probe BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT,'probe'); END");
+        }
+        try {
+            assertThrows(IllegalStateException.class, mutation::run);
+            assertEquals(before, snapshot(db.getConnection()));
+            try (Connection observer = DriverManager.getConnection("jdbc:sqlite:" + existingUri)) {
+                assertEquals(before, snapshot(observer));
+            }
+        } finally {
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("DROP TRIGGER IF EXISTS probe");
+            }
+        }
+        mutation.run();
+        assertNotEquals(before, snapshot(db.getConnection()));
+    }
+
+    private static String provisionalOfColumn(Connection connection, int id) throws Exception {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT provisional_of FROM task_rows WHERE id = ?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                assertTrue(rs.next());
+                return rs.getString(1);
+            }
+        }
+    }
+
+    private record TaskRowSnapshot(
+            int id, String title, String description, String dueDate, String priority, int done,
+            String createdAt, String recurrence, String syncId, Long syncAccountId, int hidden,
+            String uploadBlockReason, String provisionalOf) {}
+
+    private record OutboxRowSnapshot(
+            long sequence, long syncAccountId, String operationUuid, String taskUuid,
+            String method, String requestPath, String bodyHex, int formatVersion) {}
+
+    private record DeliveryRowSnapshot(long sequence, String state, String errorCode) {}
+
+    private record DbSnapshot(
+            List<TaskRowSnapshot> tasks,
+            List<OutboxRowSnapshot> outbox,
+            List<DeliveryRowSnapshot> delivery) {}
+
+    private static DbSnapshot snapshot(Connection connection) throws Exception {
+        List<TaskRowSnapshot> tasks = new ArrayList<>();
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT id, title, description, due_date, priority, done, created_at, recurrence, "
+                             + "sync_id, sync_account_id, hidden, upload_block_reason, provisional_of "
+                             + "FROM task_rows ORDER BY id")) {
+            while (rs.next()) {
+                long accountValue = rs.getLong("sync_account_id");
+                Long account = rs.wasNull() ? null : accountValue;
+                tasks.add(new TaskRowSnapshot(
+                        rs.getInt("id"),
+                        rs.getString("title"),
+                        rs.getString("description"),
+                        rs.getString("due_date"),
+                        rs.getString("priority"),
+                        rs.getInt("done"),
+                        rs.getString("created_at"),
+                        rs.getString("recurrence"),
+                        rs.getString("sync_id"),
+                        account,
+                        rs.getInt("hidden"),
+                        rs.getString("upload_block_reason"),
+                        rs.getString("provisional_of")));
+            }
+        }
+        List<OutboxRowSnapshot> outbox = new ArrayList<>();
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT sequence, sync_account_id, operation_uuid, task_uuid, method, "
+                             + "request_path, body, format_version FROM sync_outbox ORDER BY sequence")) {
+            while (rs.next()) {
+                byte[] body = rs.getBytes("body");
+                outbox.add(new OutboxRowSnapshot(
+                        rs.getLong("sequence"),
+                        rs.getLong("sync_account_id"),
+                        rs.getString("operation_uuid"),
+                        rs.getString("task_uuid"),
+                        rs.getString("method"),
+                        rs.getString("request_path"),
+                        body == null ? null : HexFormat.of().formatHex(body),
+                        rs.getInt("format_version")));
+            }
+        }
+        List<DeliveryRowSnapshot> delivery = new ArrayList<>();
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery(
+                     "SELECT sequence, state, error_code FROM sync_outbox_delivery ORDER BY sequence")) {
+            while (rs.next()) {
+                delivery.add(new DeliveryRowSnapshot(
+                        rs.getLong("sequence"),
+                        rs.getString("state"),
+                        rs.getString("error_code")));
+            }
+        }
+        return new DbSnapshot(List.copyOf(tasks), List.copyOf(outbox), List.copyOf(delivery));
     }
 
     private static void clearOutbox(Connection connection) throws Exception {
