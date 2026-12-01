@@ -5,6 +5,7 @@ import com.daymark.domain.Task;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.UUID;
 
 import static com.daymark.domain.TaskValidation.hasUnsupportedDueDate;
 
@@ -19,6 +20,33 @@ public final class SyncingTaskRepository extends SQLiteTaskRepository {
     @Override
     public boolean isLinkedWorkspace() {
         return true;
+    }
+
+    /**
+     * Inserts a task row into this account workspace without queuing an outbox operation.
+     * Returns null without inserting if a row with the same sync UUID already exists in this
+     * account (including hidden rows).
+     */
+    public Task insertWithoutQueuing(Task task) {
+        return db.write(() -> {
+            if (existsInAccount(task.syncId())) {
+                return null;
+            }
+            return insertRow(task, null);
+        });
+    }
+
+    private boolean existsInAccount(UUID syncId) {
+        String sql = "SELECT 1 FROM task_rows WHERE sync_account_id IS ? AND sync_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setObject(1, accountId);
+            ps.setString(2, syncId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
     }
 
     @Override

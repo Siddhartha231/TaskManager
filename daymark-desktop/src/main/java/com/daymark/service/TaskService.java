@@ -2,8 +2,10 @@ package com.daymark.service;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
+import com.daymark.persistence.SyncingTaskRepository;
 import com.daymark.persistence.TaskRepository;
 
 import java.time.Clock;
@@ -12,6 +14,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
 import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
 import static com.daymark.domain.TaskValidation.checkDueDate;
@@ -169,10 +172,11 @@ public class TaskService {
         if (transaction.isLinkedWorkspace()) {
             // Correcting an upload-blocked task creates it on the server. A completed create has no successor.
             boolean createsOnServer = transaction.uploadBlockReason(completed.id()) != null;
-            if (!createsOnServer) {
-                nextOccurrence(completed);
-            }
+            Task next = createsOnServer ? null : nextOccurrence(completed);
             transaction.update(completed);
+            if (next != null && transaction instanceof SyncingTaskRepository syncing) {
+                syncing.insertWithoutQueuing(next);
+            }
             return;
         }
         boolean hasLocalSuccessor = transaction.hasLocalSuccessor(completed);
@@ -238,8 +242,11 @@ public class TaskService {
             throw new IllegalArgumentException("Completing this task would schedule its next occurrence outside "
                     + DUE_DATE_RANGE + ", so it was not marked done. Change its due date or set Repeats to Never first.");
         }
+        UUID syncId = isLinkedWorkspace()
+                ? SuccessorIds.forParent(completed.syncId())
+                : UUID.randomUUID();
         return new Task(0, completed.title(), completed.description(), next, completed.priority(),
-                false, LocalDateTime.now(clock), completed.recurrence());
+                false, LocalDateTime.now(recurrenceClock), completed.recurrence(), syncId);
     }
 
     // A row stored by an earlier version can still carry a date outside the shared range. It is

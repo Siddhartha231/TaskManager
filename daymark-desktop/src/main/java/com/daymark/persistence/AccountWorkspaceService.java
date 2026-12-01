@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
@@ -20,7 +21,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.StringJoiner;
 import java.util.UUID;
 
 import static com.daymark.domain.TaskValidation.checkTitle;
@@ -37,11 +40,17 @@ public final class AccountWorkspaceService {
     private final DatabaseManager db;
     private final Connection connection;
     private final SQLiteTaskRepository deviceTasks;
+    private final Clock clock;
 
     public AccountWorkspaceService(DatabaseManager db) {
+        this(db, Clock.systemDefaultZone());
+    }
+
+    public AccountWorkspaceService(DatabaseManager db, Clock clock) {
         this.db = db;
-        connection = db.getConnection();
-        deviceTasks = new SQLiteTaskRepository(db);
+        this.connection = db.getConnection();
+        this.deviceTasks = new SQLiteTaskRepository(db);
+        this.clock = Objects.requireNonNull(clock, "clock");
     }
 
     public record Candidate(
@@ -50,17 +59,18 @@ public final class AccountWorkspaceService {
             String title,
             boolean done,
             String blockedReason,
+            boolean invalidCreatedAt,
             Task snapshot,
             Integer nextOccurrenceId,
             Integer parentId) {
         public Candidate(int id, UUID taskUuid, String title, boolean done, String blockedReason, Task snapshot) {
-            this(id, taskUuid, title, done, blockedReason, snapshot, null, null);
+            this(id, taskUuid, title, done, blockedReason,
+                    INVALID_CREATED_AT.equals(blockedReason), snapshot, null, null);
         }
-    }
 
-    public enum RecurringPairChoice {
-        STOP_REPEATING,
-        KEEP_PARENT_LOCAL
+        public boolean isBroken() {
+            return blockedReason != null && !blockedReason.isBlank();
+        }
     }
 
     public record RecurringPair(Candidate parent, Candidate nextOccurrence) {}
@@ -111,6 +121,24 @@ public final class AccountWorkspaceService {
         }
     }
 
+    public void setCreatedAtToNow(int taskId) {
+        db.write(() -> {
+            String now = LocalDateTime.now(clock).toString();
+            String sql = """
+                    UPDATE task_rows SET created_at = ?
+                    WHERE id = ? AND sync_account_id IS NULL AND hidden = 0
+                    """;
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setString(1, now);
+                ps.setInt(2, taskId);
+                requireOneRow(ps.executeUpdate());
+                return null;
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
+        });
+    }
+
     private List<Candidate> readCandidates() {
         String sql = """
                 SELECT t.*, next_t.id AS next_occurrence_id, parent_t.id AS parent_id
@@ -128,12 +156,16 @@ public final class AccountWorkspaceService {
             List<Candidate> candidates = new ArrayList<>();
             while (result.next()) {
                 Task task = deviceTasks.rowToTask(result);
+                String rawDate = result.getString("due_date");
+                String rawCreatedAt = result.getString("created_at");
+                boolean invalidCreatedAt = isInvalidCreatedAt(rawCreatedAt);
                 candidates.add(new Candidate(
                         task.id(),
                         task.syncId(),
                         task.title(),
                         task.done(),
-                        blockReason(task, result.getString("due_date"), result.getString("created_at")),
+                        blockReason(task, rawDate, rawCreatedAt),
+                        invalidCreatedAt,
                         task,
                         nullableInt(result, "next_occurrence_id"),
                         nullableInt(result, "parent_id")));
@@ -149,13 +181,13 @@ public final class AccountWorkspaceService {
         return result.wasNull() ? null : value;
     }
 
-    public static List<RecurringPair> findRecurringPairs(List<Candidate> selection) {
+    public static List<RecurringPair> findRecurringPairs(List<Candidate> candidates) {
         Map<Integer, Candidate> byId = new HashMap<>();
-        for (Candidate candidate : selection) {
+        for (Candidate candidate : candidates) {
             byId.put(candidate.id(), candidate);
         }
         List<RecurringPair> pairs = new ArrayList<>();
-        for (Candidate candidate : selection) {
+        for (Candidate candidate : candidates) {
             if (candidate.nextOccurrenceId() != null && candidate.snapshot().recurrence() != Recurrence.NONE) {
                 Candidate next = byId.get(candidate.nextOccurrenceId());
                 if (next != null) {
@@ -166,35 +198,36 @@ public final class AccountWorkspaceService {
         return List.copyOf(pairs);
     }
 
-    public void link(long accountId, List<Candidate> selection) {
-        link(accountId, selection, null);
-    }
-
-    public void link(long accountId, List<Candidate> selection, RecurringPairChoice pairChoice) {
+    public void link(long accountId, List<Candidate> confirmed) {
+        Objects.requireNonNull(confirmed, "confirmed");
         db.write(() -> {
             requireAccount(accountId);
-            Map<Integer, Candidate> current = new HashMap<>();
-            readCandidates().forEach(candidate -> current.put(candidate.id(), candidate));
-            Set<Integer> selected = new HashSet<>();
-            for (Candidate candidate : selection) {
-                if (!selected.add(candidate.id()) || !candidate.equals(current.get(candidate.id()))) {
-                    throw new IllegalStateException("The local tasks changed. Refresh the upload preview and try again.");
+            List<Candidate> current = readCandidates();
+            Set<Integer> seenIds = new HashSet<>();
+            List<Candidate> expected = new ArrayList<>(confirmed.size());
+            for (Candidate candidate : confirmed) {
+                if (!seenIds.add(candidate.id())) {
+                    throw new IllegalStateException("The local tasks changed. Refresh and try again.");
+                }
+                expected.add(candidate);
+            }
+            expected.sort(Comparator.comparingInt(Candidate::id));
+            if (!current.equals(expected)) {
+                throw new IllegalStateException("The local tasks changed. Refresh and try again.");
+            }
+            for (Candidate candidate : current) {
+                if (candidate.isBroken()) {
+                    throw new IllegalStateException(
+                            "Fix or delete all broken tasks before linking: " + candidate.blockedReason());
                 }
             }
-            List<RecurringPair> pairs = findRecurringPairs(selection);
-            if (!pairs.isEmpty() && pairChoice == null) {
-                throw new IllegalStateException("Choose how to handle recurring task pairs before linking.");
-            }
+            List<RecurringPair> pairs = findRecurringPairs(current);
             Set<Integer> pairedParentIds = new HashSet<>();
             for (RecurringPair pair : pairs) {
                 pairedParentIds.add(pair.parent().id());
             }
-            for (Candidate candidate : selection.stream().sorted(Comparator.comparingInt(Candidate::id)).toList()) {
-                boolean isPairedParent = pairedParentIds.contains(candidate.id());
-                if (isPairedParent && pairChoice == RecurringPairChoice.KEEP_PARENT_LOCAL) {
-                    continue;
-                }
-                boolean stopRepeating = isPairedParent && pairChoice == RecurringPairChoice.STOP_REPEATING;
+            for (Candidate candidate : current) {
+                boolean stopRepeating = pairedParentIds.contains(candidate.id());
                 linkRow(accountId, candidate, stopRepeating);
             }
             return null;
@@ -217,38 +250,54 @@ public final class AccountWorkspaceService {
     private void linkRow(long accountId, Candidate candidate, boolean stopRepeating) {
         Task toLink = stopRepeating ? candidate.snapshot().withRecurrence(Recurrence.NONE) : candidate.snapshot();
         String sql = """
-                UPDATE task_rows SET sync_account_id = ?, upload_block_reason = ?, recurrence = ?
+                UPDATE task_rows SET sync_account_id = ?, upload_block_reason = NULL, recurrence = ?
                 WHERE id = ? AND sync_id = ? AND sync_account_id IS NULL AND hidden = 0
                 """;
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setLong(1, accountId);
-            ps.setString(2, candidate.blockedReason());
-            ps.setString(3, toLink.recurrence().name());
-            ps.setInt(4, candidate.id());
-            ps.setString(5, candidate.taskUuid().toString());
+            ps.setString(2, toLink.recurrence().name());
+            ps.setInt(3, candidate.id());
+            ps.setString(4, candidate.taskUuid().toString());
             requireOneRow(ps.executeUpdate());
-            if (candidate.blockedReason() == null) {
-                SQLiteOutbox.enqueue(db, accountId, "POST", toLink);
-            }
+            SQLiteOutbox.enqueue(db, accountId, "POST", toLink);
         } catch (SQLException e) {
             throw storageFailure(e);
         }
     }
 
-    static String blockReason(Task task, String rawDate, String rawCreatedAt) {
+    private static boolean isInvalidCreatedAt(String rawCreatedAt) {
+        if (rawCreatedAt == null) {
+            return true;
+        }
         try {
-            LocalDateTime.parse(rawCreatedAt == null ? "" : rawCreatedAt);
+            LocalDateTime.parse(rawCreatedAt);
+            return false;
         } catch (DateTimeParseException e) {
-            return INVALID_CREATED_AT;
+            return true;
+        }
+    }
+
+    static String blockReason(Task task, String rawDate, String rawCreatedAt) {
+        StringJoiner reasons = new StringJoiner(" ");
+        if (isInvalidCreatedAt(rawCreatedAt)) {
+            reasons.add(INVALID_CREATED_AT);
         }
         if (rawDate != null) {
             try {
                 LocalDate.parse(rawDate);
             } catch (DateTimeParseException e) {
-                return INVALID_DUE_DATE;
+                reasons.add(INVALID_DUE_DATE);
             }
         }
-        return updatedBlock(null, task);
+        if (hasUnsupportedDueDate(task)) {
+            reasons.add(UNSUPPORTED_DATE);
+        }
+        try {
+            checkTitle(task.title());
+        } catch (IllegalArgumentException e) {
+            reasons.add(INVALID_TITLE);
+        }
+        return reasons.length() == 0 ? null : reasons.toString();
     }
 
     static String updatedBlock(String previousBlock, Task task) {
