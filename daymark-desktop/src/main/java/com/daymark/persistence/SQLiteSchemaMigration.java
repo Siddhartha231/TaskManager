@@ -52,18 +52,28 @@ final class SQLiteSchemaMigration {
     }
 
     private static void migrateTasks(Connection connection, Statement statement) throws SQLException {
+        boolean hasLegacyTasksTable = false;
+        try (ResultSet result = statement.executeQuery(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'tasks' COLLATE NOCASE")) {
+            hasLegacyTasksTable = result.next();
+        }
         Set<String> columns = new HashSet<>();
-        try (ResultSet result = statement.executeQuery("PRAGMA table_info(tasks)")) {
-            while (result.next()) columns.add(result.getString("name").toLowerCase());
+        if (hasLegacyTasksTable) {
+            try (ResultSet result = statement.executeQuery("PRAGMA table_info(tasks)")) {
+                while (result.next()) columns.add(result.getString("name").toLowerCase(Locale.ROOT));
+            }
         }
         long priorSequence = 0;
-        try (ResultSet result = statement.executeQuery("SELECT seq FROM sqlite_sequence WHERE name = 'tasks'")) {
-            if (result.next()) priorSequence = result.getLong(1);
-        } catch (SQLException ignored) {
-            // sqlite_sequence is absent only when tasks has never used AUTOINCREMENT.
+        if (hasLegacyTasksTable) {
+            try (ResultSet result = statement.executeQuery("SELECT seq FROM sqlite_sequence WHERE name = 'tasks'")) {
+                if (result.next()) priorSequence = result.getLong(1);
+            } catch (SQLException ignored) {
+                // sqlite_sequence is absent only when tasks has never used AUTOINCREMENT.
+            }
         }
 
         statement.execute("DROP TABLE IF EXISTS tasks_v1_migration");
+        statement.execute("DROP TABLE IF EXISTS task_rows");
         statement.execute("CREATE TABLE tasks_v1_migration ("
                 + "id INTEGER PRIMARY KEY AUTOINCREMENT," +
                 "title TEXT NOT NULL, description TEXT, due_date TEXT, priority TEXT, " +
@@ -71,7 +81,7 @@ final class SQLiteSchemaMigration {
                 "sync_id TEXT NOT NULL UNIQUE, sync_account_id INTEGER REFERENCES sync_accounts(id), " +
                 "hidden INTEGER NOT NULL DEFAULT 0, upload_block_reason TEXT, " +
                 "UNIQUE(sync_account_id, sync_id))");
-        if (columns.contains("id") && columns.contains("title")) {
+        if (hasLegacyTasksTable && columns.contains("id") && columns.contains("title")) {
             String recurrence = columns.contains("recurrence") ? "recurrence" : "'NONE'";
             String done = columns.contains("done") ? "done" : "0";
             String description = columns.contains("description") ? "description" : "NULL";
@@ -93,18 +103,26 @@ final class SQLiteSchemaMigration {
                 }
             }
         }
-        statement.execute("DROP TABLE IF EXISTS tasks");
-        statement.execute("ALTER TABLE tasks_v1_migration RENAME TO tasks");
+        if (hasLegacyTasksTable) {
+            statement.execute("DROP TABLE tasks");
+        } else {
+            statement.execute("DROP VIEW IF EXISTS tasks");
+        }
+        statement.execute("ALTER TABLE tasks_v1_migration RENAME TO task_rows");
+        // Older desktop builds try to ALTER TABLE tasks ADD COLUMN recurrence, so a view fails closed at startup.
+        statement.execute("CREATE VIEW tasks AS "
+                + "SELECT 'This database was upgraded by a newer Daymark version.' AS upgrade_required WHERE 0");
         if (priorSequence > 0) {
-            try (var update = connection.prepareStatement("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='tasks'")) {
+            try (var update = connection.prepareStatement("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='task_rows'")) {
                 update.setLong(1, priorSequence);
                 if (update.executeUpdate() == 0) {
-                    try (var insert = connection.prepareStatement("INSERT INTO sqlite_sequence(name,seq) VALUES('tasks',?)")) {
+                    try (var insert = connection.prepareStatement("INSERT INTO sqlite_sequence(name,seq) VALUES('task_rows',?)")) {
                         insert.setLong(1, priorSequence);
                         insert.executeUpdate();
                     }
                 }
             }
+            statement.execute("DELETE FROM sqlite_sequence WHERE name = 'tasks'");
         }
     }
 
@@ -126,8 +144,8 @@ final class SQLiteSchemaMigration {
         statement.execute("CREATE TABLE IF NOT EXISTS sync_local_successors (" +
                 "parent_uuid TEXT NOT NULL UNIQUE, successor_uuid TEXT NOT NULL UNIQUE, " +
                 "CHECK(parent_uuid <> successor_uuid))");
-        statement.execute("CREATE INDEX IF NOT EXISTS tasks_scope_visibility_order " +
-                "ON tasks(sync_account_id, hidden, id)");
+        statement.execute("CREATE INDEX IF NOT EXISTS task_rows_scope_visibility_order " +
+                "ON task_rows(sync_account_id, hidden, id)");
         statement.execute("CREATE INDEX IF NOT EXISTS sync_confirmed_updated " +
                 "ON sync_confirmed_tasks(sync_account_id, updated_at)");
         statement.execute("CREATE INDEX IF NOT EXISTS sync_outbox_account_order " +

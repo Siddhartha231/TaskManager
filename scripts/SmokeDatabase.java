@@ -42,7 +42,7 @@ class SmokeDatabase {
 
     private static void insertTask(Connection connection, String title, boolean migrated) throws SQLException {
         String sql = migrated
-                ? "INSERT INTO tasks (title, priority, done, sync_id) VALUES (?, 'MEDIUM', 0, ?)"
+                ? "INSERT INTO task_rows (title, priority, done, sync_id) VALUES (?, 'MEDIUM', 0, ?)"
                 : "INSERT INTO tasks (title, priority, done) VALUES (?, 'MEDIUM', 0)";
         try (var statement = connection.prepareStatement(sql)) {
             statement.setString(1, title);
@@ -55,7 +55,7 @@ class SmokeDatabase {
 
     private static void checkTasks(Connection connection, String... expectedTitles) throws SQLException {
         try (var statement = connection.createStatement();
-             var rows = statement.executeQuery("SELECT title, recurrence, sync_id FROM tasks ORDER BY id")) {
+             var rows = statement.executeQuery("SELECT title, recurrence, sync_id FROM task_rows ORDER BY id")) {
             for (String title : expectedTitles) {
                 if (!rows.next() || !title.equals(rows.getString("title")) || !"NONE".equals(rows.getString("recurrence"))) {
                     throw new IllegalStateException("Missing or invalid fixture: " + title);

@@ -58,7 +58,7 @@ public final class SyncingTaskRepository extends SQLiteTaskRepository {
     }
 
     private void updateUploadBlockReason(int id, String uploadBlockReason) {
-        String sql = "UPDATE tasks SET upload_block_reason = ? WHERE id = ? AND sync_account_id IS ? AND hidden = 0";
+        String sql = "UPDATE task_rows SET upload_block_reason = ? WHERE id = ? AND sync_account_id IS ? AND hidden = 0";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, uploadBlockReason);
             ps.setInt(2, id);

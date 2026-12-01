@@ -430,10 +430,58 @@ class DatabaseManagerTest {
             assertTrue(db.getConnection().getAutoCommit());
             try (Connection observer = DriverManager.getConnection("jdbc:sqlite:" + file);
                  Statement observerStmt = observer.createStatement();
-                 var rows = observerStmt.executeQuery("SELECT title FROM tasks WHERE id = " + saved.id())) {
+                 var rows = observerStmt.executeQuery("SELECT title FROM task_rows WHERE id = " + saved.id())) {
                 assertTrue(rows.next());
                 assertEquals("Saved after lock release", rows.getString(1));
                 assertFalse(rows.next());
+            }
+        }
+    }
+
+    @Test
+    void olderBuildStartupFailsClosedOnUpgradedDatabaseAndTasksViewReturnsNoRows(@TempDir Path folder) throws Exception {
+        Path upgradedFile = folder.resolve("upgraded.db");
+        try (Connection legacy = DriverManager.getConnection("jdbc:sqlite:" + upgradedFile)) {
+            writeLegacyTask(legacy);
+        }
+        try (DatabaseManager db = new DatabaseManager(upgradedFile.toUri() + "?mode=rw")) {
+            assertEquals(1, new SQLiteTaskRepository(db).findAll().size());
+        }
+
+        try (Connection olderBuild = DriverManager.getConnection("jdbc:sqlite:" + upgradedFile)) {
+            try (Statement stmt = olderBuild.createStatement();
+                 var rows = stmt.executeQuery("SELECT * FROM tasks")) {
+                assertFalse(rows.next());
+            }
+            assertThrows(SQLException.class, () -> runOriginMainStartupStatements(olderBuild));
+        }
+    }
+
+    // Exact startup statements from origin/main DatabaseManager (createTable + addMissingColumns).
+    private static void runOriginMainStartupStatements(Connection connection) throws SQLException {
+        String createTableSql = "CREATE TABLE IF NOT EXISTS tasks ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "title TEXT NOT NULL,"
+                + "description TEXT,"
+                + "due_date TEXT,"
+                + "priority TEXT,"
+                + "done INTEGER DEFAULT 0,"
+                + "created_at TEXT,"
+                + "recurrence TEXT DEFAULT 'NONE'"
+                + ")";
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute(createTableSql);
+            boolean hasRecurrence = false;
+            try (var rs = stmt.executeQuery("PRAGMA table_info(tasks)")) {
+                while (rs.next()) {
+                    if (rs.getString("name").equals("recurrence")) {
+                        hasRecurrence = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasRecurrence) {
+                stmt.execute("ALTER TABLE tasks ADD COLUMN recurrence TEXT DEFAULT 'NONE'");
             }
         }
     }

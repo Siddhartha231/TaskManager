@@ -55,7 +55,7 @@ public class DatabaseStartupTest {
         }
         try (DatabaseManager database = new DatabaseManager();
              Statement statement = database.getConnection().createStatement();
-             var row = statement.executeQuery("SELECT title, recurrence FROM tasks WHERE id = 1")) {
+             var row = statement.executeQuery("SELECT title, recurrence FROM task_rows WHERE id = 1")) {
             if (!row.next() || !"legacy-row".equals(row.getString(1)) || !"NONE".equals(row.getString(2)) || row.next()) {
                 throw new IllegalStateException("Unexpected database contents after startup");
             }

@@ -38,7 +38,7 @@ class SyncingTaskRepositoryTest {
                         transaction.insert(rejected);
                         try {
                             assertEquals(2, count(db.getConnection(), "sync_outbox"));
-                            assertEquals(2, count(db.getConnection(), "tasks"));
+                            assertEquals(2, count(db.getConnection(), "task_rows"));
                         } catch (Exception e) {
                             throw new AssertionError(e);
                         }
@@ -46,7 +46,7 @@ class SyncingTaskRepositoryTest {
                     }));
             assertEquals("Injected after both writes", failure.getMessage());
             try (var observer = DriverManager.getConnection("jdbc:sqlite:" + existing)) {
-                assertEquals(1, count(observer, "tasks"));
+                assertEquals(1, count(observer, "task_rows"));
                 assertEquals(1, count(observer, "sync_outbox"));
                 assertEquals(1, count(observer, "sync_outbox_delivery"));
                 committed = envelope(observer);
@@ -144,7 +144,7 @@ class SyncingTaskRepositoryTest {
         try (DatabaseManager db = new DatabaseManager(":memory:")) {
             UUID deviceUuid = UUID.randomUUID();
             try (var ps = db.getConnection().prepareStatement(
-                    "INSERT INTO tasks (title, priority, done, created_at, sync_id) VALUES ('Legacy null', 'MEDIUM', 0, NULL, ?)")) {
+                    "INSERT INTO task_rows (title, priority, done, created_at, sync_id) VALUES ('Legacy null', 'MEDIUM', 0, NULL, ?)")) {
                 ps.setString(1, deviceUuid.toString());
                 ps.executeUpdate();
             }

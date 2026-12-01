@@ -43,8 +43,8 @@ public class SQLiteTaskRepository implements TaskRepository {
 
     protected Task insertRow(Task task, String uploadBlockReason) {
         String sql = """
-                INSERT INTO tasks (title, description, due_date, priority, done, recurrence,
-                                   created_at, sync_id, sync_account_id, upload_block_reason)
+                INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
+                                       created_at, sync_id, sync_account_id, upload_block_reason)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -74,8 +74,8 @@ public class SQLiteTaskRepository implements TaskRepository {
 
     protected void updateRow(Task task, String uploadBlockReason) {
         String sql = """
-                UPDATE tasks SET title = ?, description = ?, due_date = ?, priority = ?,
-                                 done = ?, recurrence = ?, upload_block_reason = ?
+                UPDATE task_rows SET title = ?, description = ?, due_date = ?, priority = ?,
+                                     done = ?, recurrence = ?, upload_block_reason = ?
                 WHERE id = ? AND sync_account_id IS ? AND sync_id = ? AND hidden = 0
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -123,7 +123,7 @@ public class SQLiteTaskRepository implements TaskRepository {
 
     protected PreparedStatement scopedRow(int id) throws SQLException {
         PreparedStatement ps = conn.prepareStatement(
-                "SELECT * FROM tasks WHERE id = ? AND sync_account_id IS ? AND hidden = 0");
+                "SELECT * FROM task_rows WHERE id = ? AND sync_account_id IS ? AND hidden = 0");
         try {
             ps.setInt(1, id);
             ps.setObject(2, accountId);
@@ -139,7 +139,7 @@ public class SQLiteTaskRepository implements TaskRepository {
         synchronized (db) {
             List<Task> tasks = new ArrayList<>();
             try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT * FROM tasks WHERE sync_account_id IS ? AND hidden = 0 ORDER BY id")) {
+                    "SELECT * FROM task_rows WHERE sync_account_id IS ? AND hidden = 0 ORDER BY id")) {
                 ps.setObject(1, accountId);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -162,7 +162,7 @@ public class SQLiteTaskRepository implements TaskRepository {
     }
 
     protected void hideRow(int id) {
-        String sql = "UPDATE tasks SET hidden = 1 WHERE id = ? AND sync_account_id IS ? AND hidden = 0";
+        String sql = "UPDATE task_rows SET hidden = 1 WHERE id = ? AND sync_account_id IS ? AND hidden = 0";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, id);
             ps.setObject(2, accountId);
@@ -177,11 +177,11 @@ public class SQLiteTaskRepository implements TaskRepository {
         return db.write(() -> {
             UUID freshSyncId = UUID.randomUUID();
             String sql = """
-                    INSERT INTO tasks (title, description, due_date, priority, done, recurrence,
-                                       created_at, sync_id, sync_account_id, upload_block_reason)
+                    INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
+                                           created_at, sync_id, sync_account_id, upload_block_reason)
                     SELECT title, description, due_date, priority, done, recurrence,
                            created_at, ?, sync_account_id, upload_block_reason
-                    FROM tasks
+                    FROM task_rows
                     WHERE id = ? AND sync_account_id IS ? AND hidden = 1
                     RETURNING id
                     """;

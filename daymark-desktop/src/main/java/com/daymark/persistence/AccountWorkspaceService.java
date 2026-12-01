@@ -114,12 +114,12 @@ public final class AccountWorkspaceService {
     private List<Candidate> readCandidates() {
         String sql = """
                 SELECT t.*, next_t.id AS next_occurrence_id, parent_t.id AS parent_id
-                FROM tasks t
+                FROM task_rows t
                 LEFT JOIN sync_local_successors sls_next ON sls_next.parent_uuid = t.sync_id
-                LEFT JOIN tasks next_t ON next_t.sync_id = sls_next.successor_uuid
+                LEFT JOIN task_rows next_t ON next_t.sync_id = sls_next.successor_uuid
                     AND next_t.sync_account_id IS NULL AND next_t.hidden = 0
                 LEFT JOIN sync_local_successors sls_parent ON sls_parent.successor_uuid = t.sync_id
-                LEFT JOIN tasks parent_t ON parent_t.sync_id = sls_parent.parent_uuid
+                LEFT JOIN task_rows parent_t ON parent_t.sync_id = sls_parent.parent_uuid
                     AND parent_t.sync_account_id IS NULL AND parent_t.hidden = 0
                 WHERE t.sync_account_id IS NULL AND t.hidden = 0
                 ORDER BY t.id
@@ -217,7 +217,7 @@ public final class AccountWorkspaceService {
     private void linkRow(long accountId, Candidate candidate, boolean stopRepeating) {
         Task toLink = stopRepeating ? candidate.snapshot().withRecurrence(Recurrence.NONE) : candidate.snapshot();
         String sql = """
-                UPDATE tasks SET sync_account_id = ?, upload_block_reason = ?, recurrence = ?
+                UPDATE task_rows SET sync_account_id = ?, upload_block_reason = ?, recurrence = ?
                 WHERE id = ? AND sync_id = ? AND sync_account_id IS NULL AND hidden = 0
                 """;
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
