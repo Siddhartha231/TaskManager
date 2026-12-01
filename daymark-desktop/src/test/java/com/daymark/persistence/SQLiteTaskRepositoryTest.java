@@ -8,6 +8,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -96,5 +97,21 @@ class SQLiteTaskRepositoryTest {
 
         repo.update(task.withRecurrence(Recurrence.WEEKLY));
         assertEquals(Recurrence.WEEKLY, repo.findById(task.id()).recurrence());
+    }
+
+    @Test
+    void testInsertRejectsNullAndOutOfRangeCreatedAtWithoutWriting() {
+        Task nullCreated = new Task(0, "Missing createdAt", null, null, Priority.MEDIUM, false, null, Recurrence.NONE);
+        assertThrows(IllegalArgumentException.class, () -> repo.insert(nullCreated));
+
+        Task zeroYear = new Task(0, "Year zero", null, null, Priority.MEDIUM, false,
+                LocalDateTime.of(0, 12, 31, 23, 59), Recurrence.NONE);
+        assertThrows(IllegalArgumentException.class, () -> repo.insert(zeroYear));
+
+        Task year10000 = new Task(0, "Year 10000", null, null, Priority.MEDIUM, false,
+                LocalDateTime.of(10000, 1, 1, 0, 0), Recurrence.NONE);
+        assertThrows(IllegalArgumentException.class, () -> repo.insert(year10000));
+
+        assertTrue(repo.findAll().isEmpty());
     }
 }

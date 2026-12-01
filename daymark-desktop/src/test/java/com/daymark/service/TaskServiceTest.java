@@ -421,6 +421,33 @@ class TaskServiceTest {
     }
 
     @Test
+    void testImportRejectsNullAndOutOfRangeCreatedAtPerRow() {
+        List<Task> fromFile = List.of(
+                new Task(0, "Valid", null, null, Priority.MEDIUM, false,
+                        LocalDateTime.of(2025, 3, 12, 10, 0), Recurrence.NONE),
+                new Task(0, "Null created", null, null, Priority.LOW, false, null, Recurrence.NONE),
+                new Task(0, "Year zero created", null, null, Priority.LOW, false,
+                        LocalDateTime.of(0, 12, 31, 23, 59), Recurrence.NONE),
+                new Task(0, "Year 10000 created", null, null, Priority.LOW, false,
+                        LocalDateTime.of(10000, 1, 1, 0, 0), Recurrence.NONE),
+                new Task(0, "Also valid", null, null, Priority.HIGH, false,
+                        LocalDateTime.of(9999, 12, 31, 23, 59), Recurrence.NONE));
+
+        TaskService.ImportResult result = service.importTasks(fromFile);
+
+        assertEquals(2, result.imported());
+        assertEquals(3, result.skipped());
+        assertEquals(List.of(
+                new TaskService.ImportResult.RejectedRow(2, "Null created", "Created timestamp cannot be null"),
+                new TaskService.ImportResult.RejectedRow(3, "Year zero created",
+                        TaskValidation.CREATED_AT_OUT_OF_RANGE_MESSAGE),
+                new TaskService.ImportResult.RejectedRow(4, "Year 10000 created",
+                        TaskValidation.CREATED_AT_OUT_OF_RANGE_MESSAGE)),
+                result.rejected());
+        assertEquals(List.of("Valid", "Also valid"), service.getAllTasks().stream().map(Task::title).toList());
+    }
+
+    @Test
     void testQuickAdd() {
         Task task = service.quickAdd("essay due fri !high");
 

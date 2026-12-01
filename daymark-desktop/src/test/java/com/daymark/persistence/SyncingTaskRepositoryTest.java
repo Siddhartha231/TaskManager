@@ -604,6 +604,132 @@ class SyncingTaskRepositoryTest {
         }
     }
 
+    @Test
+    void nestedCsvImportRollsBackFailedRowWithoutLeavingTaskOrOutboxLeak() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo);
+            List<Task> csvRows = CsvTasks.fromCsv("""
+                    title,description,due_date,priority,done,recurrence
+                    Row one,first,2026-12-01,HIGH,false,NONE
+                    Row two,second,2026-12-02,MEDIUM,false,NONE
+                    """);
+
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("""
+                        CREATE TRIGGER abort_second_outbox BEFORE INSERT ON sync_outbox
+                        WHEN (SELECT count(*) FROM sync_outbox) >= 1
+                        BEGIN
+                            SELECT RAISE(ABORT, 'second outbox failed');
+                        END
+                        """);
+            }
+            TaskService.ImportResult result;
+            try {
+                result = db.write(() -> service.importTasks(csvRows));
+            } finally {
+                try (Statement stmt = db.getConnection().createStatement()) {
+                    stmt.execute("DROP TRIGGER IF EXISTS abort_second_outbox");
+                }
+            }
+
+            assertEquals(1, result.imported());
+            assertEquals(1, result.skipped());
+            assertEquals(2, result.rejected().getFirst().row());
+            assertEquals(List.of("Row one"), repo.findAll().stream().map(Task::title).toList());
+            assertEquals(1, count(db.getConnection(), "task_rows"));
+            assertEquals(1, count(db.getConnection(), "sync_outbox"));
+            assertEquals(1, count(db.getConnection(), "sync_outbox_delivery"));
+            assertEquals(repo.findAll().getFirst().syncId(), envelope(db.getConnection()).task());
+        }
+    }
+
+    @Test
+    void taskUuidUniquenessIsScopedPerAccountAndRejectsDuplicatesWithinOneAccount() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            var accounts = new AccountWorkspaceService(db);
+            long accountOne = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "alice");
+            long accountTwo = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "bob");
+            var applierOne = new RemoteChangeApplier(db, accountOne);
+            var applierTwo = new RemoteChangeApplier(db, accountTwo);
+            var repoOne = new SyncingTaskRepository(db, accountOne);
+            var repoTwo = new SyncingTaskRepository(db, accountTwo);
+
+            UUID sharedUuid = UUID.randomUUID();
+            Task one = new Task(0, "Shared UUID in account 1", null, null, Priority.MEDIUM, false,
+                    LocalDateTime.of(2026, 12, 1, 10, 0), Recurrence.NONE, sharedUuid);
+            Task two = new Task(0, "Shared UUID in account 2", null, null, Priority.HIGH, false,
+                    LocalDateTime.of(2026, 12, 1, 11, 0), Recurrence.NONE, sharedUuid);
+
+            Task savedOne = applierOne.applyConfirmedTask(one);
+            Task savedTwo = applierTwo.applyConfirmedTask(two);
+            assertNotEquals(savedOne.id(), savedTwo.id());
+            assertEquals(sharedUuid, savedOne.syncId());
+            assertEquals(sharedUuid, savedTwo.syncId());
+            assertEquals(List.of(savedOne), repoOne.findAll());
+            assertEquals(List.of(savedTwo), repoTwo.findAll());
+
+            assertThrows(IllegalStateException.class, () -> repoOne.insert(one.withTitle("Duplicate in account 1")));
+            assertEquals(List.of(savedOne), repoOne.findAll());
+            assertEquals(0, count(db.getConnection(), "sync_outbox"));
+        }
+    }
+
+    @Test
+    void insertProvisionalSuccessorValidatesParentOwnershipCompletionAndUuid() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            var accounts = new AccountWorkspaceService(db);
+            long accountOne = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "alice");
+            long accountTwo = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "bob");
+            var repoOne = new SyncingTaskRepository(db, accountOne);
+            var repoTwo = new SyncingTaskRepository(db, accountTwo);
+            var serviceOne = new TaskService(repoOne);
+
+            Task undoneParent = serviceOne.createTask("Not done yet", null, LocalDate.of(2026, 12, 1),
+                    Priority.MEDIUM, Recurrence.DAILY);
+            Task validSuccessorShape = new Task(0, "Next", null, LocalDate.of(2026, 12, 2),
+                    Priority.MEDIUM, false, LocalDateTime.of(2026, 12, 1, 12, 0), Recurrence.DAILY,
+                    SuccessorIds.forParent(undoneParent.syncId()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> repoOne.insertProvisionalSuccessor(undoneParent, validSuccessorShape));
+
+            Task missingParent = new Task(999, "Missing", null, null, Priority.LOW, true,
+                    LocalDateTime.of(2026, 12, 1, 12, 0), Recurrence.DAILY, UUID.randomUUID());
+            assertThrows(IllegalArgumentException.class, () -> repoOne.insertProvisionalSuccessor(
+                    missingParent, validSuccessorShape.withTitle("Next")
+                            .withDone(false)));
+
+            Task wrongUuidSuccessor = new Task(0, "Wrong UUID", null, LocalDate.of(2026, 12, 2),
+                    Priority.MEDIUM, false, LocalDateTime.of(2026, 12, 1, 12, 0), Recurrence.DAILY,
+                    UUID.randomUUID());
+            serviceOne.markDone(undoneParent.id());
+            Task doneParent = repoOne.findById(undoneParent.id());
+            assertThrows(IllegalArgumentException.class,
+                    () -> repoOne.insertProvisionalSuccessor(doneParent, wrongUuidSuccessor));
+
+            Task crossAccountSuccessor = new Task(0, "Cross account", null, LocalDate.of(2026, 12, 2),
+                    Priority.MEDIUM, false, LocalDateTime.of(2026, 12, 1, 12, 0), Recurrence.DAILY,
+                    SuccessorIds.forParent(doneParent.syncId()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> repoTwo.insertProvisionalSuccessor(doneParent, crossAccountSuccessor));
+
+            Task toDelete = serviceOne.createTask("Deleted parent", null, LocalDate.of(2026, 12, 1),
+                    Priority.LOW, Recurrence.DAILY);
+            repoOne.update(toDelete.withDone(true));
+            repoOne.delete(toDelete.id());
+            Task hiddenSuccessor = new Task(0, "From deleted", null, LocalDate.of(2026, 12, 2),
+                    Priority.LOW, false, LocalDateTime.of(2026, 12, 1, 12, 0), Recurrence.DAILY,
+                    SuccessorIds.forParent(toDelete.syncId()));
+            assertThrows(IllegalArgumentException.class,
+                    () -> repoOne.insertProvisionalSuccessor(toDelete.withDone(true), hiddenSuccessor));
+
+            assertEquals(2, repoOne.findAll().size());
+            assertTrue(repoTwo.findAll().isEmpty());
+        }
+    }
+
     private void assertProbeTriggerRollsBackAndRetrySucceeds(
             DatabaseManager db, String existingUri, Runnable mutation) throws Exception {
         DbSnapshot before = snapshot(db.getConnection());

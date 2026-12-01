@@ -45,8 +45,8 @@ public record OutboxOperation(UUID operationUuid, UUID taskUuid, String method,
             TaskValidation.checkDueDate(task.dueDate());
             Objects.requireNonNull(task.priority(), "priority");
             Objects.requireNonNull(task.recurrence(), "recurrence");
-            if (normalizedMethod.equals("POST") && task.createdAt() == null) {
-                throw new IllegalArgumentException("createdAt cannot be null");
+            if (normalizedMethod.equals("POST")) {
+                TaskValidation.checkCreatedAt(task.createdAt());
             }
             if (normalizedMethod.equals("POST")) {
                 Map<String, Object> values = new LinkedHashMap<>();

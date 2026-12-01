@@ -228,4 +228,40 @@ class CsvTasksTest {
         assertEquals(LocalDate.of(0, 2, 29), roundTrip.get(0).dueDate());
         assertEquals(LocalDate.of(10000, 1, 1), roundTrip.get(1).dueDate());
     }
+
+    @Test
+    void testImportRejectsOutOfRangeCreatedAtByRowAndAcceptsBoundaries() {
+        String csv = "title,created_at\n"
+                + "Year zero,0000-01-01T10:00:00\n"
+                + "Negative year,-0001-01-01T10:00:00\n"
+                + "Signed five-digit year,+10000-01-01T10:00:00\n"
+                + "Unsigned five-digit year,10000-01-01T10:00:00\n"
+                + "Padded high year,00000010000-01-01T10:00:00\n"
+                + "Earliest valid,0001-01-01T00:00:00\n"
+                + "Latest valid,9999-12-31T23:59:59\n"
+                + "Blank created,\n"
+                + "Garbage created,not-a-timestamp\n";
+
+        List<Task> tasks = CsvTasks.fromCsv(csv);
+        TaskService service = new TaskService(new InMemoryTaskRepository());
+        TaskService.ImportResult result = service.importTasks(tasks);
+
+        assertEquals(4, result.imported());
+        String reason = TaskValidation.CREATED_AT_OUT_OF_RANGE_MESSAGE;
+        assertEquals(List.of(
+                new TaskService.ImportResult.RejectedRow(1, "Year zero", reason),
+                new TaskService.ImportResult.RejectedRow(2, "Negative year", reason),
+                new TaskService.ImportResult.RejectedRow(3, "Signed five-digit year", reason),
+                new TaskService.ImportResult.RejectedRow(4, "Unsigned five-digit year", reason),
+                new TaskService.ImportResult.RejectedRow(5, "Padded high year", reason)),
+                result.rejected());
+
+        List<Task> saved = service.getAllTasks();
+        assertEquals(List.of("Earliest valid", "Latest valid", "Blank created", "Garbage created"),
+                saved.stream().map(Task::title).toList());
+        assertEquals(LocalDateTime.of(1, 1, 1, 0, 0, 0), saved.get(0).createdAt());
+        assertEquals(LocalDateTime.of(9999, 12, 31, 23, 59, 59), saved.get(1).createdAt());
+        assertNotNull(saved.get(2).createdAt());
+        assertNotNull(saved.get(3).createdAt());
+    }
 }

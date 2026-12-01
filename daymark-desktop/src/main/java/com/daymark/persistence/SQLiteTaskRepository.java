@@ -2,6 +2,7 @@ package com.daymark.persistence;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 
@@ -36,8 +37,14 @@ public abstract class SQLiteTaskRepository implements TaskRepository {
         return db.write(() -> action.apply(this));
     }
 
+    @Override
+    public void afterCommit(Runnable action) {
+        db.afterCommit(action);
+    }
+
     protected Task insertRow(Task task, UUID provisionalOf) {
         Task clean = validateEditableFields(task);
+        TaskValidation.checkCreatedAt(clean.createdAt());
         String sql = """
                 INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
                                        created_at, sync_id, sync_account_id, provisional_of)
@@ -64,12 +71,34 @@ public abstract class SQLiteTaskRepository implements TaskRepository {
     public Task insertProvisionalSuccessor(Task parent, Task successor) {
         Objects.requireNonNull(parent, "parent");
         Objects.requireNonNull(successor, "successor");
+        UUID expectedSuccessorId = SuccessorIds.forParent(parent.syncId());
+        if (!expectedSuccessorId.equals(successor.syncId())) {
+            throw new IllegalArgumentException(
+                    "Provisional successor syncId must match SuccessorIds.forParent(parent.syncId())");
+        }
         return db.write(() -> {
+            if (!isDoneParentInAccount(parent.syncId())) {
+                throw new IllegalArgumentException(
+                        "Provisional successor requires an existing completed parent task in this account");
+            }
             if (existsInAccount(successor.syncId())) {
                 return null;
             }
             return insertRow(successor, parent.syncId());
         });
+    }
+
+    private boolean isDoneParentInAccount(UUID parentSyncId) {
+        String sql = "SELECT done FROM task_rows WHERE sync_account_id = ? AND sync_id = ? AND hidden = 0";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, accountId);
+            ps.setString(2, parentSyncId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() && rs.getInt(1) == 1;
+            }
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
     }
 
     private boolean existsInAccount(UUID syncId) {

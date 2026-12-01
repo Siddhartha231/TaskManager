@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
+import static com.daymark.domain.TaskValidation.checkCreatedAt;
 import static com.daymark.domain.TaskValidation.checkDueDate;
 import static com.daymark.domain.TaskValidation.checkTitle;
 import static com.daymark.domain.TaskValidation.cleanDescription;
@@ -119,10 +120,11 @@ public class TaskService {
                         .withTitle(checkTitle(task.title()))
                         .withDescription(cleanDescription(task.description()));
                 checkDueDate(clean.dueDate());
+                checkCreatedAt(clean.createdAt());
                 repository.insert(clean);
                 imported++;
             } catch (IllegalArgumentException e) {
-                // bad title or due date: skip this row, but say which one and why
+                // bad title, due date, or creation time: skip this row, but say which one and why
                 rejected.add(new ImportResult.RejectedRow(row,
                         task.title() == null ? "" : task.title().trim(), e.getMessage()));
             } catch (IllegalStateException e) {
@@ -184,17 +186,15 @@ public class TaskService {
     }
 
     public void deleteTask(int id) {
-        Task deleted = repository.inTransaction(transaction -> {
+        repository.inTransaction(transaction -> {
             Task task = transaction.findById(id);
             if (task == null) {
                 return null;
             }
             transaction.delete(id);
+            transaction.afterCommit(() -> lastDeleted = task);
             return task;
         });
-        if (deleted != null) {
-            lastDeleted = deleted;
-        }
     }
 
     public boolean canUndoDelete() {
@@ -208,9 +208,11 @@ public class TaskService {
             return null;
         }
         Task deleted = lastDeleted;
-        Task restored = repository.inTransaction(transaction -> transaction.restoreDeleted(deleted));
-        lastDeleted = null;
-        return restored;
+        return repository.inTransaction(transaction -> {
+            Task restored = transaction.restoreDeleted(deleted);
+            transaction.afterCommit(() -> lastDeleted = null);
+            return restored;
+        });
     }
 
     // A repeating task comes back as a new task with the next due date. Returns null for a
