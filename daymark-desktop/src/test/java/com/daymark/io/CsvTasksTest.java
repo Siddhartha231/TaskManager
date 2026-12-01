@@ -142,6 +142,32 @@ class CsvTasksTest {
     }
 
     @Test
+    void testImportNormalizesFullYearPaddingWithoutChangingTheYear() {
+        String csv = "title,due_date\n"
+                + "Padded high year,00000010000-01-01\n"
+                + "Padded negative year,-00000000001-01-01\n"
+                + "Year zero,0000-01-01\n"
+                + "Padded slash year,01/01/00000010000\n"
+                + "Padded negative slash year,01/01/-00000000001\n"
+                + "Padded first year,1/2/+00000000001\n"
+                + "Ordinary date,2026-03-14\n";
+        TaskService service = new TaskService(new InMemoryTaskRepository());
+
+        TaskService.ImportResult result = service.importTasks(CsvTasks.fromCsv(csv));
+
+        assertEquals(2, result.imported());
+        String reason = TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE;
+        assertEquals(List.of(
+                new TaskService.ImportResult.RejectedRow(1, "Padded high year", reason),
+                new TaskService.ImportResult.RejectedRow(2, "Padded negative year", reason),
+                new TaskService.ImportResult.RejectedRow(3, "Year zero", reason),
+                new TaskService.ImportResult.RejectedRow(4, "Padded slash year", reason),
+                new TaskService.ImportResult.RejectedRow(5, "Padded negative slash year", reason)), result.rejected());
+        assertEquals(List.of(LocalDate.of(1, 1, 2), LocalDate.of(2026, 3, 14)),
+                service.getAllTasks().stream().map(Task::dueDate).toList());
+    }
+
+    @Test
     void testImportRejectsRecognizableOutOfRangeDatesByRow() {
         String csv = "title,due_date\n"
                 + "Year zero,0000-02-29\n"

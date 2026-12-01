@@ -26,19 +26,17 @@ import static java.time.temporal.ChronoField.YEAR;
 public class CsvTasks {
 
     private static final String HEADER = "title,description,due_date,priority,repeats,done,created_at";
-    private static final DateTimeFormatter US_DATE = DateTimeFormatter.ofPattern("M/d/uuuu")
-            .withResolverStyle(ResolverStyle.STRICT);
     private static final DateTimeFormatter US_SHORT_YEAR = new DateTimeFormatterBuilder()
             .appendPattern("M/d/")
             .appendValueReduced(YEAR, 2, 2, 2000)
             .toFormatter()
             .withResolverStyle(ResolverStyle.STRICT);
-    // LocalDate supports at most nine significant year digits.
-    private static final String OVERSIZED_YEAR = "(?<year>[+-]?0*[1-9]\\d{9,})";
-    private static final Pattern OVERSIZED_ISO_DATE =
-            Pattern.compile(OVERSIZED_YEAR + "-(?<month>\\d{2})-(?<day>\\d{2})");
-    private static final Pattern OVERSIZED_SLASH_DATE =
-            Pattern.compile("(?<month>\\d{1,2})/(?<day>\\d{1,2})/" + OVERSIZED_YEAR);
+    private static final String FULL_YEAR = "(?<year>[+-]?\\d{4,})";
+    private static final Pattern ISO_DATE =
+            Pattern.compile(FULL_YEAR + "-(?<month>\\d{2})-(?<day>\\d{2})");
+    private static final Pattern SLASH_DATE =
+            Pattern.compile("(?<month>\\d+)/(?<day>\\d+)/" + FULL_YEAR);
+    private static final Pattern EXCESS_YEAR_PADDING = Pattern.compile("^([+-]?)0+(?=\\d{4})");
 
     public static String toCsv(List<Task> tasks) {
         StringBuilder sb = new StringBuilder();
@@ -190,47 +188,37 @@ public class CsvTasks {
     // (same approach as the repository takes with malformed dates).
 
     private static LocalDate parseDate(String text) {
-        if (text.isEmpty()) {
-            return null;
+        Pattern format = text.indexOf('/') >= 0 ? SLASH_DATE : ISO_DATE;
+        Matcher parts = format.matcher(text);
+        if (parts.matches()) {
+            return parseFullYearDate(parts);
         }
-        // Java's ISO parser requires a sign on expanded years. Keep these dates for range validation.
-        if (text.matches("\\d{5,}-\\d{2}-\\d{2}")) {
-            text = "+" + text;
-        }
-        try {
-            return LocalDate.parse(text);
-        } catch (DateTimeParseException e) {
-            // spreadsheets like to turn dates into 3/14/2025
-            if (text.matches("\\d{1,2}/\\d{1,2}/\\d{5,}")) {
-                int yearStart = text.lastIndexOf('/') + 1;
-                text = text.substring(0, yearStart) + "+" + text.substring(yearStart);
-            }
-            DateTimeFormatter formatter = text.matches("\\d{1,2}/\\d{1,2}/\\d{2}")
-                    ? US_SHORT_YEAR : US_DATE;
+        if (text.matches("\\d{1,2}/\\d{1,2}/\\d{2}")) {
             try {
-                return LocalDate.parse(text, formatter);
-            } catch (DateTimeParseException e2) {
-                return oversizedDate(text);
-            }
-        }
-    }
-
-    private static LocalDate oversizedDate(String text) {
-        Matcher parts = OVERSIZED_ISO_DATE.matcher(text);
-        if (!parts.matches()) {
-            parts = OVERSIZED_SLASH_DATE.matcher(text);
-            if (!parts.matches()) {
+                return LocalDate.parse(text, US_SHORT_YEAR);
+            } catch (DateTimeParseException ex) {
                 return null;
             }
         }
-        String year = parts.group("year");
-        // Gregorian leap years repeat every 400 years. The last four digits suffice to validate the day.
-        int equivalentYear = Integer.parseInt(year.substring(year.length() - 4));
+        return null;
+    }
+
+    private static LocalDate parseFullYearDate(Matcher parts) {
+        // Keep the sign and at least four digits so full years never use the two-digit shorthand.
+        String year = EXCESS_YEAR_PADDING.matcher(parts.group("year")).replaceFirst("$1");
+        int signWidth = year.startsWith("-") || year.startsWith("+") ? 1 : 0;
         try {
-            LocalDate.of(equivalentYear, Integer.parseInt(parts.group("month")), Integer.parseInt(parts.group("day")));
+            int month = Integer.parseInt(parts.group("month"));
+            int day = Integer.parseInt(parts.group("day"));
+            if (year.length() - signWidth <= 9) {
+                return LocalDate.of(Integer.parseInt(year), month, day);
+            }
+            // Gregorian leap years repeat every 400 years. The last four digits suffice to validate the day.
+            int equivalentYear = Integer.parseInt(year.substring(year.length() - 4));
+            LocalDate.of(equivalentYear, month, day);
             // Keep valid dates beyond LocalDate's limits on the import rejection path.
             return year.startsWith("-") ? LocalDate.MIN : LocalDate.MAX;
-        } catch (DateTimeException ex) {
+        } catch (DateTimeException | NumberFormatException ex) {
             return null;
         }
     }
