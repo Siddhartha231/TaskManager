@@ -18,6 +18,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.OffsetDateTime;
@@ -33,6 +34,7 @@ import java.util.concurrent.TimeUnit;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -45,11 +47,13 @@ class DeviceGrantIT {
     private static final String DEVICE_CODE = "1234567890123456789012345678901234567890";
     private static final GitHubDeviceClient.Approved APPROVED = new GitHubDeviceClient.Approved("synthetic_github_token");
     private static final HttpClient HTTP = HttpClient.newHttpClient();
+    private static final SecureRandom RANDOM = new SecureRandom();
 
     @LocalServerPort int port;
     @Autowired DeviceAuthenticationIT.MutableClock clock;
     @Autowired JsonMapper json;
     @Autowired DataSource dataSource;
+    @Autowired DeviceGrantRepository grants;
     @MockitoBean GitHubDeviceClient github;
 
     @DynamicPropertySource
@@ -332,6 +336,236 @@ class DeviceGrantIT {
             assertEquals(1, liveGrantCountForFamily(familyId));
         } finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void signOutRevocationWaitsForConcurrentRotationAndRevokesSuccessor() throws Exception {
+        SignInResult initial = signIn();
+        UUID familyId = familyIdFor(initial.refreshToken);
+        String rotated = AuthTokens.mintToken(RANDOM);
+
+        var rotationInTransaction = new CountDownLatch(1);
+        var releaseRotation = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var rotationFuture = executor.submit(() -> grants.rotate(
+                    AuthTokens.sha256(initial.refreshToken),
+                    AuthTokens.sha256(rotated),
+                    clock.instant(),
+                    id -> true,
+                    id -> {
+                        rotationInTransaction.countDown();
+                        awaitLatch(releaseRotation);
+                        return "synthetic-access-token";
+                    }));
+            assertTrue(rotationInTransaction.await(5, TimeUnit.SECONDS));
+
+            var revocationFuture = executor.submit(() ->
+                    grants.revokeFamilyByTokenDigest(AuthTokens.sha256(initial.refreshToken), clock.instant()));
+            try {
+                awaitBlockedDatabaseSession();
+            } finally {
+                releaseRotation.countDown();
+            }
+
+            assertInstanceOf(DeviceGrantRepository.RotationOutcome.Success.class, rotationFuture.get(10, TimeUnit.SECONDS));
+            revocationFuture.get(10, TimeUnit.SECONDS);
+
+            assertEquals(0, liveGrantCountForFamily(familyId));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + initial.refreshToken, null, null));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + rotated, null, null));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void reuseDetectionRevocationWaitsForConcurrentRotationAndRevokesSuccessor() throws Exception {
+        SignInResult initial = signIn();
+        UUID familyId = familyIdFor(initial.refreshToken);
+        String second = refreshSuccess(initial.refreshToken).refreshToken;
+        clock.advance(60);
+        String third = AuthTokens.mintToken(RANDOM);
+        String unused = AuthTokens.mintToken(RANDOM);
+
+        var rotationInTransaction = new CountDownLatch(1);
+        var releaseRotation = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var rotationFuture = executor.submit(() -> grants.rotate(
+                    AuthTokens.sha256(second),
+                    AuthTokens.sha256(third),
+                    clock.instant(),
+                    id -> true,
+                    id -> {
+                        rotationInTransaction.countDown();
+                        awaitLatch(releaseRotation);
+                        return "synthetic-access-token";
+                    }));
+            assertTrue(rotationInTransaction.await(5, TimeUnit.SECONDS));
+
+            var reuseFuture = executor.submit(() -> grants.rotate(
+                    AuthTokens.sha256(initial.refreshToken),
+                    AuthTokens.sha256(unused),
+                    clock.instant(),
+                    id -> true,
+                    id -> "unused-access-token"));
+            try {
+                awaitBlockedDatabaseSession();
+            } finally {
+                releaseRotation.countDown();
+            }
+
+            assertInstanceOf(DeviceGrantRepository.RotationOutcome.Success.class, rotationFuture.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(DeviceGrantRepository.RotationOutcome.InvalidGrant.class, reuseFuture.get(10, TimeUnit.SECONDS));
+
+            assertEquals(0, liveGrantCountForFamily(familyId));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + initial.refreshToken, null, null));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + second, null, null));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + third, null, null));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + unused, null, null));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void allowListRevocationWaitsForConcurrentRotationAndRevokesAllAccountFamilies() throws Exception {
+        SignInResult firstSession = signIn();
+        SignInResult secondSession = signIn();
+        assertEquals(firstSession.accountId, secondSession.accountId);
+        UUID familyOne = familyIdFor(firstSession.refreshToken);
+        UUID familyTwo = familyIdFor(secondSession.refreshToken);
+        String rotatedOne = AuthTokens.mintToken(RANDOM);
+        String unusedTwo = AuthTokens.mintToken(RANDOM);
+
+        var rotationInTransaction = new CountDownLatch(1);
+        var releaseRotation = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var rotationFuture = executor.submit(() -> grants.rotate(
+                    AuthTokens.sha256(firstSession.refreshToken),
+                    AuthTokens.sha256(rotatedOne),
+                    clock.instant(),
+                    id -> true,
+                    id -> {
+                        rotationInTransaction.countDown();
+                        awaitLatch(releaseRotation);
+                        return "synthetic-access-token";
+                    }));
+            assertTrue(rotationInTransaction.await(5, TimeUnit.SECONDS));
+
+            var allowListRevocationFuture = executor.submit(() -> grants.rotate(
+                    AuthTokens.sha256(secondSession.refreshToken),
+                    AuthTokens.sha256(unusedTwo),
+                    clock.instant(),
+                    id -> false,
+                    id -> "unused-access-token"));
+            try {
+                awaitBlockedDatabaseSession();
+            } finally {
+                releaseRotation.countDown();
+            }
+
+            assertInstanceOf(DeviceGrantRepository.RotationOutcome.Success.class, rotationFuture.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(DeviceGrantRepository.RotationOutcome.AccountNotAllowed.class,
+                    allowListRevocationFuture.get(10, TimeUnit.SECONDS));
+
+            assertEquals(0, liveGrantCountForFamily(familyOne));
+            assertEquals(0, liveGrantCountForFamily(familyTwo));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + firstSession.refreshToken, null, null));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + rotatedOne, null, null));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + secondSession.refreshToken, null, null));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + unusedTwo, null, null));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void concurrentRotationReReadsGrantAfterAllowListRevocationCommits() throws Exception {
+        SignInResult firstSession = signIn();
+        SignInResult secondSession = signIn();
+        assertEquals(firstSession.accountId, secondSession.accountId);
+        UUID familyOne = familyIdFor(firstSession.refreshToken);
+        UUID familyTwo = familyIdFor(secondSession.refreshToken);
+        String rotatedOne = AuthTokens.mintToken(RANDOM);
+        String unusedTwo = AuthTokens.mintToken(RANDOM);
+
+        var revocationInTransaction = new CountDownLatch(1);
+        var releaseRevocation = new CountDownLatch(1);
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var allowListRevocationFuture = executor.submit(() -> grants.rotate(
+                    AuthTokens.sha256(secondSession.refreshToken),
+                    AuthTokens.sha256(unusedTwo),
+                    clock.instant(),
+                    id -> {
+                        revocationInTransaction.countDown();
+                        awaitLatch(releaseRevocation);
+                        return false;
+                    },
+                    id -> "unused-access-token"));
+            assertTrue(revocationInTransaction.await(5, TimeUnit.SECONDS));
+
+            var rotationFuture = executor.submit(() -> grants.rotate(
+                    AuthTokens.sha256(firstSession.refreshToken),
+                    AuthTokens.sha256(rotatedOne),
+                    clock.instant(),
+                    id -> true,
+                    id -> "synthetic-access-token"));
+            try {
+                awaitBlockedDatabaseSession();
+            } finally {
+                releaseRevocation.countDown();
+            }
+
+            assertInstanceOf(DeviceGrantRepository.RotationOutcome.AccountNotAllowed.class,
+                    allowListRevocationFuture.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(DeviceGrantRepository.RotationOutcome.InvalidGrant.class,
+                    rotationFuture.get(10, TimeUnit.SECONDS));
+
+            assertEquals(0, liveGrantCountForFamily(familyOne));
+            assertEquals(0, liveGrantCountForFamily(familyTwo));
+            assertInvalidGrant(sendPost(DeviceGrantController.TOKEN, "DeviceGrant " + rotatedOne, null, null));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private void awaitBlockedDatabaseSession() throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (System.nanoTime() < deadline) {
+            try (var conn = dataSource.getConnection();
+                 var stmt = conn.prepareStatement("""
+                         SELECT count(*)
+                         FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND pid <> pg_backend_pid()
+                           AND state = 'active'
+                           AND wait_event_type = 'Lock'
+                           AND array_length(pg_blocking_pids(pid), 1) > 0
+                         """);
+                 var rs = stmt.executeQuery()) {
+                rs.next();
+                if (rs.getInt(1) > 0) {
+                    return;
+                }
+            }
+            Thread.sleep(10);
+        }
+        throw new AssertionError("Expected a concurrent session to block on a PostgreSQL lock");
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Timed out waiting for concurrent test latch");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted waiting for concurrent test latch", interrupted);
         }
     }
 
