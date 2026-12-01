@@ -54,11 +54,17 @@ when verifying its task listing. Public authentication and persistence are futur
   app-data directory, and working directory to test default startup. Never open
   or modify the live database in tests or smoke checks.
 - Keep the platform data locations in the README, including
-  `%LOCALAPPDATA%\Daymark` on Windows. An existing app-data database wins even when
-  empty. Preserve the legacy source, snapshot through SQLite to include committed
-  WAL data, validate before publishing, and protect any existing destination.
-  Open existing and migrated files without create mode. Cover failure recovery
-  and reopening from a different working directory.
+  `%LOCALAPPDATA%\Daymark` on Windows. The desktop stores tasks only in
+  `daymark.db` there. If that file has an unknown or older schema, refuse to
+  open it with a clear error; never migrate, rename, or modify it. Cover
+  reopening from a different working directory.
+- Every task belongs to a signed-in Daymark account (`task_rows.sync_account_id`
+  is required). Never add device-only, unowned, or imported-legacy tasks, or any
+  flow that links or moves existing tasks into an account. Creating tasks,
+  including quick add and CSV import, always creates new tasks in the signed-in
+  account.
+- Save each task change and its outbox operation in one transaction. Keep sign-in
+  grants in the OS credential store, never in SQLite or the outbox.
 
 ## Git and CI
 
