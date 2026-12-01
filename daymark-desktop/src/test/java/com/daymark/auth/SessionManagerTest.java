@@ -35,6 +35,7 @@ class SessionManagerTest {
     private final TestCredentials credentials = new TestCredentials();
     private final AtomicInteger tokenStatus = new AtomicInteger(200);
     private final AtomicReference<String> tokenRetryAfter = new AtomicReference<>();
+    private final AtomicReference<Runnable> beforeTokenReply = new AtomicReference<>();
     private final AtomicInteger signOutStatus = new AtomicInteger(204);
     private final AtomicInteger refreshCalls = new AtomicInteger();
     private final AtomicReference<String> refreshProof = new AtomicReference<>();
@@ -51,6 +52,10 @@ class SessionManagerTest {
         server.createContext("/api/v1/auth/token", exchange -> {
             refreshCalls.incrementAndGet();
             refreshProof.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            Runnable hook = beforeTokenReply.getAndSet(null);
+            if (hook != null) {
+                hook.run();
+            }
             String retryAfter = tokenRetryAfter.get();
             if (retryAfter != null) {
                 exchange.getResponseHeaders().set("Retry-After", retryAfter);
@@ -301,6 +306,53 @@ class SessionManagerTest {
     }
 
     @Test
+    void persistentRenewalReloadsGrantFromStoreBeforeSendingRefresh() throws Exception {
+        InMemoryCredentialStore store = new InMemoryCredentialStore();
+        try (var db = database();
+             var sessions = new SessionManager(db, new AccountWorkspaceService(db), store, new DeviceAuthClient())) {
+            sessions.signIn(origin, alice());
+            store.save(origin, ALICE, "refresh-from-store");
+
+            var renewed = sessions.renew();
+            assertEquals("DeviceGrant refresh-from-store", refreshProof.get());
+            assertEquals("access-2", renewed.access().token());
+            assertEquals(Optional.of("refresh-2"), store.load(origin, ALICE));
+        }
+    }
+
+    @Test
+    void rejectedRenewalPreservesNewerGrantAndSwitchedAccountSession() throws Exception {
+        InMemoryCredentialStore store = new InMemoryCredentialStore();
+        try (var db = database();
+             var sessions = new SessionManager(db, new AccountWorkspaceService(db), store, new DeviceAuthClient())) {
+            var aliceWorkspace = sessions.signIn(origin, alice()).workspace();
+            tokenStatus.set(401);
+
+            // Case 1: another writer replaced Alice's grant in the store while refresh-1 was in flight.
+            beforeTokenReply.set(() -> store.save(origin, ALICE, "refresh-newer"));
+            var staleRejected = sessions.renew();
+            assertNull(staleRejected.workspace());
+            assertEquals("DeviceGrant refresh-1", refreshProof.get());
+            assertEquals(Optional.of("refresh-newer"), store.load(origin, ALICE));
+            assertEquals(aliceWorkspace, remembered(db).orElseThrow());
+
+            // Case 2: restore Alice with the newer grant, then switch desktop_session to Bob mid-flight.
+            var restoredAlice = sessions.restore();
+            assertEquals(aliceWorkspace, restoredAlice.workspace());
+            long bobAccountId = new AccountWorkspaceService(db).openAccount(origin, BOB, "bob");
+            store.save(origin, BOB, "bob-grant");
+            beforeTokenReply.set(() -> new DesktopSessionRepository(db).remember(bobAccountId));
+
+            var switchedRejected = sessions.renew();
+            assertNull(switchedRejected.workspace());
+            assertEquals("DeviceGrant refresh-newer", refreshProof.get());
+            assertTrue(store.load(origin, ALICE).isEmpty());
+            assertEquals(Optional.of("bob-grant"), store.load(origin, BOB));
+            assertEquals(BOB, remembered(db).orElseThrow().accountId());
+        }
+    }
+
+    @Test
     void discardClearsLocalStateWithoutRevokingTheGrantRemotely() throws Exception {
         try (var db = database(); var sessions = manager(db)) {
             sessions.signIn(origin, alice());
@@ -381,6 +433,12 @@ class SessionManagerTest {
         public void delete(String origin, UUID accountId) {
             checkAvailable();
             store.delete(origin, accountId);
+        }
+
+        @Override
+        public boolean deleteIfMatches(String origin, UUID accountId, String expectedToken) {
+            checkAvailable();
+            return store.deleteIfMatches(origin, accountId, expectedToken);
         }
 
         private void checkAvailable() {

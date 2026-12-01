@@ -25,4 +25,16 @@ public final class InMemoryCredentialStore implements CredentialStore {
     public void delete(String origin, UUID accountId) {
         entries.remove(CredentialStore.credentialKey(origin, accountId));
     }
+
+    @Override
+    public boolean deleteIfMatches(String origin, UUID accountId, String expectedToken) {
+        String key = CredentialStore.credentialKey(origin, accountId);
+        if (expectedToken == null) {
+            return !entries.containsKey(key);
+        }
+        if (entries.remove(key, expectedToken)) {
+            return true;
+        }
+        return !entries.containsKey(key);
+    }
 }

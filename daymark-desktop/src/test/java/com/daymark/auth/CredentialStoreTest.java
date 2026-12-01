@@ -6,6 +6,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -53,6 +54,14 @@ class CredentialStoreTest {
 
         // Deleting an absent entry is a no-op.
         store.delete(origin, ACCOUNT_A);
+        assertTrue(store.deleteIfMatches(origin, ACCOUNT_A, "any"));
+
+        // deleteIfMatches removes only when the stored grant matches.
+        store.save(origin, ACCOUNT_A, "grant-3");
+        assertFalse(store.deleteIfMatches(origin, ACCOUNT_A, "stale-grant"));
+        assertEquals(Optional.of("grant-3"), store.load(origin, ACCOUNT_A));
+        assertTrue(store.deleteIfMatches(origin, ACCOUNT_A, "grant-3"));
+        assertEquals(Optional.empty(), store.load(origin, ACCOUNT_A));
 
         assertThrows(IllegalArgumentException.class, () -> store.save(origin, ACCOUNT_A, " "));
         assertThrows(IllegalArgumentException.class, () -> store.save(origin, ACCOUNT_A, null));

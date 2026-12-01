@@ -98,7 +98,9 @@ public final class SessionManager implements AutoCloseable {
                     yield update(renewed.account());
                 }
                 case SignInGrants.RenewResult.SignedOut rejected -> {
-                    remembered.clear();
+                    if (rejected.grantCleared()) {
+                        remembered.clearIfAccount(active.id());
+                    }
                     reset();
                     yield signedOut(rejected.reason());
                 }
@@ -120,7 +122,7 @@ public final class SessionManager implements AutoCloseable {
         SignInGrants currentGrants = grants();
         reset();
         try {
-            remembered.clear();
+            remembered.clearIfAccount(workspace.id());
         } finally {
             currentGrants.signOut(workspace.origin(), workspace.accountId(), afterLocalCleanup);
         }
@@ -130,7 +132,7 @@ public final class SessionManager implements AutoCloseable {
     public void discard() {
         if (active != null) {
             try {
-                remembered.clear();
+                remembered.clearIfAccount(active.id());
             } finally {
                 deleteGrant();
             }
@@ -183,6 +185,16 @@ public final class SessionManager implements AutoCloseable {
 
         @Override
         public Optional<String> load(String origin, UUID accountId) {
+            if (persistent) {
+                try {
+                    Optional<String> stored = credentialStore.load(origin, accountId);
+                    token = stored.orElse(null);
+                    return stored;
+                } catch (CredentialStoreException unavailable) {
+                    persistent = false;
+                    return Optional.ofNullable(token);
+                }
+            }
             return Optional.ofNullable(token);
         }
 
@@ -206,6 +218,18 @@ public final class SessionManager implements AutoCloseable {
                 credentialStore.delete(origin, accountId);
             } catch (CredentialStoreException unavailable) {
                 // The process copy is gone. The SQLite workspace selection is cleared separately.
+            }
+        }
+
+        @Override
+        public boolean deleteIfMatches(String origin, UUID accountId, String expectedToken) {
+            if (expectedToken != null && expectedToken.equals(token)) {
+                token = null;
+            }
+            try {
+                return credentialStore.deleteIfMatches(origin, accountId, expectedToken);
+            } catch (CredentialStoreException unavailable) {
+                return true;
             }
         }
     }

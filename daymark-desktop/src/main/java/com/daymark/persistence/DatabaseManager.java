@@ -30,8 +30,12 @@ public class DatabaseManager implements AutoCloseable {
     private final List<Runnable> afterCommitHooks = new ArrayList<>();
 
     public DatabaseManager() {
-        this(appDataDirectory(System.getProperty("os.name"),
-                Path.of(System.getProperty("user.home")), System::getenv));
+        this(defaultAppDataDirectory());
+    }
+
+    public static Path defaultAppDataDirectory() {
+        return appDataDirectory(System.getProperty("os.name"),
+                Path.of(System.getProperty("user.home")), System::getenv);
     }
 
     DatabaseManager(Path dataDirectory) {

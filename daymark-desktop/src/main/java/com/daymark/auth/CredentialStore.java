@@ -16,6 +16,23 @@ public interface CredentialStore {
 
     void delete(String origin, UUID accountId);
 
+    /**
+     * Deletes the stored credential only if it currently matches {@code expectedToken}.
+     *
+     * @return {@code true} if the matching credential was deleted or absent, {@code false} if a different token is stored.
+     */
+    default boolean deleteIfMatches(String origin, UUID accountId, String expectedToken) {
+        Optional<String> current = load(origin, accountId);
+        if (current.isEmpty()) {
+            return true;
+        }
+        if (!current.get().equals(expectedToken)) {
+            return false;
+        }
+        delete(origin, accountId);
+        return true;
+    }
+
     static String credentialKey(String origin, UUID accountId) {
         Objects.requireNonNull(origin, "origin");
         Objects.requireNonNull(accountId, "accountId");

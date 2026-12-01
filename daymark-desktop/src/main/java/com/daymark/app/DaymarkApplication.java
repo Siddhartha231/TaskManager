@@ -22,6 +22,7 @@ import static java.nio.file.StandardOpenOption.CREATE_NEW;
 
 public class DaymarkApplication extends Application {
 
+    private SingleInstanceLock instanceLock;
     private DatabaseManager db;
     private AccountController accountController;
     private Path startupMarker;
@@ -32,23 +33,27 @@ public class DaymarkApplication extends Application {
     public void start(Stage stage) throws SQLException {
         String startupCheck = getParameters().getNamed().get("startup-check");
         try {
+            instanceLock = SingleInstanceLock.tryAcquire(DatabaseManager.defaultAppDataDirectory()).orElse(null);
+        } catch (IOException e) {
+            e.printStackTrace();
+            reportStartupFailure(startupCheck, "Daymark startup error",
+                    "Daymark could not open its profile lock", e.getMessage());
+            Platform.exit();
+            return;
+        }
+        if (instanceLock == null) {
+            reportStartupFailure(startupCheck, "Daymark is already running",
+                    "Another Daymark instance is already open",
+                    "Close the existing Daymark window before opening another one.");
+            Platform.exit();
+            return;
+        }
+        try {
             db = new DatabaseManager();
         } catch (IllegalStateException e) {
             e.printStackTrace();
-            if (startupCheck != null) {
-                // Report the error to the smoke script without opening a launcher dialog.
-                try {
-                    Files.writeString(Path.of(startupCheck), e.getMessage(), CREATE_NEW);
-                } catch (IOException markerFailure) {
-                    markerFailure.printStackTrace();
-                }
-            } else {
-                Alert error = new Alert(Alert.AlertType.ERROR);
-                error.setTitle("Daymark startup error");
-                error.setHeaderText("Daymark could not open your tasks");
-                error.setContentText(e.getMessage());
-                error.showAndWait();
-            }
+            reportStartupFailure(startupCheck, "Daymark startup error",
+                    "Daymark could not open your tasks", e.getMessage());
             Platform.exit();
             return;
         }
@@ -85,9 +90,21 @@ public class DaymarkApplication extends Application {
     @Override
     public void stop() throws IOException {
         if (accountController != null) {
-            accountController.closeAfterSessionWork(db::close);
-        } else if (db != null) {
-            db.close();
+            accountController.closeAfterSessionWork(() -> {
+                try {
+                    db.close();
+                } finally {
+                    closeInstanceLock();
+                }
+            });
+        } else {
+            try {
+                if (db != null) {
+                    db.close();
+                }
+            } finally {
+                closeInstanceLock();
+            }
         }
         if (startupMarker != null) {
             Files.writeString(startupMarker, startupDatabasePath, CREATE_NEW);
@@ -95,6 +112,30 @@ public class DaymarkApplication extends Application {
         if (startupRuntimeMarker != null) {
             Path runtimeHome = Path.of(System.getProperty("java.home")).toRealPath();
             Files.writeString(startupRuntimeMarker, runtimeHome.toString(), CREATE_NEW);
+        }
+    }
+
+    private void closeInstanceLock() {
+        if (instanceLock != null) {
+            instanceLock.close();
+            instanceLock = null;
+        }
+    }
+
+    private static void reportStartupFailure(String startupCheck, String title, String header, String message) {
+        if (startupCheck != null) {
+            // Report the error to the smoke script without opening a launcher dialog.
+            try {
+                Files.writeString(Path.of(startupCheck), message, CREATE_NEW);
+            } catch (IOException markerFailure) {
+                markerFailure.printStackTrace();
+            }
+        } else {
+            Alert error = new Alert(Alert.AlertType.ERROR);
+            error.setTitle(title);
+            error.setHeaderText(header);
+            error.setContentText(message);
+            error.showAndWait();
         }
     }
 

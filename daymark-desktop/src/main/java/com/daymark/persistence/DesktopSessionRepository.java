@@ -61,4 +61,17 @@ public final class DesktopSessionRepository {
             }
         });
     }
+
+    public void clearIfAccount(long syncAccountId) {
+        db.write(() -> {
+            try (var delete = db.getConnection().prepareStatement(
+                    "DELETE FROM desktop_session WHERE id = 1 AND sync_account_id = ?")) {
+                delete.setLong(1, syncAccountId);
+                delete.executeUpdate();
+                return null;
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
+        });
+    }
 }

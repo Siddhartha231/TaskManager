@@ -18,7 +18,11 @@ public final class SignInGrants {
     public sealed interface RenewResult
             permits RenewResult.Renewed, RenewResult.SignedOut, RenewResult.RetryLater {
         record Renewed(DeviceAuthClient.Account account) implements RenewResult { }
-        record SignedOut(String reason) implements RenewResult { }
+        record SignedOut(String reason, boolean grantCleared) implements RenewResult {
+            public SignedOut(String reason) {
+                this(reason, true);
+            }
+        }
         record RetryLater(int retryAfterSeconds) implements RenewResult { }
     }
 
@@ -37,9 +41,10 @@ public final class SignInGrants {
     public RenewResult renew(String origin, UUID accountId) throws IOException, InterruptedException {
         Optional<String> existing = store.load(origin, accountId);
         if (existing.isEmpty()) {
-            return new RenewResult.SignedOut("No saved Daymark sign-in grant.");
+            return new RenewResult.SignedOut("No saved Daymark sign-in grant.", true);
         }
-        return switch (client.refresh(origin, existing.get())) {
+        String presented = existing.get();
+        return switch (client.refresh(origin, presented)) {
             case DeviceAuthClient.RefreshResult.Renewed renewed -> {
                 DeviceAuthClient.Account account = renewed.account();
                 if (!accountId.equals(account.id())) {
@@ -53,8 +58,8 @@ public final class SignInGrants {
                 yield new RenewResult.Renewed(account);
             }
             case DeviceAuthClient.RefreshResult.SignedOut signedOut -> {
-                store.delete(origin, accountId);
-                yield new RenewResult.SignedOut(signedOut.error());
+                boolean cleared = store.deleteIfMatches(origin, accountId, presented);
+                yield new RenewResult.SignedOut(signedOut.error(), cleared);
             }
             case DeviceAuthClient.RefreshResult.RetryLater retryLater ->
                     new RenewResult.RetryLater(retryLater.retryAfterSeconds());
