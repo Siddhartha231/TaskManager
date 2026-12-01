@@ -4,13 +4,17 @@ import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
 
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static java.time.temporal.ChronoField.YEAR;
 
@@ -22,11 +26,19 @@ import static java.time.temporal.ChronoField.YEAR;
 public class CsvTasks {
 
     private static final String HEADER = "title,description,due_date,priority,repeats,done,created_at";
-    private static final DateTimeFormatter US_DATE = DateTimeFormatter.ofPattern("M/d/uuuu");
+    private static final DateTimeFormatter US_DATE = DateTimeFormatter.ofPattern("M/d/uuuu")
+            .withResolverStyle(ResolverStyle.STRICT);
     private static final DateTimeFormatter US_SHORT_YEAR = new DateTimeFormatterBuilder()
             .appendPattern("M/d/")
             .appendValueReduced(YEAR, 2, 2, 2000)
-            .toFormatter();
+            .toFormatter()
+            .withResolverStyle(ResolverStyle.STRICT);
+    // LocalDate supports at most nine significant year digits.
+    private static final String OVERSIZED_YEAR = "(?<year>[+-]?0*[1-9]\\d{9,})";
+    private static final Pattern OVERSIZED_ISO_DATE =
+            Pattern.compile(OVERSIZED_YEAR + "-(?<month>\\d{2})-(?<day>\\d{2})");
+    private static final Pattern OVERSIZED_SLASH_DATE =
+            Pattern.compile("(?<month>\\d{1,2})/(?<day>\\d{1,2})/" + OVERSIZED_YEAR);
 
     public static String toCsv(List<Task> tasks) {
         StringBuilder sb = new StringBuilder();
@@ -198,8 +210,28 @@ public class CsvTasks {
             try {
                 return LocalDate.parse(text, formatter);
             } catch (DateTimeParseException e2) {
+                return oversizedDate(text);
+            }
+        }
+    }
+
+    private static LocalDate oversizedDate(String text) {
+        Matcher parts = OVERSIZED_ISO_DATE.matcher(text);
+        if (!parts.matches()) {
+            parts = OVERSIZED_SLASH_DATE.matcher(text);
+            if (!parts.matches()) {
                 return null;
             }
+        }
+        String year = parts.group("year");
+        // Gregorian leap years repeat every 400 years. The last four digits suffice to validate the day.
+        int equivalentYear = Integer.parseInt(year.substring(year.length() - 4));
+        try {
+            LocalDate.of(equivalentYear, Integer.parseInt(parts.group("month")), Integer.parseInt(parts.group("day")));
+            // Keep valid dates beyond LocalDate's limits on the import rejection path.
+            return year.startsWith("-") ? LocalDate.MIN : LocalDate.MAX;
+        } catch (DateTimeException ex) {
+            return null;
         }
     }
 

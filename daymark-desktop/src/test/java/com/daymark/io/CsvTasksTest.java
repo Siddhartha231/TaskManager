@@ -122,6 +122,26 @@ class CsvTasksTest {
     }
 
     @Test
+    void testImportChecksSlashDatesWithoutAdjustingInvalidLeapDays() {
+        String csv = "title,due_date\n"
+                + "Invalid short year,2/29/25\n"
+                + "Valid short year,2/29/24\n"
+                + "Invalid full year,2/29/2025\n"
+                + "Invalid oversized year,2/29/1000000001\n";
+        TaskService service = new TaskService(new InMemoryTaskRepository());
+
+        TaskService.ImportResult result = service.importTasks(CsvTasks.fromCsv(csv));
+
+        assertEquals(4, result.imported());
+        assertTrue(result.rejected().isEmpty());
+        List<Task> saved = service.getAllTasks();
+        assertNull(saved.get(0).dueDate());
+        assertEquals(LocalDate.of(2024, 2, 29), saved.get(1).dueDate());
+        assertNull(saved.get(2).dueDate());
+        assertNull(saved.get(3).dueDate());
+    }
+
+    @Test
     void testImportRejectsRecognizableOutOfRangeDatesByRow() {
         String csv = "title,due_date\n"
                 + "Year zero,0000-02-29\n"
@@ -129,6 +149,8 @@ class CsvTasksTest {
                 + "Unsigned five-digit year,10000-01-01\n"
                 + "Slash year zero,1/1/0000\n"
                 + "Slash date beyond the range,1/1/10000\n"
+                + "Oversized ISO year,1000000000-01-01\n"
+                + "Oversized slash year,01/01/1000000000\n"
                 + "Earliest slash year,1/1/0001\n"
                 + "Two-digit zero,1/1/00\n"
                 + "Two-digit year,3/14/26\n"
@@ -145,7 +167,9 @@ class CsvTasksTest {
                 new TaskService.ImportResult.RejectedRow(2, "Signed beyond the range", reason),
                 new TaskService.ImportResult.RejectedRow(3, "Unsigned five-digit year", reason),
                 new TaskService.ImportResult.RejectedRow(4, "Slash year zero", reason),
-                new TaskService.ImportResult.RejectedRow(5, "Slash date beyond the range", reason)),
+                new TaskService.ImportResult.RejectedRow(5, "Slash date beyond the range", reason),
+                new TaskService.ImportResult.RejectedRow(6, "Oversized ISO year", reason),
+                new TaskService.ImportResult.RejectedRow(7, "Oversized slash year", reason)),
                 result.rejected());
 
         List<Task> saved = service.getAllTasks();
