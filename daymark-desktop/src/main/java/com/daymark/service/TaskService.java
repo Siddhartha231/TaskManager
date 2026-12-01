@@ -166,17 +166,19 @@ public class TaskService {
     }
 
     private void completeTask(TaskRepository transaction, Task completed) {
-        boolean hasLocalSuccessor = transaction.hasLocalSuccessor(completed);
-        if (transaction.isLinkedWorkspace() && hasLocalSuccessor && completed.recurrence() != Recurrence.NONE) {
-            throw new IllegalArgumentException("This task already has a successor from this device. "
-                    + "Set Repeats to Never before completing it again.");
+        if (transaction.isLinkedWorkspace()) {
+            // Correcting an upload-blocked task creates it on the server. A completed create has no successor.
+            boolean createsOnServer = transaction.uploadBlockReason(completed.id()) != null;
+            if (!createsOnServer) {
+                nextOccurrence(completed);
+            }
+            transaction.update(completed);
+            return;
         }
-
-        // Correcting an upload-blocked task creates it on the server. A completed create has no successor.
-        boolean createsOnServer = transaction.uploadBlockReason(completed.id()) != null;
-        Task next = hasLocalSuccessor || createsOnServer ? null : nextOccurrence(completed);
+        boolean hasLocalSuccessor = transaction.hasLocalSuccessor(completed);
+        Task next = hasLocalSuccessor ? null : nextOccurrence(completed);
         transaction.update(completed);
-        if (next != null && !transaction.isLinkedWorkspace()) {
+        if (next != null) {
             transaction.insertLocalSuccessor(completed, next);
         }
     }

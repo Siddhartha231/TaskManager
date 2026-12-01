@@ -1,6 +1,7 @@
 package com.daymark.persistence;
 
 import com.daymark.auth.DeviceAuthClient;
+import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
 
 import java.net.URI;
@@ -43,7 +44,26 @@ public final class AccountWorkspaceService {
         deviceTasks = new SQLiteTaskRepository(db);
     }
 
-    public record Candidate(int id, UUID taskUuid, String title, boolean done, String blockedReason, Task snapshot) {}
+    public record Candidate(
+            int id,
+            UUID taskUuid,
+            String title,
+            boolean done,
+            String blockedReason,
+            Task snapshot,
+            Integer nextOccurrenceId,
+            Integer parentId) {
+        public Candidate(int id, UUID taskUuid, String title, boolean done, String blockedReason, Task snapshot) {
+            this(id, taskUuid, title, done, blockedReason, snapshot, null, null);
+        }
+    }
+
+    public enum RecurringPairChoice {
+        STOP_REPEATING,
+        KEEP_PARENT_LOCAL
+    }
+
+    public record RecurringPair(Candidate parent, Candidate nextOccurrence) {}
 
     public long openAccount(String origin, UUID accountUuid, String githubLogin) {
         String normalizedOrigin = normalizeOrigin(origin);
@@ -92,13 +112,31 @@ public final class AccountWorkspaceService {
     }
 
     private List<Candidate> readCandidates() {
-        String sql = "SELECT * FROM tasks WHERE sync_account_id IS NULL AND hidden = 0 ORDER BY id";
+        String sql = """
+                SELECT t.*, next_t.id AS next_occurrence_id, parent_t.id AS parent_id
+                FROM tasks t
+                LEFT JOIN sync_local_successors sls_next ON sls_next.parent_uuid = t.sync_id
+                LEFT JOIN tasks next_t ON next_t.sync_id = sls_next.successor_uuid
+                    AND next_t.sync_account_id IS NULL AND next_t.hidden = 0
+                LEFT JOIN sync_local_successors sls_parent ON sls_parent.successor_uuid = t.sync_id
+                LEFT JOIN tasks parent_t ON parent_t.sync_id = sls_parent.parent_uuid
+                    AND parent_t.sync_account_id IS NULL AND parent_t.hidden = 0
+                WHERE t.sync_account_id IS NULL AND t.hidden = 0
+                ORDER BY t.id
+                """;
         try (PreparedStatement ps = connection.prepareStatement(sql); ResultSet result = ps.executeQuery()) {
             List<Candidate> candidates = new ArrayList<>();
             while (result.next()) {
                 Task task = deviceTasks.rowToTask(result);
-                candidates.add(new Candidate(task.id(), task.syncId(), task.title(), task.done(),
-                        blockReason(task, result.getString("due_date"), result.getString("created_at")), task));
+                candidates.add(new Candidate(
+                        task.id(),
+                        task.syncId(),
+                        task.title(),
+                        task.done(),
+                        blockReason(task, result.getString("due_date"), result.getString("created_at")),
+                        task,
+                        nullableInt(result, "next_occurrence_id"),
+                        nullableInt(result, "parent_id")));
             }
             return List.copyOf(candidates);
         } catch (SQLException e) {
@@ -106,7 +144,33 @@ public final class AccountWorkspaceService {
         }
     }
 
+    private static Integer nullableInt(ResultSet result, String column) throws SQLException {
+        int value = result.getInt(column);
+        return result.wasNull() ? null : value;
+    }
+
+    public static List<RecurringPair> findRecurringPairs(List<Candidate> selection) {
+        Map<Integer, Candidate> byId = new HashMap<>();
+        for (Candidate candidate : selection) {
+            byId.put(candidate.id(), candidate);
+        }
+        List<RecurringPair> pairs = new ArrayList<>();
+        for (Candidate candidate : selection) {
+            if (candidate.nextOccurrenceId() != null && candidate.snapshot().recurrence() != Recurrence.NONE) {
+                Candidate next = byId.get(candidate.nextOccurrenceId());
+                if (next != null) {
+                    pairs.add(new RecurringPair(candidate, next));
+                }
+            }
+        }
+        return List.copyOf(pairs);
+    }
+
     public void link(long accountId, List<Candidate> selection) {
+        link(accountId, selection, null);
+    }
+
+    public void link(long accountId, List<Candidate> selection, RecurringPairChoice pairChoice) {
         db.write(() -> {
             requireAccount(accountId);
             Map<Integer, Candidate> current = new HashMap<>();
@@ -117,8 +181,21 @@ public final class AccountWorkspaceService {
                     throw new IllegalStateException("The local tasks changed. Refresh the upload preview and try again.");
                 }
             }
+            List<RecurringPair> pairs = findRecurringPairs(selection);
+            if (!pairs.isEmpty() && pairChoice == null) {
+                throw new IllegalStateException("Choose how to handle recurring task pairs before linking.");
+            }
+            Set<Integer> pairedParentIds = new HashSet<>();
+            for (RecurringPair pair : pairs) {
+                pairedParentIds.add(pair.parent().id());
+            }
             for (Candidate candidate : selection.stream().sorted(Comparator.comparingInt(Candidate::id)).toList()) {
-                linkRow(accountId, candidate);
+                boolean isPairedParent = pairedParentIds.contains(candidate.id());
+                if (isPairedParent && pairChoice == RecurringPairChoice.KEEP_PARENT_LOCAL) {
+                    continue;
+                }
+                boolean stopRepeating = isPairedParent && pairChoice == RecurringPairChoice.STOP_REPEATING;
+                linkRow(accountId, candidate, stopRepeating);
             }
             return null;
         });
@@ -137,19 +214,21 @@ public final class AccountWorkspaceService {
         }
     }
 
-    private void linkRow(long accountId, Candidate candidate) {
+    private void linkRow(long accountId, Candidate candidate, boolean stopRepeating) {
+        Task toLink = stopRepeating ? candidate.snapshot().withRecurrence(Recurrence.NONE) : candidate.snapshot();
         String sql = """
-                UPDATE tasks SET sync_account_id = ?, upload_block_reason = ?
+                UPDATE tasks SET sync_account_id = ?, upload_block_reason = ?, recurrence = ?
                 WHERE id = ? AND sync_id = ? AND sync_account_id IS NULL AND hidden = 0
                 """;
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setLong(1, accountId);
             ps.setString(2, candidate.blockedReason());
-            ps.setInt(3, candidate.id());
-            ps.setString(4, candidate.taskUuid().toString());
+            ps.setString(3, toLink.recurrence().name());
+            ps.setInt(4, candidate.id());
+            ps.setString(5, candidate.taskUuid().toString());
             requireOneRow(ps.executeUpdate());
             if (candidate.blockedReason() == null) {
-                SQLiteOutbox.enqueue(db, accountId, "POST", candidate.snapshot());
+                SQLiteOutbox.enqueue(db, accountId, "POST", toLink);
             }
         } catch (SQLException e) {
             throw storageFailure(e);

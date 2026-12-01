@@ -151,12 +151,13 @@ public class TaskBrowser extends BorderPane {
         if (!captured.isLinkedWorkspace() || capturedWorkspace == null) return;
         try {
             List<AccountWorkspaceService.Candidate> candidates = capturedWorkspace.preview(capturedAccountId);
-            Optional<List<AccountWorkspaceService.Candidate>> selected = InitialUploadPreview.showAndWait(
+            Optional<InitialUploadPreview.Selection> selected = InitialUploadPreview.showAndWait(
                     getScene().getWindow(), accountDestination, candidates);
             if (service != captured || workspace != capturedWorkspace || selected.isEmpty()) return;
-            capturedWorkspace.link(capturedAccountId, selected.get());
+            InitialUploadPreview.Selection selection = selected.get();
+            capturedWorkspace.link(capturedAccountId, selection.candidates(), selection.pairChoice());
             loadTasks();
-            showStatus(selected.get().isEmpty() ? "No device tasks were selected"
+            showStatus(selection.candidates().isEmpty() ? "No device tasks were selected"
                     : "Selected tasks were linked locally");
         } catch (IllegalStateException ex) {
             showError("Could not review or link tasks: " + ex.getMessage());
