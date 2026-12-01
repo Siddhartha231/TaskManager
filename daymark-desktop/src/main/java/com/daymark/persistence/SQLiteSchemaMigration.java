@@ -129,12 +129,13 @@ final class SQLiteSchemaMigration {
     private static void createSyncTables(Statement statement) throws SQLException {
         statement.execute("CREATE TABLE IF NOT EXISTS sync_confirmed_tasks (" +
                 "sync_account_id INTEGER NOT NULL REFERENCES sync_accounts(id) ON DELETE CASCADE, " +
-                "task_uuid TEXT NOT NULL, version TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, " +
+                "task_uuid TEXT NOT NULL, version INTEGER NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT, " +
                 "task_json TEXT NOT NULL, PRIMARY KEY(sync_account_id,task_uuid))");
         statement.execute("CREATE TABLE IF NOT EXISTS sync_outbox (" +
                 "sequence INTEGER PRIMARY KEY AUTOINCREMENT, " +
                 "sync_account_id INTEGER NOT NULL REFERENCES sync_accounts(id), " +
-                "operation_uuid TEXT NOT NULL UNIQUE, task_uuid TEXT NOT NULL, method TEXT NOT NULL, " +
+                "operation_uuid TEXT NOT NULL UNIQUE, task_uuid TEXT NOT NULL, " +
+                "method TEXT NOT NULL CHECK(method IN ('POST','PUT','DELETE')), " +
                 "request_path TEXT NOT NULL, body BLOB, format_version INTEGER NOT NULL, " +
                 "CHECK((method = 'DELETE' AND body IS NULL) OR " +
                 "(method <> 'DELETE' AND typeof(body) = 'blob')))");
@@ -152,6 +153,10 @@ final class SQLiteSchemaMigration {
                 "ON sync_outbox(sync_account_id, sequence)");
         statement.execute("CREATE INDEX IF NOT EXISTS sync_outbox_delivery_state " +
                 "ON sync_outbox_delivery(state, sequence)");
+        statement.execute("CREATE TRIGGER IF NOT EXISTS sync_outbox_create_delivery " +
+                "AFTER INSERT ON sync_outbox BEGIN " +
+                "INSERT INTO sync_outbox_delivery(sequence, state, error_code) VALUES (NEW.sequence, 'pending', NULL); " +
+                "END");
         statement.execute("CREATE TRIGGER IF NOT EXISTS sync_outbox_immutable_update " +
                 "BEFORE UPDATE ON sync_outbox BEGIN SELECT RAISE(ABORT,'sync_outbox rows are immutable'); END");
     }

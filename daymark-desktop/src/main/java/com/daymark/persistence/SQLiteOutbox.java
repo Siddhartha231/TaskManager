@@ -33,11 +33,6 @@ public final class SQLiteOutbox {
             statement.setInt(7, operation.formatVersion());
             statement.executeUpdate();
         }
-        try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO sync_outbox_delivery (sequence, state, error_code) "
-                        + "VALUES (last_insert_rowid(), 'pending', NULL)")) {
-            statement.executeUpdate();
-        }
         return operation;
     }
 }
