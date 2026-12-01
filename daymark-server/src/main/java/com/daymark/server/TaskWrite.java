@@ -21,13 +21,14 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
             Set.of("title", "description", "due_date", "priority", "recurrence", "done");
     private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     private static final Pattern DATE_TEXT = Pattern.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}");
-    static final LocalDate MIN_DUE_DATE = LocalDate.of(1, 1, 1);
-    static final LocalDate MAX_DUE_DATE = LocalDate.of(9999, 12, 31);
+    // the range is defined once in daymark-core so the desktop and the server cannot drift apart
+    static final LocalDate MIN_DUE_DATE = TaskValidation.MIN_DUE_DATE;
+    static final LocalDate MAX_DUE_DATE = TaskValidation.MAX_DUE_DATE;
     static final ApiError.FieldError DUE_DATE_OUT_OF_RANGE = new ApiError.FieldError(
-            "due_date", "out_of_range", "Use a date from 0001-01-01 through 9999-12-31.");
+            "due_date", "out_of_range", "Use a date from " + TaskValidation.DUE_DATE_RANGE + ".");
 
     static boolean supportedDueDate(LocalDate date) {
-        return !date.isBefore(MIN_DUE_DATE) && !date.isAfter(MAX_DUE_DATE);
+        return TaskValidation.isSupportedDueDate(date);
     }
 
     static UUID uuid(String value) {
