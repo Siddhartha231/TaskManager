@@ -12,7 +12,7 @@ Each task has a UUID shared by every client and the server. The creating client 
 
 ### 2. Account-only SQLite storage
 
-Daymark opens `daymark.db` in the platform app-data directory and creates the current schema if the file is missing or empty. Startup refuses older and unknown schemas and leaves the file untouched. `task_rows.sync_account_id` is required and references `sync_accounts.id`.
+Daymark opens `daymark.db` in the platform app-data directory and creates the current schema if the file is missing or empty (stamping both `PRAGMA user_version` and Daymark's `PRAGMA application_id`). Startup checks `user_version`, `application_id`, and the expected tables and columns, refusing older and unknown schemas (including foreign schemas carrying the same version number) without modifying the file. If an existing file has a hot rollback journal after an abrupt crash (`SQLITE_READONLY_ROLLBACK` on read-only inspection), startup opens it in read-write mode without creating and runs the schema check inside `BEGIN IMMEDIATE` so only SQLite's journal recovery to the last committed state runs before refusing any unsupported schema. `task_rows.sync_account_id` is required and references `sync_accounts.id`, and task UUID uniqueness (`UNIQUE(sync_account_id, sync_id)`) is scoped per account rather than database-wide so the same task UUID can exist independently in different local accounts.
 
 ### 3. Server-controlled modification timestamps
 
@@ -88,9 +88,14 @@ account workspace, including offline. Only a rejected grant or Sign out returns
 to the home page.
 
 Desktop write transactions keep JDBC autocommit enabled and own transaction
-boundaries explicitly with SQL `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK`. If
-beginning a transaction fails (for example, on a busy lock), nothing is left
-open and the database manager stays usable for subsequent writes.
+boundaries explicitly with SQL `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK`. Nested
+writes run inside SQLite savepoints (`SAVEPOINT`, `RELEASE SAVEPOINT`, and
+`ROLLBACK TO SAVEPOINT`) so a failed inner operation rolls back cleanly without
+leaking partial state into an enclosing transaction. In-memory state transitions
+such as setting or clearing the Undo delete snapshot are deferred via after-commit
+hooks and run only after the outermost `COMMIT` succeeds. If beginning a transaction
+fails (for example, on a busy lock), nothing is left open and the database manager
+stays usable for subsequent writes.
 
 For an account workspace, each local write and its API request envelope commit
 together. The outbox stores a separate operation UUID, the API method (`POST`,
@@ -101,10 +106,12 @@ Undo restores the hidden task's fields, including its original creation time and
 due date, with a new local ID and task UUID and queues a create (`POST`).
 
 CSV import creates tasks in the signed-in account. Each accepted row gets a
-fresh task UUID and commits with one queued `POST` in its own transaction.
-An imported completed task retains its completion state and creates no next
-occurrence. If a database write fails, the import stops and earlier committed
-rows remain saved.
+fresh task UUID and commits with one queued `POST` in its own transaction (or
+savepoint when nested inside an outer write). Each row validates title, due date,
+and a non-null `created_at` within `0001-01-01` through `9999-12-31`, rejecting
+invalid rows per row before writing or queuing a `POST`. An imported completed
+task retains its completion state and creates no next occurrence. If a database
+write fails, the import stops and earlier committed rows remain saved.
 
 Completing a repeating task in an account workspace validates that the next due
 date (computed in UTC) is in range, queues the parent `PUT`, and inserts at most
@@ -112,12 +119,14 @@ one local next occurrence in the same transaction with UUID
 `SuccessorIds.forParent(parent.syncId())`, `provisional_of` set to the parent's
 sync UUID, due date from `Recurrence.nextDueDate` in UTC, UTC `created_at`, and
 no queued `POST` (the server creates it in the same event as the parent `PUT`).
-While `provisional_of` is set, `due_date` and `created_at` are local estimates
-(computed from the local UTC date at completion); the confirmed server copy
-replaces them unless a pending `PUT` from the user overrides, and
-`provisional_of` is cleared when the server copy is applied. If a row with that
-UUID already exists in the account (including hidden rows), nothing is inserted
-so undone/done toggles produce at most one successor. Later edits or deletes of
+Inserting a provisional successor requires the parent task to exist and be marked
+done in that account and the successor UUID to equal
+`SuccessorIds.forParent(parent.syncId())`. While `provisional_of` is set,
+`due_date` and `created_at` are local estimates (computed from the local UTC date
+at completion); the confirmed server copy replaces them unless a pending `PUT`
+from the user overrides, and `provisional_of` is cleared when the server copy is
+applied. If a row with that UUID already exists in the account (including hidden
+rows), nothing is inserted so undone/done toggles produce at most one successor. Later edits or deletes of
 that local next occurrence preserve `provisional_of` and queue normal `PUT` or
 `DELETE`, and undoing a delete of that next occurrence creates a fresh UUID
 with `provisional_of = NULL` and queues a `POST`.
