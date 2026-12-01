@@ -4,9 +4,11 @@ import com.daymark.auth.DeviceAuthClient.Account;
 import com.daymark.domain.Priority;
 import com.daymark.persistence.AccountWorkspaceService;
 import com.daymark.persistence.DatabaseManager;
+import com.daymark.persistence.SQLiteChangePageStore;
 import com.daymark.persistence.SQLiteOutboxStore;
 import com.daymark.persistence.SyncingTaskRepository;
 import com.daymark.service.TaskService;
+import com.daymark.sync.ChangeFeedClient;
 import com.daymark.sync.OutboundSyncEngine;
 import com.daymark.sync.OutboundSyncEngine.Binding;
 import com.daymark.sync.OutboxDeliveryClient;
@@ -39,6 +41,8 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.daymark.sync.SyncStatus.State.OFFLINE;
@@ -97,7 +101,7 @@ class DesktopLostReceiptRestartIT {
                 assertPending(outbox, queued);
 
                 var observer = new SyncObserver(OFFLINE);
-                try (var engine = new OutboundSyncEngine(outbox, new OutboxDeliveryClient(), observer)) {
+                try (var engine = engine(db, outbox, observer)) {
                     engine.activate(new Binding(1, localAccount, proxy.origin(), accountUuid), access);
                     lost = proxy.dropped.get(30, SECONDS);
                     assertEquals(new SyncStatus(OFFLINE, 1, 0, 0), observer.reached.get(30, SECONDS));
@@ -126,24 +130,26 @@ class DesktopLostReceiptRestartIT {
                 assertPending(outbox, queued);
                 assertEquals(cursor, readCursor(sqlite, localAccount));
                 var observer = new SyncObserver(SYNCED);
-                try (var engine = new OutboundSyncEngine(outbox, new OutboxDeliveryClient(), observer)) {
+                try (var engine = engine(reopened, outbox, observer)) {
                     proxy.relayResponses = true;
                     engine.activate(new Binding(2, localAccount, proxy.origin(), accountUuid), access);
-                    Attempt replay = proxy.replayed.get(30, SECONDS);
-                    assertSameRequest(lost.request(), replay.request());
-                    assertResponse(stored, replay.response());
+                    try {
+                        Attempt replay = proxy.replayed.get(30, SECONDS);
+                        assertSameRequest(lost.request(), replay.request());
+                        assertResponse(stored, replay.response());
+                        assertEquals("limit=" + ChangeFeedClient.DEFAULT_LIMIT + "&after=" + cursor,
+                                proxy.replayPull.get(30, SECONDS).getRawQuery());
+                        assertEquals(cursor, readCursor(sqlite, localAccount),
+                                "acknowledgment must leave the saved pull cursor unchanged");
+                        assertAcknowledged(sqlite, queued, stored.version());
+                    } finally {
+                        proxy.allowReplayPull.countDown();
+                    }
                     assertEquals(new SyncStatus(SYNCED, 0, 0, 0), observer.reached.get(30, SECONDS));
                 }
                 assertEquals(1, proxy.replayRequests.get());
-                assertEquals(0, sqlite.sql("SELECT count(*) FROM sync_outbox WHERE sync_account_id = ?")
-                        .param(localAccount).query(Integer.class).single());
-                assertEquals(0, sqlite.sql("SELECT count(*) FROM sync_outbox_delivery WHERE sequence = ?")
-                        .param(queued.sequence()).query(Integer.class).single());
-                assertEquals(stored.version(), sqlite.sql("""
-                        SELECT version FROM sync_confirmed_tasks WHERE sync_account_id = ? AND task_uuid = ?
-                        """).params(localAccount, queued.taskUuid().toString()).query(Long.class).single());
-                assertEquals(1, confirmedCount(sqlite, localAccount));
-                assertEquals(cursor, readCursor(sqlite, localAccount));
+                assertAcknowledged(sqlite, queued, stored.version());
+                assertEquals(pageTokens.issueChange(accountUuid, stored.version()), readCursor(sqlite, localAccount));
             }
 
             assertEquals(queued.taskUuid(), postgres.sql("SELECT task_id FROM tasks WHERE account_id = ?")
@@ -153,6 +159,12 @@ class DesktopLostReceiptRestartIT {
             assertEquals(stored.version(), postgres.sql("SELECT version FROM change_events WHERE account_id = ?")
                     .param(accountUuid).query(Long.class).single());
         }
+    }
+
+    private static OutboundSyncEngine engine(DatabaseManager db, SQLiteOutboxStore outbox, SyncObserver observer) {
+        return new OutboundSyncEngine(outbox, new SQLiteChangePageStore(db), new OutboxDeliveryClient(),
+                new ChangeFeedClient(), observer, Clock.systemUTC(), Duration.ofHours(1),
+                Executors.newSingleThreadScheduledExecutor());
     }
 
     private static void assertPending(SQLiteOutboxStore outbox, Request expected) {
@@ -165,6 +177,18 @@ class DesktopLostReceiptRestartIT {
         assertEquals(expected.method(), pending.method());
         assertEquals(expected.requestPath(), pending.requestPath());
         assertArrayEquals(expected.body(), pending.body());
+    }
+
+    private static void assertAcknowledged(JdbcClient sqlite, Request queued, long version) {
+        long account = queued.accountId();
+        assertEquals(0, sqlite.sql("SELECT count(*) FROM sync_outbox WHERE sync_account_id = ?")
+                .param(account).query(Integer.class).single());
+        assertEquals(0, sqlite.sql("SELECT count(*) FROM sync_outbox_delivery WHERE sequence = ?")
+                .param(queued.sequence()).query(Integer.class).single());
+        assertEquals(version, sqlite.sql("""
+                SELECT version FROM sync_confirmed_tasks WHERE sync_account_id = ? AND task_uuid = ?
+                """).params(account, queued.taskUuid().toString()).query(Long.class).single());
+        assertEquals(1, confirmedCount(sqlite, account));
     }
 
     private static JdbcClient sqlite(DatabaseManager db) {
@@ -217,6 +241,8 @@ class DesktopLostReceiptRestartIT {
         private final URI upstreamOrigin;
         private final CompletableFuture<Attempt> dropped = new CompletableFuture<>();
         private final CompletableFuture<Attempt> replayed = new CompletableFuture<>();
+        private final CompletableFuture<URI> replayPull = new CompletableFuture<>();
+        private final CountDownLatch allowReplayPull = new CountDownLatch(1);
         private final AtomicInteger replayRequests = new AtomicInteger();
         private volatile boolean relayResponses;
 
@@ -235,20 +261,30 @@ class DesktopLostReceiptRestartIT {
         private void forward(HttpExchange exchange) {
             boolean relay = relayResponses;
             CompletableFuture<Attempt> observation = relay ? replayed : dropped;
+            boolean pull = exchange.getRequestMethod().equals("GET")
+                    && exchange.getRequestURI().getPath().equals(ChangeController.CHANGES_PATH);
             Attempt attempt;
             try (exchange) {
                 // The first engine can retry during backoff. Keep dropping connections until it has shut down.
-                if (!relay && dropped.isDone()) return;
-                if (relay) replayRequests.incrementAndGet();
+                if (!pull && !relay && dropped.isDone()) return;
+                if (!pull && relay) replayRequests.incrementAndGet();
+                if (pull && relay) {
+                    replayPull.complete(exchange.getRequestURI());
+                    if (!allowReplayPull.await(15, SECONDS)) throw new IOException("Replay pull was not released");
+                }
                 var headers = exchange.getRequestHeaders();
                 var wire = new WireRequest(exchange.getRequestMethod(), exchange.getRequestURI().toString(),
                         headers.getFirst("Idempotency-Key"), exchange.getRequestBody().readAllBytes());
                 var request = HttpRequest.newBuilder(upstreamOrigin.resolve(wire.path())).timeout(Duration.ofSeconds(10))
-                        .header("Authorization", headers.getFirst("Authorization"))
-                        .header("Content-Type", headers.getFirst("Content-Type"))
-                        .header("Idempotency-Key", wire.key())
-                        .method(wire.method(), HttpRequest.BodyPublishers.ofByteArray(wire.body())).build();
-                var response = upstream.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                        .header("Authorization", headers.getFirst("Authorization"));
+                if (pull) {
+                    request.header("Accept", "application/json").GET();
+                } else {
+                    request.header("Content-Type", headers.getFirst("Content-Type"))
+                            .header("Idempotency-Key", wire.key())
+                            .method(wire.method(), HttpRequest.BodyPublishers.ofByteArray(wire.body()));
+                }
+                var response = upstream.send(request.build(), HttpResponse.BodyHandlers.ofByteArray());
                 attempt = new Attempt(wire, response);
                 // Closing without writing any HTTP headers drops the response after the server committed.
                 if (relay) {
@@ -256,16 +292,22 @@ class DesktopLostReceiptRestartIT {
                             .ifPresent(value -> exchange.getResponseHeaders().set("Content-Type", value));
                     exchange.sendResponseHeaders(response.statusCode(), response.body().length);
                     exchange.getResponseBody().write(response.body());
+                } else if (pull) {
+                    // Keep the first desktop offline until restart, even though its create reached the server.
+                    exchange.getResponseHeaders().set("Retry-After", "3600");
+                    exchange.sendResponseHeaders(503, -1);
                 }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
-                observation.completeExceptionally(interrupted);
+                if (pull) replayPull.completeExceptionally(interrupted);
+                else observation.completeExceptionally(interrupted);
                 return;
             } catch (IOException | RuntimeException failure) {
-                observation.completeExceptionally(failure);
+                if (pull) replayPull.completeExceptionally(failure);
+                else observation.completeExceptionally(failure);
                 return;
             }
-            observation.complete(attempt);
+            if (!pull) observation.complete(attempt);
         }
 
         @Override public void close() {
