@@ -38,9 +38,7 @@ public class TaskService {
     private final Clock clock;
 
     // the most recently deleted task, kept around so the delete can be undone
-    private DeletedTask lastDeleted;
-
-    private record DeletedTask(Task task, String uploadBlockReason) {}
+    private Task lastDeleted;
 
     public boolean isLinkedWorkspace() {
         return repository.isLinkedWorkspace();
@@ -195,14 +193,13 @@ public class TaskService {
     }
 
     public void deleteTask(int id) {
-        DeletedTask deleted = repository.inTransaction(transaction -> {
+        Task deleted = repository.inTransaction(transaction -> {
             Task task = transaction.findById(id);
             if (task == null) {
                 return null;
             }
-            String blocked = transaction.uploadBlockReason(id);
             transaction.delete(id);
-            return new DeletedTask(task, blocked);
+            return task;
         });
         if (deleted != null) {
             lastDeleted = deleted;
@@ -214,13 +211,14 @@ public class TaskService {
     }
 
     // Puts the most recently deleted task back. Returns it, or null if there is nothing to undo.
-    // (It gets a new id, everything else is the same as before - including a legacy due date,
-    // since this restores the row exactly as it was stored rather than writing a new one.)
+    // (It gets a new id, everything else is the same as before - including a legacy due date
+    // or missing created_at, since this restores the row exactly as it was stored.)
     public Task undoDelete() {
         if (lastDeleted == null) {
             return null;
         }
-        Task restored = repository.restore(lastDeleted.task().asNewTask(), lastDeleted.uploadBlockReason());
+        Task deleted = lastDeleted;
+        Task restored = repository.inTransaction(transaction -> transaction.restoreDeleted(deleted));
         lastDeleted = null;
         return restored;
     }

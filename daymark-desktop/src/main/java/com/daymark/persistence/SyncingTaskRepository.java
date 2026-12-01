@@ -2,6 +2,8 @@ package com.daymark.persistence;
 
 import com.daymark.domain.Task;
 
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 
 import static com.daymark.domain.TaskValidation.hasUnsupportedDueDate;
@@ -21,22 +23,50 @@ public final class SyncingTaskRepository extends SQLiteTaskRepository {
 
     @Override
     public Task insert(Task task) {
-        return restore(task, null);
-    }
-
-    @Override
-    public Task restore(Task task, String uploadBlockReason) {
         return db.write(() -> {
-            String blocked = uploadBlockReason;
-            if (blocked == null && hasUnsupportedDueDate(task)) {
-                blocked = AccountWorkspaceService.UNSUPPORTED_DATE;
-            }
+            String blocked = hasUnsupportedDueDate(task) ? AccountWorkspaceService.UNSUPPORTED_DATE : null;
             Task saved = insertRow(task, blocked);
             if (blocked == null) {
                 enqueue("POST", saved);
             }
             return saved;
         });
+    }
+
+    @Override
+    public Task restoreDeleted(Task deleted) {
+        return db.write(() -> {
+            Task restored = super.restoreDeleted(deleted);
+            String blocked = recomputeUploadBlockReason(restored.id(), restored);
+            updateUploadBlockReason(restored.id(), blocked);
+            if (blocked == null) {
+                enqueue("POST", restored);
+            }
+            return restored;
+        });
+    }
+
+    private String recomputeUploadBlockReason(int id, Task restored) {
+        try (PreparedStatement ps = scopedRow(id); ResultSet rs = ps.executeQuery()) {
+            if (!rs.next()) {
+                throw new IllegalStateException("The selected task changed or is no longer in this workspace.");
+            }
+            return AccountWorkspaceService.blockReason(restored, rs.getString("due_date"), rs.getString("created_at"));
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+    }
+
+    private void updateUploadBlockReason(int id, String uploadBlockReason) {
+        String sql = "UPDATE tasks SET upload_block_reason = ? WHERE id = ? AND sync_account_id IS ? AND hidden = 0";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, uploadBlockReason);
+            ps.setInt(2, id);
+            ps.setObject(3, accountId);
+            requireOneRow(ps.executeUpdate());
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
     }
 
     @Override

@@ -29,9 +29,9 @@ import static com.daymark.persistence.SQLiteTaskRepository.storageFailure;
 
 public final class AccountWorkspaceService {
     static final String UNSUPPORTED_DATE = "Change or clear the out-of-range due date before upload.";
-    private static final String INVALID_DUE_DATE = "Change or clear the malformed due date before upload.";
-    private static final String INVALID_TITLE = "Give this task a valid title before upload.";
-    private static final String INVALID_CREATED_AT = "This task has no valid historical creation timestamp.";
+    static final String INVALID_DUE_DATE = "Change or clear the malformed due date before upload.";
+    static final String INVALID_TITLE = "Give this task a valid title before upload.";
+    static final String INVALID_CREATED_AT = "This task has no valid historical creation timestamp.";
 
     private final DatabaseManager db;
     private final Connection connection;
@@ -156,7 +156,7 @@ public final class AccountWorkspaceService {
         }
     }
 
-    private static String blockReason(Task task, String rawDate, String rawCreatedAt) {
+    static String blockReason(Task task, String rawDate, String rawCreatedAt) {
         try {
             LocalDateTime.parse(rawCreatedAt == null ? "" : rawCreatedAt);
         } catch (DateTimeParseException e) {

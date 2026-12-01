@@ -15,8 +15,8 @@ public interface TaskRepository {
     // returns a copy of the task with its new id
     Task insert(Task task);
 
-    default Task restore(Task task, String uploadBlockReason) {
-        return insert(task);
+    default Task restoreDeleted(Task deleted) {
+        return insert(deleted.asNewTask());
     }
 
     void update(Task task);

@@ -121,7 +121,7 @@ public class SQLiteTaskRepository implements TaskRepository {
         }
     }
 
-    private PreparedStatement scopedRow(int id) throws SQLException {
+    protected PreparedStatement scopedRow(int id) throws SQLException {
         PreparedStatement ps = conn.prepareStatement(
                 "SELECT * FROM tasks WHERE id = ? AND sync_account_id IS ? AND hidden = 0");
         try {
@@ -170,6 +170,41 @@ public class SQLiteTaskRepository implements TaskRepository {
         } catch (SQLException e) {
             throw storageFailure(e);
         }
+    }
+
+    @Override
+    public Task restoreDeleted(Task deleted) {
+        return db.write(() -> {
+            UUID freshSyncId = UUID.randomUUID();
+            String sql = """
+                    INSERT INTO tasks (title, description, due_date, priority, done, recurrence,
+                                       created_at, sync_id, sync_account_id, upload_block_reason)
+                    SELECT title, description, due_date, priority, done, recurrence,
+                           created_at, ?, sync_account_id, upload_block_reason
+                    FROM tasks
+                    WHERE id = ? AND sync_account_id IS ? AND hidden = 1
+                    RETURNING id
+                    """;
+            int restoredId;
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setString(1, freshSyncId.toString());
+                ps.setInt(2, deleted.id());
+                ps.setObject(3, accountId);
+                try (ResultSet keys = ps.executeQuery()) {
+                    if (!keys.next()) {
+                        throw new IllegalStateException("The selected task changed or is no longer in this workspace.");
+                    }
+                    restoredId = keys.getInt(1);
+                }
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
+            Task restored = findById(restoredId);
+            if (restored == null) {
+                throw new IllegalStateException("The selected task changed or is no longer in this workspace.");
+            }
+            return restored;
+        });
     }
 
     @Override

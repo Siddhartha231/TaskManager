@@ -7,9 +7,11 @@ import com.daymark.service.TaskService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.DriverManager;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -134,6 +136,67 @@ class SyncingTaskRepositoryTest {
             service.markUndone(parent.id());
             service.markDone(parent.id());
             assertEquals(2, service.getAllTasks().size());
+        }
+    }
+
+    @Test
+    void undoRestoresStoredNullCreatedAtAndKeepsUploadBlockWithoutFakeTimestamp() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            UUID deviceUuid = UUID.randomUUID();
+            try (var ps = db.getConnection().prepareStatement(
+                    "INSERT INTO tasks (title, priority, done, created_at, sync_id) VALUES ('Legacy null', 'MEDIUM', 0, NULL, ?)")) {
+                ps.setString(1, deviceUuid.toString());
+                ps.executeUpdate();
+            }
+            var deviceService = new TaskService(new SQLiteTaskRepository(db));
+            Task original = deviceService.getAllTasks().getFirst();
+            deviceService.deleteTask(original.id());
+            Task restoredDevice = deviceService.undoDelete();
+            assertNotEquals(original.id(), restoredDevice.id());
+            assertNotEquals(deviceUuid, restoredDevice.syncId());
+
+            var accounts = new AccountWorkspaceService(db);
+            long account = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "owner");
+            var candidates = accounts.preview(account);
+            assertEquals(1, candidates.size());
+            assertEquals(restoredDevice.syncId(), candidates.getFirst().taskUuid());
+            assertEquals(AccountWorkspaceService.INVALID_CREATED_AT, candidates.getFirst().blockedReason());
+
+            // Same in a linked workspace: delete + undo keeps the block and produces zero outbox rows.
+            accounts.link(account, candidates);
+            assertEquals(0, count(db.getConnection(), "sync_outbox"));
+            var linkedService = new TaskService(new SyncingTaskRepository(db, account));
+            linkedService.deleteTask(restoredDevice.id());
+            Task restoredLinked = linkedService.undoDelete();
+            assertNotEquals(restoredDevice.syncId(), restoredLinked.syncId());
+            assertEquals(AccountWorkspaceService.INVALID_CREATED_AT, linkedService.uploadBlockReason(restoredLinked.id()));
+            assertEquals(0, count(db.getConnection(), "sync_outbox"));
+        }
+    }
+
+    @Test
+    void normalRowUndoInLinkedWorkspaceQueuesOnePostWithOriginalCreatedAt() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "owner");
+            var linkedRepo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(linkedRepo);
+            LocalDateTime originalCreatedAt = LocalDateTime.of(2024, 5, 6, 7, 8, 9);
+            Task saved = linkedRepo.insert(new Task(0, "Normal task", "notes", LocalDate.of(2026, 12, 1),
+                    Priority.HIGH, false, originalCreatedAt, Recurrence.NONE));
+            service.deleteTask(saved.id());
+            try (var stmt = db.getConnection().createStatement()) {
+                stmt.execute("DELETE FROM sync_outbox");
+            }
+
+            Task restored = service.undoDelete();
+            assertNotEquals(saved.syncId(), restored.syncId());
+            assertEquals(originalCreatedAt, restored.createdAt());
+            assertEquals(List.of("POST"), methods(db));
+            Envelope post = envelope(db.getConnection());
+            assertEquals(restored.syncId(), post.task());
+            String body = new String(post.body(), StandardCharsets.UTF_8);
+            assertTrue(body.contains("\"created_at\":\"" + originalCreatedAt + "\""), body);
         }
     }
 
