@@ -5,7 +5,9 @@ import javafx.util.StringConverter;
 
 import java.time.DateTimeException;
 import java.time.LocalDate;
+import java.time.chrono.ChronoLocalDate;
 import java.time.chrono.Chronology;
+import java.time.chrono.Era;
 import java.time.chrono.IsoChronology;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -23,6 +25,7 @@ final class DueDateConverter extends StringConverter<LocalDate> {
     private static final Pattern ISO_DATE = Pattern.compile("[+-]?\\d{4,}-\\d{2}-\\d{2}");
 
     private final Chronology chronology;
+    private final Era defaultEra;
     private final DateTimeFormatter display;
     private final DateTimeFormatter parser;
 
@@ -37,14 +40,16 @@ final class DueDateConverter extends StringConverter<LocalDate> {
         if (chronology == IsoChronology.INSTANCE) {
             pattern = pattern.replace('y', 'u');
         }
+        defaultEra = chronology == IsoChronology.INSTANCE || pattern.contains("G")
+                ? null : chronology.eras().getLast();
         String fullYearPattern = pattern.replaceAll("(?<!y)yy(?!y)", "yyyy").replaceAll("(?<!u)uu(?!u)", "uuuu");
         display = formatter(new DateTimeFormatterBuilder().appendPattern(fullYearPattern), locale);
         parser = formatter(new DateTimeFormatterBuilder().parseLenient().appendPattern(pattern), locale);
     }
 
     private DateTimeFormatter formatter(DateTimeFormatterBuilder builder, Locale locale) {
-        if (chronology != IsoChronology.INSTANCE) {
-            builder.parseDefaulting(ERA, chronology.eras().getLast().getValue());
+        if (defaultEra != null) {
+            builder.parseDefaulting(ERA, defaultEra.getValue());
         }
         return builder.toFormatter(locale).withChronology(chronology).withDecimalStyle(DecimalStyle.of(locale))
                 .withResolverStyle(ResolverStyle.STRICT);
@@ -95,17 +100,23 @@ final class DueDateConverter extends StringConverter<LocalDate> {
     }
 
     private boolean needsIsoFallback(LocalDate date) {
-        return !TaskValidation.isSupportedDueDate(date) || !canRepresent(date);
+        if (!TaskValidation.isSupportedDueDate(date)) {
+            return true;
+        }
+        ChronoLocalDate localized = localizedDate(date);
+        // A short pattern without an era would read a date from an earlier era as a different year.
+        return localized == null || (defaultEra != null && !defaultEra.equals(localized.getEra()));
     }
 
     boolean canRepresent(LocalDate date) {
-        if (date != null) {
-            try {
-                chronology.date(date);
-            } catch (DateTimeException ex) {
-                return false;
-            }
+        return date == null || localizedDate(date) != null;
+    }
+
+    private ChronoLocalDate localizedDate(LocalDate date) {
+        try {
+            return chronology.date(date);
+        } catch (DateTimeException ex) {
+            return null;
         }
-        return true;
     }
 }

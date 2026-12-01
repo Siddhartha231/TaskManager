@@ -75,6 +75,19 @@ class DueDateConverterTest {
     }
 
     @Test
+    void testIsoFallbackPreservesDatesWhenTheLocalPatternOmitsTheirEra() {
+        Locale locale = Locale.forLanguageTag("da-DK-u-ca-roc");
+        DueDateConverter converter = new DueDateConverter(locale, Chronology.ofLocale(locale));
+        LocalDate beforeMinguo = LocalDate.of(1860, 1, 1);
+        LocalDate modern = LocalDate.of(2026, 3, 14);
+
+        assertTrue(converter.canRepresent(beforeMinguo));
+        assertEquals("1860-01-01", converter.toString(beforeMinguo));
+        assertEquals(beforeMinguo, converter.fromString(converter.toString(beforeMinguo)));
+        assertEquals(modern, converter.fromString(converter.toString(modern)));
+    }
+
+    @Test
     void testBlankTextClearsTheDateAndInvalidTextIsRejected() {
         DueDateConverter converter = new DueDateConverter(Locale.US, Chronology.ofLocale(Locale.US));
 
