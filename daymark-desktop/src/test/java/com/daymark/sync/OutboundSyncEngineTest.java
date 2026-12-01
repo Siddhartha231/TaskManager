@@ -27,6 +27,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -331,6 +332,80 @@ class OutboundSyncEngineTest {
         }
     }
 
+    @Test
+    void emptyQueueWithoutOrExpiredAccessDoesNotReportSynced() throws Exception {
+        try (var db = new DatabaseManager(":memory:")) {
+            var store = new SQLiteOutboxStore(db);
+            Binding binding = bind(db, 1, "http://127.0.0.1:1");
+
+            Observer nullAccessObserver = new Observer();
+            try (var engine = engine(store, nullAccessObserver)) {
+                engine.activate(binding, null);
+                await(() -> nullAccessObserver.state(SyncStatus.State.OFFLINE)
+                        && nullAccessObserver.renewals.get() == 1);
+                assertEquals("Offline", nullAccessObserver.status.get().label());
+                assertFalse(nullAccessObserver.sawSynced.get());
+            }
+
+            Observer blankTokenObserver = new Observer();
+            try (var engine = engine(store, blankTokenObserver)) {
+                engine.activate(binding, new Account("   ", Instant.now().plusSeconds(120),
+                        binding.accountUuid(), "test"));
+                await(() -> blankTokenObserver.state(SyncStatus.State.OFFLINE)
+                        && blankTokenObserver.renewals.get() == 1);
+                assertFalse(blankTokenObserver.sawSynced.get());
+            }
+
+            Observer expiredAccessObserver = new Observer();
+            try (var engine = engine(store, expiredAccessObserver)) {
+                engine.activate(binding, new Account("expired-token", Instant.now().minusSeconds(1),
+                        binding.accountUuid(), "test"));
+                await(() -> expiredAccessObserver.state(SyncStatus.State.OFFLINE)
+                        && expiredAccessObserver.renewals.get() == 1);
+                assertEquals("expired-token", expiredAccessObserver.rejected.get());
+                assertFalse(expiredAccessObserver.sawSynced.get());
+            }
+        }
+    }
+
+    @Test
+    void emptyQueueWithValidAccessReportsSynced() throws Exception {
+        try (var db = new DatabaseManager(":memory:")) {
+            var store = new SQLiteOutboxStore(db);
+            Binding binding = bind(db, 1, "http://127.0.0.1:1");
+            Observer observer = new Observer();
+            try (var engine = engine(store, observer)) {
+                engine.activate(binding, token(binding, "valid-access"));
+                await(() -> observer.state(SyncStatus.State.SYNCED));
+                assertEquals("Synced", observer.status.get().label());
+                assertEquals(0, observer.renewals.get());
+            }
+        }
+    }
+
+    @Test
+    void emptyQueueTransitionsFromOfflineToSyncedWhenAccessIsRenewed() throws Exception {
+        try (var db = new DatabaseManager(":memory:")) {
+            var store = new SQLiteOutboxStore(db);
+            Binding binding = bind(db, 1, "http://127.0.0.1:1");
+            Observer observer = new Observer();
+            try (var engine = engine(store, observer)) {
+                engine.activate(binding, null);
+                await(() -> observer.state(SyncStatus.State.OFFLINE) && observer.renewals.get() == 1);
+                assertFalse(observer.sawSynced.get());
+
+                engine.activate(binding, null);
+                engine.triggerManualSync();
+                await(() -> observer.state(SyncStatus.State.OFFLINE));
+                assertFalse(observer.sawSynced.get());
+
+                engine.activate(binding, token(binding, "renewed-access"));
+                await(() -> observer.state(SyncStatus.State.SYNCED));
+                assertEquals("Synced", observer.status.get().label());
+            }
+        }
+    }
+
     private static OutboundSyncEngine engine(SQLiteOutboxStore store, Observer observer) {
         return new OutboundSyncEngine(store, new OutboxDeliveryClient(Duration.ofSeconds(5)), observer);
     }
@@ -393,8 +468,10 @@ class OutboundSyncEngineTest {
         final AtomicReference<String> rejected = new AtomicReference<>();
         final AtomicInteger renewals = new AtomicInteger();
         final AtomicInteger reloads = new AtomicInteger();
+        final AtomicBoolean sawSynced = new AtomicBoolean();
 
         @Override public void status(Binding binding, SyncStatus status) {
+            if (status.state() == SyncStatus.State.SYNCED) sawSynced.set(true);
             this.binding.set(binding);
             this.status.set(status);
         }

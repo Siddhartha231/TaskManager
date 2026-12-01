@@ -134,19 +134,18 @@ public final class OutboundSyncEngine implements AutoCloseable {
             CompletableFuture<DeliveryResult> response;
             synchronized (fence) {
                 if (active != session) return;
-                if (request == null) {
-                    publish(session, settled(counts, SYNCED), counts);
-                    return;
-                }
                 if (retry != null) {
                     publish(session, settled(counts, OFFLINE), counts);
                     return;
                 }
                 Account access = session.access();
-                if (access == null || access.token().isBlank() || !access.expiresAt().isAfter(Instant.now())
-                        || access.token().equals(rejectedToken)) {
-                    publish(session, settled(counts, PENDING), counts);
+                if (!hasUsableAccess(access)) {
+                    publish(session, settled(counts, counts.pending() == 0 ? OFFLINE : PENDING), counts);
                     requestRenewal(session, access == null ? null : access.token());
+                    return;
+                }
+                if (request == null) {
+                    publish(session, settled(counts, SYNCED), counts);
                     return;
                 }
                 publish(session, SYNCING, counts);
@@ -198,6 +197,15 @@ public final class OutboundSyncEngine implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private boolean hasUsableAccess(Account access) {
+        return access != null
+                && access.token() != null
+                && !access.token().isBlank()
+                && access.expiresAt() != null
+                && access.expiresAt().isAfter(Instant.now())
+                && !access.token().equals(rejectedToken);
     }
 
     private void requestRenewal(Session session, String token) {
