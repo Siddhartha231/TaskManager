@@ -26,8 +26,9 @@ public final class SyncLimits {
     public static final int MAX_ESCAPE_EXPANSION = 6;
 
     /**
-     * Maximum task write request size in bytes (2 MiB, matching the server's 2 MiB POST limit)
-     * used to bound the client's receipt buffer against a hostile server.
+     * Maximum task write request size in bytes (2 MiB), enforced by the server's 413 check on
+     * task writes and by the desktop client before enqueue, and used to bound the client's receipt
+     * buffer against a hostile server.
      */
     public static final int MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 

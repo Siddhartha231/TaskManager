@@ -3,9 +3,11 @@ package com.daymark.persistence;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.SuccessorIds;
+import com.daymark.domain.SyncLimits;
 import com.daymark.domain.Task;
 import com.daymark.io.CsvTasks;
 import com.daymark.service.TaskService;
+import com.daymark.sync.OutboxOperation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -727,6 +729,78 @@ class SyncingTaskRepositoryTest {
 
             assertEquals(2, repoOne.findAll().size());
             assertTrue(repoTwo.findAll().isEmpty());
+        }
+    }
+
+    @Test
+    void oversizedCreateAndUpdateThrowIllegalArgumentExceptionAndLeaveTasksAndOutboxUnchanged() throws Exception {
+        Path file = directory.resolve("oversized-mutations.db");
+        String existing = file.toUri() + "?mode=rw";
+        long account;
+        DbSnapshot expectedAfterSeed;
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo);
+
+            DbSnapshot emptySnapshot = snapshot(db.getConnection());
+            String oversizedDescription = "a".repeat(SyncLimits.MAX_REQUEST_BYTES);
+            assertThrows(IllegalArgumentException.class, () ->
+                    service.createTask("Too large", oversizedDescription, null, Priority.MEDIUM));
+            assertEquals(emptySnapshot, snapshot(db.getConnection()));
+            assertTrue(service.getAllTasks().isEmpty());
+
+            Task created = service.createTask("Valid task", "small", LocalDate.of(2026, 12, 1), Priority.MEDIUM);
+            expectedAfterSeed = snapshot(db.getConnection());
+
+            int putBase = OutboxOperation.fromTask("PUT", created.withDescription("x"))
+                    .body().getBytes(StandardCharsets.UTF_8).length;
+            String overLimitUpdateDescription = "x" + "a".repeat(SyncLimits.MAX_REQUEST_BYTES - putBase + 1);
+            assertThrows(IllegalArgumentException.class, () ->
+                    service.updateTask(created.withTitle("Should not save").withDescription(overLimitUpdateDescription)));
+
+            assertEquals(expectedAfterSeed, snapshot(db.getConnection()));
+            assertEquals(List.of(created), service.getAllTasks());
+            try (Connection observer = DriverManager.getConnection("jdbc:sqlite:" + existing)) {
+                assertEquals(expectedAfterSeed, snapshot(observer));
+            }
+        }
+
+        try (DatabaseManager reopened = new DatabaseManager(existing)) {
+            assertEquals(expectedAfterSeed, snapshot(reopened.getConnection()));
+        }
+    }
+
+    @Test
+    void csvImportRejectsOversizedRowAndContinuesImportingValidRows() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var service = new TaskService(new SyncingTaskRepository(db, account));
+            String oversizedDescription = "a".repeat(SyncLimits.MAX_REQUEST_BYTES);
+            List<Task> csvRows = CsvTasks.fromCsv("title,description,due_date,priority,done,recurrence\n"
+                    + "Row one,first,2026-12-01,HIGH,false,NONE\n"
+                    + "Oversized row," + oversizedDescription + ",2026-12-02,MEDIUM,false,NONE\n"
+                    + "Row three,third,2026-12-03,LOW,false,NONE\n");
+
+            TaskService.ImportResult result = service.importTasks(csvRows);
+
+            assertEquals(2, result.imported());
+            assertEquals(1, result.skipped());
+            assertEquals(1, result.rejected().size());
+            assertEquals(2, result.rejected().getFirst().row());
+            assertEquals("Oversized row", result.rejected().getFirst().title());
+            assertTrue(result.rejected().getFirst().reason().contains("2 MiB"),
+                    result.rejected().getFirst().reason());
+
+            assertEquals(List.of("Row one", "Row three"),
+                    service.getAllTasks().stream().map(Task::title).toList());
+            assertEquals(2, count(db.getConnection(), "task_rows"));
+            assertEquals(2, count(db.getConnection(), "sync_outbox"));
+            assertEquals(2, count(db.getConnection(), "sync_outbox_delivery"));
+            assertEquals(List.of("POST", "POST"), methods(db));
         }
     }
 

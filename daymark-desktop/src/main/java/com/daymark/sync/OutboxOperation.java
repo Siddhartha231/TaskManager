@@ -1,10 +1,12 @@
 package com.daymark.sync;
 
+import com.daymark.domain.SyncLimits;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -25,6 +27,11 @@ public record OutboxOperation(UUID operationUuid, UUID taskUuid, String method,
         Objects.requireNonNull(body, "body");
         if (formatVersion != CURRENT_FORMAT_VERSION) {
             throw new IllegalArgumentException("Unsupported outbox format version: " + formatVersion);
+        }
+        int bodyBytes = body.getBytes(StandardCharsets.UTF_8).length;
+        if (bodyBytes > SyncLimits.MAX_REQUEST_BYTES) {
+            throw new IllegalArgumentException("Task sync payload exceeds the 2 MiB limit ("
+                    + bodyBytes + " bytes > " + SyncLimits.MAX_REQUEST_BYTES + " bytes).");
         }
     }
 

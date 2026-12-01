@@ -23,6 +23,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -168,6 +169,50 @@ class OutboundSyncEngineTest {
                 long firstAttempt = attemptsAt.remove();
                 assertTrue(attemptsAt.remove() - firstAttempt >= TimeUnit.MILLISECONDS.toNanos(900));
                 assertEquals("Local change", tasks.findById(first.id()).title());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void marks413PayloadTooLargeFailedAndBlocksDependentOperations() throws Exception {
+        var requests = new LinkedBlockingQueue<Wire>();
+        HttpServer server = server(exchange -> {
+            Wire wire = capture(exchange);
+            requests.add(wire);
+            if (wire.method().equals("POST") && wire.body().contains("\"Oversized\"")) {
+                byte[] error = "{\"code\":\"payload_too_large\",\"message\":\"Request body exceeds the 2 MiB limit.\"}"
+                        .getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(413, error.length);
+                try (var output = exchange.getResponseBody()) {
+                    output.write(error);
+                }
+            } else {
+                replyCreate(exchange, wire);
+            }
+        });
+        try (var db = new DatabaseManager(":memory:")) {
+            var store = new SQLiteOutboxStore(db);
+            Binding binding = bind(db, 1, origin(server));
+            Observer observer = new Observer();
+            var tasks = new SyncingTaskRepository(db, binding.syncAccountId());
+            Task failed = tasks.insert(new Task("Oversized", null, null, Priority.MEDIUM));
+            tasks.update(failed.withTitle("Dependent update"));
+            Task independent = tasks.insert(new Task("Independent", null, null, Priority.LOW));
+            try (var engine = engine(store, observer)) {
+                engine.activate(binding, token(binding, "test-access"));
+                await(() -> new SQLiteOutboxStore.Counts(0, 1, 1).equals(store.counts(binding.syncAccountId()))
+                        && observer.state(SyncStatus.State.ATTENTION_NEEDED));
+                assertEquals(2, requests.size());
+                assertTrue(requests.remove().body().contains(failed.syncId().toString()));
+                assertTrue(requests.remove().body().contains(independent.syncId().toString()));
+                List<SQLiteOutboxStore.Issue> issues = store.issues(binding.syncAccountId());
+                assertEquals(2, issues.size());
+                assertEquals("failed", issues.get(0).state());
+                assertEquals("payload_too_large", issues.get(0).errorCode());
+                assertEquals("blocked", issues.get(1).state());
+                assertEquals("blocked_by_prior_failure", issues.get(1).errorCode());
             }
         } finally {
             server.stop(0);

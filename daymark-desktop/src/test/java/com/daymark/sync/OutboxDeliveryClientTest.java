@@ -108,6 +108,23 @@ class OutboxDeliveryClientTest {
             assertInstanceOf(OutboxDeliveryClient.TransportFailure.class, client.send(origin, "s", request("POST")).get());
         }
     }
+
+    @Test void classifies413PayloadTooLargeAsTerminalFailure() throws Exception {
+        var payload = new AtomicReference<>("{\"code\":\"payload_too_large\",\"message\":\"Too large\"}");
+        String origin = serve(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, 413, payload.get());
+        });
+        try (var client = new OutboxDeliveryClient()) {
+            assertEquals(new OutboxDeliveryClient.TerminalFailure("payload_too_large"),
+                    client.send(origin, "s", request("POST")).get());
+            assertEquals(new OutboxDeliveryClient.TerminalFailure("payload_too_large"),
+                    client.send(origin, "s", request("PUT")).get());
+            payload.set("{\"message\":\"Fallback code\"}");
+            assertEquals(new OutboxDeliveryClient.TerminalFailure("http_413"),
+                    client.send(origin, "s", request("POST")).get());
+        }
+    }
     @Test void invalidSuccessReceiptsAreRetryableTransportFailures() throws Exception {
         var payload = new AtomicReference<String>();
         String origin = serve(exchange -> {

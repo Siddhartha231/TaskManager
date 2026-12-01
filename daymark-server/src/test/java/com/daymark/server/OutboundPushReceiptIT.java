@@ -1,5 +1,6 @@
 package com.daymark.server;
 
+import com.daymark.domain.SyncLimits;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -9,10 +10,12 @@ import org.springframework.test.context.DynamicPropertySource;
 import tools.jackson.databind.json.JsonMapper;
 
 import javax.sql.DataSource;
+import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.UUID;
 
@@ -103,6 +106,79 @@ class OutboundPushReceiptIT {
         assertReplay(bobCreated, request(bob, "POST", TASKS, key, bobBody));
         assertTotals(alice, 2, 3, 3);
         assertTotals(bob, 1, 1, 1);
+    }
+
+    @Test
+    void enforcesRequestSizeLimitOnPostAndPutIncludingChunkedBodiesBeforeReceiptLookup() throws Exception {
+        UUID account = account();
+        UUID task = UUID.randomUUID();
+        UUID exactPostKey = UUID.randomUUID();
+        UUID exactPutKey = UUID.randomUUID();
+
+        String exactCreate = sizedCreateBody(task, SyncLimits.MAX_REQUEST_BYTES);
+        var created = request(account, "POST", TASKS, exactPostKey, exactCreate);
+        assertStatus(created, 201);
+        assertEquals("Exact limit", json.readTree(created.body()).path("title").stringValue());
+
+        String exactUpdate = sizedUpdateBody(SyncLimits.MAX_REQUEST_BYTES);
+        var updated = request(account, "PUT", TASKS + "/" + task, exactPutKey, exactUpdate);
+        assertStatus(updated, 200);
+        assertEquals("Exact put", json.readTree(updated.body()).path("title").stringValue());
+        assertTotals(account, 1, 2, 2);
+
+        String oversizedCreate = sizedCreateBody(UUID.randomUUID(), SyncLimits.MAX_REQUEST_BYTES + 1);
+        String oversizedUpdate = sizedUpdateBody(SyncLimits.MAX_REQUEST_BYTES + 1);
+
+        // Content-Length and chunked bodies over 2 MiB must return 413 payload_too_large before any DB/receipt work,
+        // even when reusing a previously committed Idempotency-Key.
+        assertError(request(account, "POST", TASKS, UUID.randomUUID(), oversizedCreate), 413, "payload_too_large");
+        assertError(request(account, "POST", TASKS, exactPostKey, oversizedCreate), 413, "payload_too_large");
+        assertError(requestChunked(account, "POST", TASKS, UUID.randomUUID(), oversizedCreate), 413, "payload_too_large");
+
+        assertError(request(account, "PUT", TASKS + "/" + task, UUID.randomUUID(), oversizedUpdate),
+                413, "payload_too_large");
+        assertError(request(account, "PUT", TASKS + "/" + task, exactPutKey, oversizedUpdate),
+                413, "payload_too_large");
+        assertError(requestChunked(account, "PUT", TASKS + "/" + task, UUID.randomUUID(), oversizedUpdate),
+                413, "payload_too_large");
+
+        assertTotals(account, 1, 2, 2);
+        assertReplay(updated, request(account, "PUT", TASKS + "/" + task, exactPutKey, exactUpdate));
+    }
+
+    private static String sizedCreateBody(UUID taskId, int targetBytes) {
+        String prefix = "{\"id\":\"" + taskId + "\",\"created_at\":\"2026-02-28T09:00:00\","
+                + "\"title\":\"Exact limit\",\"description\":\"";
+        String suffix = "\"}";
+        int fill = targetBytes - prefix.getBytes(StandardCharsets.UTF_8).length
+                - suffix.getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(fill > 0);
+        String body = prefix + "a".repeat(fill) + suffix;
+        assertEquals(targetBytes, body.getBytes(StandardCharsets.UTF_8).length);
+        return body;
+    }
+
+    private static String sizedUpdateBody(int targetBytes) {
+        String prefix = "{\"title\":\"Exact put\",\"description\":\"";
+        String suffix = "\",\"due_date\":null,\"priority\":\"MEDIUM\",\"recurrence\":\"NONE\",\"done\":false}";
+        int fill = targetBytes - prefix.getBytes(StandardCharsets.UTF_8).length
+                - suffix.getBytes(StandardCharsets.UTF_8).length;
+        assertTrue(fill > 0);
+        String body = prefix + "a".repeat(fill) + suffix;
+        assertEquals(targetBytes, body.getBytes(StandardCharsets.UTF_8).length);
+        return body;
+    }
+
+    private HttpResponse<String> requestChunked(UUID account, String method, String path, UUID key, String body)
+            throws Exception {
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        var builder = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
+                .timeout(Duration.ofSeconds(20)).header("Authorization", "Bearer " + tokens.issue(account))
+                .header("Idempotency-Key", key.toString())
+                .header("Content-Type", "application/json");
+        return HTTP.send(builder.method(method,
+                HttpRequest.BodyPublishers.ofInputStream(() -> new ByteArrayInputStream(bytes))).build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private UUID account() throws Exception {

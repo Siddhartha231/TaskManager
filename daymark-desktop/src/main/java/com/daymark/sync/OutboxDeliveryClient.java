@@ -118,7 +118,8 @@ public final class OutboxDeliveryClient implements AutoCloseable {
             }).orElse(30L);
             return new RetryLater(Duration.ofSeconds(seconds));
         }
-        if (status == 400 || status == 403 || status == 404 || status == 409 || status == 415 || status == 422) {
+        if (status == 400 || status == 403 || status == 404 || status == 409
+                || status == 413 || status == 415 || status == 422) {
             String code = "http_" + status;
             try {
                 JsonNode error = json.readTree(response.body());

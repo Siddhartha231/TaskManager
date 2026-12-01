@@ -249,7 +249,8 @@ class OpenApiDocumentation {
     }
 
     private static ApiResponses writeBodyErrors(ApiResponses responses) {
-        return responses.addApiResponse("415", json("Error", "unsupported_media_type: send application/json."))
+        return responses.addApiResponse("413", json("Error", "payload_too_large: request body exceeds the 2 MiB limit."))
+                .addApiResponse("415", json("Error", "unsupported_media_type: send application/json."))
                 .addApiResponse("422", json("ValidationError", "validation_failed: well-formed JSON violates the task write rules."));
     }
 

@@ -2,6 +2,7 @@ package com.daymark.persistence;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SyncLimits;
 import com.daymark.domain.Task;
 import com.daymark.sync.OutboxOperation;
 import org.junit.jupiter.api.Test;
@@ -144,6 +145,27 @@ class SQLiteOutboxTest {
         assertEquals("/api/v1/tasks/" + taskUuid, delete.requestPath());
         assertEquals("", delete.body());
         assertThrows(IllegalArgumentException.class, () -> OutboxOperation.fromTask("PATCH", task));
+    }
+
+    @Test
+    void rejectsOversizedCreateAndUpdatePayloadsWithIllegalArgumentException() {
+        UUID taskUuid = UUID.randomUUID();
+        Task base = new Task(19, "Task", "x", null, Priority.MEDIUM, false,
+                LocalDateTime.of(2026, 1, 2, 3, 4), Recurrence.NONE, taskUuid);
+
+        int postBase = OutboxOperation.fromTask("POST", base).body().getBytes(StandardCharsets.UTF_8).length;
+        String exactPostDesc = "x" + "a".repeat(SyncLimits.MAX_REQUEST_BYTES - postBase);
+        OutboxOperation exactPost = OutboxOperation.fromTask("POST", base.withDescription(exactPostDesc));
+        assertEquals(SyncLimits.MAX_REQUEST_BYTES, exactPost.body().getBytes(StandardCharsets.UTF_8).length);
+        assertThrows(IllegalArgumentException.class,
+                () -> OutboxOperation.fromTask("POST", base.withDescription(exactPostDesc + "a")));
+
+        int putBase = OutboxOperation.fromTask("PUT", base).body().getBytes(StandardCharsets.UTF_8).length;
+        String exactPutDesc = "x" + "a".repeat(SyncLimits.MAX_REQUEST_BYTES - putBase);
+        OutboxOperation exactPut = OutboxOperation.fromTask("PUT", base.withDescription(exactPutDesc));
+        assertEquals(SyncLimits.MAX_REQUEST_BYTES, exactPut.body().getBytes(StandardCharsets.UTF_8).length);
+        assertThrows(IllegalArgumentException.class,
+                () -> OutboxOperation.fromTask("PUT", base.withDescription(exactPutDesc + "a")));
     }
 
     private OutboxOperation enqueue(DatabaseManager database, Task task, String method) {

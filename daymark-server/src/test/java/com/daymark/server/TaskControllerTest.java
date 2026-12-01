@@ -2,6 +2,7 @@ package com.daymark.server;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SyncLimits;
 import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -29,8 +30,11 @@ import java.util.UUID;
 import static com.daymark.server.TaskController.TASKS_PATH;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -183,6 +187,29 @@ class TaskControllerTest {
                     .andExpect(jsonPath("$.code").value("invalid_limit"))
                     .andExpect(jsonPath("$.message").isString());
         }
+    }
+
+    @Test
+    void rejectsOversizedCreateAndUpdateRequestsBeforeMutationService() throws Exception {
+        byte[] oversized = new byte[SyncLimits.MAX_REQUEST_BYTES + 1];
+        java.util.Arrays.fill(oversized, (byte) ' ');
+        mvc.perform(post(TASKS_PATH).with(account(FIRST_ACCOUNT))
+                        .header(TaskController.IDEMPOTENCY_KEY, UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(oversized))
+                .andExpect(status().isContentTooLarge())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.code").value("payload_too_large"))
+                .andExpect(jsonPath("$.message").isString());
+        mvc.perform(put(TASKS_PATH + "/" + FIRST_TASK).with(account(FIRST_ACCOUNT))
+                        .header(TaskController.IDEMPOTENCY_KEY, UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(oversized))
+                .andExpect(status().isContentTooLarge())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(jsonPath("$.code").value("payload_too_large"))
+                .andExpect(jsonPath("$.message").isString());
+        verifyNoInteractions(mutationService);
     }
 
     private void assertUnauthorized(ResultActions response) throws Exception {

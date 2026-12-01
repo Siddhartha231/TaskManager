@@ -34,6 +34,11 @@ final class ApiException extends RuntimeException {
         return new ApiException(HttpStatus.BAD_REQUEST, code, message);
     }
 
+    static ApiException payloadTooLarge() {
+        return new ApiException(HttpStatus.CONTENT_TOO_LARGE, "payload_too_large",
+                "Request body exceeds the 2 MiB limit.");
+    }
+
     static ApiException validation(List<ApiError.FieldError> errors) {
         return new ApiException(HttpStatus.UNPROCESSABLE_CONTENT,
                 new ApiError("validation_failed", "One or more task fields are invalid.", List.copyOf(errors)));
