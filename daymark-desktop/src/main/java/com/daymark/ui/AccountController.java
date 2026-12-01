@@ -6,6 +6,7 @@ import com.daymark.auth.DeviceAuthClient.Session;
 import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
+import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.Label;
 import javafx.scene.control.Menu;
@@ -14,7 +15,6 @@ import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.layout.VBox;
 import javafx.stage.Modality;
 import javafx.stage.Stage;
-import javafx.scene.Scene;
 import javafx.util.Duration;
 
 import java.time.Instant;
@@ -22,9 +22,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.BiConsumer;
 
 /** Owns in-memory account state and the lifetime of the sign-in dialog. */
 public final class AccountController implements AutoCloseable {
@@ -48,6 +48,7 @@ public final class AccountController implements AutoCloseable {
     private final java.util.List<DeviceAuthClient> retiredClients = new java.util.ArrayList<>();
     private Session session;
     private Account account;
+    private boolean needsSignIn;
     private ScheduledFuture<?> pending;
     private Stage dialog;
     private Label message;
@@ -73,12 +74,14 @@ public final class AccountController implements AutoCloseable {
 
     public Menu menu() { return menu; }
 
+    public boolean needsSignIn() { return needsSignIn; }
+
     public void setAccountCallbacks(BiConsumer<Account, String> signedIn, Runnable signedOut) {
         this.signedIn = signedIn == null ? (account, origin) -> { } : signedIn;
         this.signedOut = signedOut == null ? () -> { } : signedOut;
     }
 
-    private void showSignIn() {
+    public void showSignIn() {
         if (dialog != null) { dialog.toFront(); return; }
         dialog = new Stage();
         dialog.setTitle("Sign in with GitHub");
@@ -107,7 +110,7 @@ public final class AccountController implements AutoCloseable {
     private void begin() {
         cancelAttempt();
         final long attempt = generation;
-        message.setText("Starting GitHub sign-in...\n\nYour tasks are stored on this device.");
+        message.setText("Starting GitHub sign-in...");
         retryButton.setVisible(false);
         browserButton.setDisable(true);
         String origin = System.getProperty("daymark.api-origin", "http://127.0.0.1:8080");
@@ -176,12 +179,13 @@ public final class AccountController implements AutoCloseable {
                     if (result.account() == null) { schedulePoll(attempt, result.retrySeconds()); return; }
                     account = result.account();
                     session = null;
+                    needsSignIn = false;
                     status.setText("Signed in as " + account.login());
                     signIn.setDisable(true);
                     signOut.setDisable(false);
                     long millis = Math.max(1, java.time.Duration.between(Instant.now(), account.expiresAt()).toMillis());
                     expiry.setDuration(Duration.millis(millis));
-                    expiry.setOnFinished(event -> signOut());
+                    expiry.setOnFinished(event -> expireSession());
                     expiry.playFromStart();
                     signedIn.accept(account, authenticatedOrigin);
                     dialog.close();
@@ -192,21 +196,35 @@ public final class AccountController implements AutoCloseable {
         }, delay, TimeUnit.MILLISECONDS);
     }
 
+    private void expireSession() {
+        if (account == null) {
+            return;
+        }
+        needsSignIn = true;
+        account = new Account("", account.expiresAt(), account.id(), account.login());
+        status.setText("Signed in as " + account.login() + " (sign in required for sync)");
+        signIn.setDisable(false);
+        signOut.setDisable(false);
+    }
+
     private void failAndCancel(String text) { cancelAttempt(); fail(text); }
     private void fail(String text) {
-        message.setText(text + "\n\nYour tasks are stored on this device.");
+        message.setText(text);
         browserButton.setDisable(true);
         retryButton.setVisible(true);
     }
+
     private void signOut() {
         cancelAttempt();
         expiry.stop();
         account = null;
+        needsSignIn = false;
         status.setText("Not signed in");
         signIn.setDisable(false);
         signOut.setDisable(true);
         signedOut.run();
     }
+
     private void cancelAttempt() {
         Session previous;
         synchronized (attemptLock) {
@@ -232,6 +250,7 @@ public final class AccountController implements AutoCloseable {
         cancelAttempt();
         expiry.stop();
         account = null;
+        needsSignIn = false;
         workers.shutdown();
         Thread cleanup = new Thread(() -> {
             try {

@@ -5,7 +5,6 @@ import com.daymark.domain.Task;
 import com.daymark.io.CsvTasks;
 import com.daymark.io.IcsExporter;
 import com.daymark.service.TaskService;
-import com.daymark.persistence.AccountWorkspaceService;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
@@ -62,11 +61,8 @@ public class TaskBrowser extends BorderPane {
     // marks a row whose stored due date is outside the shared range (see the cell factory below)
     private static final String UNSUPPORTED_DATE_MARKER = " \u26a0";
 
-    private TaskService service;
+    private final TaskService service;
     private final AccountController accountController;
-    private AccountWorkspaceService workspace;
-    private String accountDestination;
-    private long accountWorkspaceId;
 
     private final TableView<Task> table = new TableView<>();
     private final ObservableList<Task> allTasks = FXCollections.observableArrayList();
@@ -82,20 +78,14 @@ public class TaskBrowser extends BorderPane {
     private final Label statusLabel = new Label();
     private final Button importDetailsButton = new Button("Import Details");
     private final Button undoButton = new Button("Undo");
-    private final Button linkButton = new Button("Review device tasks");
 
     public TaskBrowser(TaskService service) {
         this(service, null);
     }
 
     public TaskBrowser(TaskService service, AccountController accountController) {
-        this(service, accountController, null);
-    }
-
-    public TaskBrowser(TaskService service, AccountController accountController, AccountWorkspaceService workspace) {
         this.service = service;
         this.accountController = accountController;
-        this.workspace = workspace;
 
         // ids so the UI tests can find things
         table.setId("taskTable");
@@ -107,9 +97,6 @@ public class TaskBrowser extends BorderPane {
         statusLabel.setId("statusLabel");
         statusLabel.getStyleClass().add("status-label");
         undoButton.setId("undoButton");
-        linkButton.setOnAction(event -> reviewDeviceTasks());
-        linkButton.setVisible(false);
-        linkButton.managedProperty().bind(linkButton.visibleProperty());
 
         setTop(buildTopBar());
         setCenter(buildTable());
@@ -119,49 +106,6 @@ public class TaskBrowser extends BorderPane {
         Theme.apply(this);
 
         loadTasks();
-    }
-
-    public void useService(TaskService next) {
-        service = next;
-        if (!next.isLinkedWorkspace()) {
-            workspace = null;
-            accountDestination = null;
-            accountWorkspaceId = 0;
-        }
-        table.getSelectionModel().clearSelection();
-        allTasks.clear();
-        undoButton.setVisible(false);
-        statusLabel.setText("");
-        importDetailsButton.setVisible(false);
-        linkButton.setVisible(next.isLinkedWorkspace());
-        loadTasks();
-    }
-
-    public void useAccountWorkspace(AccountWorkspaceService workspace, long accountId, String destination, TaskService next) {
-        this.workspace = workspace;
-        this.accountWorkspaceId = accountId;
-        this.accountDestination = destination;
-        useService(next);
-    }
-
-    public void reviewDeviceTasks() {
-        TaskService captured = service;
-        AccountWorkspaceService capturedWorkspace = workspace;
-        long capturedAccountId = accountWorkspaceId;
-        if (!captured.isLinkedWorkspace() || capturedWorkspace == null) return;
-        try {
-            List<AccountWorkspaceService.Candidate> candidates = capturedWorkspace.preview(capturedAccountId);
-            Optional<InitialUploadPreview.Selection> selected = InitialUploadPreview.showAndWait(
-                    getScene().getWindow(), accountDestination, candidates);
-            if (service != captured || workspace != capturedWorkspace || selected.isEmpty()) return;
-            InitialUploadPreview.Selection selection = selected.get();
-            capturedWorkspace.link(capturedAccountId, selection.candidates(), selection.pairChoice());
-            loadTasks();
-            showStatus(selection.candidates().isEmpty() ? "No device tasks were selected"
-                    : "Selected tasks were linked locally");
-        } catch (IllegalStateException ex) {
-            showError("Could not review or link tasks: " + ex.getMessage());
-        }
     }
 
     private VBox buildTopBar() {
@@ -405,7 +349,7 @@ public class TaskBrowser extends BorderPane {
         importDetailsButton.setVisible(false);
         importDetailsButton.managedProperty().bind(importDetailsButton.visibleProperty());
 
-        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel, linkButton,
+        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel,
                 importDetailsButton, undoButton);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(10, 15, 15, 15));
