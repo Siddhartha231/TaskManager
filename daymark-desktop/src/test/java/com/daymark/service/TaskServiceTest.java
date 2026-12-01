@@ -260,6 +260,35 @@ class TaskServiceTest {
     }
 
     @Test
+    void testUpdateCannotCompleteARecurringTaskWhenItsSuccessorIsOutsideTheRange() {
+        Task task = service.createTask("Last occurrence", null, LocalDate.of(9999, 12, 31),
+                Priority.LOW, Recurrence.DAILY);
+
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+                () -> service.updateTask(task.withTitle("Edited").withDone(true)));
+
+        assertTrue(error.getMessage().contains("next occurrence outside " + TaskValidation.DUE_DATE_RANGE));
+        assertEquals(List.of(task), service.getAllTasks());
+    }
+
+    @Test
+    void testUpdateThatCompletesARecurringTaskCreatesOneSuccessorFromTheEditedTask() {
+        Task task = service.createTask("Water plants", null, TODAY, Priority.LOW, Recurrence.DAILY);
+        LocalDate editedDate = TODAY.plusDays(1);
+
+        Task completed = service.updateTask(task.withTitle("  Water the herbs  ").withDueDate(editedDate).withDone(true));
+        service.updateTask(completed.withTitle("Completed task edited again"));
+
+        List<Task> all = service.getAllTasks();
+        assertEquals(2, all.size());
+        assertEquals(completed.withTitle("Completed task edited again"), all.get(0));
+        Task successor = all.get(1);
+        assertEquals("Water the herbs", successor.title());
+        assertEquals(editedDate.plusDays(1), successor.dueDate());
+        assertFalse(successor.done());
+    }
+
+    @Test
     void testFinishingATaskWhoseNextOccurrenceWouldPass9999IsRefusedAndLeavesItUndone() {
         LocalDate lastDay = LocalDate.of(9999, 12, 31);
         for (Occurrence occurrence : List.of(

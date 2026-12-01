@@ -126,7 +126,12 @@ public class TaskService {
         // also covers a legacy row whose stored date is outside the range: an edit that keeps
         // that date is refused until the user changes or clears it
         checkDueDate(clean.dueDate());
-        repository.update(clean);
+        Task current = clean.done() ? repository.findById(clean.id()) : null;
+        if (current != null && !current.done()) {
+            completeTask(clean);
+        } else {
+            repository.update(clean);
+        }
         return clean;
     }
 
@@ -137,9 +142,12 @@ public class TaskService {
         }
         requireSupportedDueDate(task);
 
+        completeTask(task.withDone(true));
+    }
+
+    private void completeTask(Task completed) {
         // work out the next occurrence before writing anything, so a completion whose
         // successor cannot exist is refused and the task is left undone
-        Task completed = task.withDone(true);
         Task next = nextOccurrence(completed);
         repository.update(completed);
         if (next != null) {
