@@ -277,37 +277,6 @@ public class SQLiteTaskRepository implements TaskRepository {
         });
     }
 
-    @Override
-    public boolean hasLocalSuccessor(Task parent) {
-        synchronized (db) {
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "SELECT 1 FROM sync_local_successors WHERE parent_uuid = ?")) {
-                ps.setString(1, parent.syncId().toString());
-                try (ResultSet result = ps.executeQuery()) {
-                    return result.next();
-                }
-            } catch (SQLException e) {
-                throw storageFailure(e);
-            }
-        }
-    }
-
-    @Override
-    public void insertLocalSuccessor(Task parent, Task successor) {
-        db.write(() -> {
-            insert(successor);
-            try (PreparedStatement ps = conn.prepareStatement(
-                    "INSERT INTO sync_local_successors(parent_uuid, successor_uuid) VALUES (?, ?)")) {
-                ps.setString(1, parent.syncId().toString());
-                ps.setString(2, successor.syncId().toString());
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                throw storageFailure(e);
-            }
-            return null;
-        });
-    }
-
     static void requireOneRow(int count) {
         if (count != 1) {
             throw new IllegalStateException("The selected task changed or is no longer in this workspace.");

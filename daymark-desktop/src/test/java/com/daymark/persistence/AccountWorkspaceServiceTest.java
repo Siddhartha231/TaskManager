@@ -215,11 +215,16 @@ class AccountWorkspaceServiceTest {
         Path file = directory.resolve("recurring-pair.db");
         try (DatabaseManager db = new DatabaseManager(file.toString())) {
             var deviceRepo = new SQLiteTaskRepository(db);
-            var deviceService = new TaskService(deviceRepo, FIXED_CLOCK);
-            Task parent = deviceService.createTask("Weekly review", null, LocalDate.of(2026, 11, 30),
-                    Priority.HIGH, Recurrence.WEEKLY);
-            deviceService.markDone(parent.id());
-            Task next = deviceService.getAllTasks().get(1);
+            Task parent = deviceRepo.insert(new Task(0, "Weekly review", null, LocalDate.of(2026, 11, 30),
+                    Priority.HIGH, true, LocalDateTime.of(2026, 11, 23, 12, 0), Recurrence.WEEKLY));
+            Task next = deviceRepo.insert(new Task(0, "Weekly review", null, LocalDate.of(2026, 12, 7),
+                    Priority.HIGH, false, LocalDateTime.of(2026, 11, 30, 12, 0), Recurrence.WEEKLY));
+            try (PreparedStatement ps = db.getConnection().prepareStatement(
+                    "INSERT INTO sync_local_successors(parent_uuid, successor_uuid) VALUES (?, ?)")) {
+                ps.setString(1, parent.syncId().toString());
+                ps.setString(2, next.syncId().toString());
+                ps.executeUpdate();
+            }
 
             var accounts = new AccountWorkspaceService(db, FIXED_CLOCK);
             long account = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "owner");

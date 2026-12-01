@@ -2,6 +2,7 @@ package com.daymark.service;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 import com.daymark.persistence.InMemoryTaskRepository;
@@ -9,9 +10,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -36,7 +39,7 @@ class TaskServiceTest {
     private record Occurrence(LocalDate dueDate, Recurrence recurrence) { }
 
     private static Clock clockAt(LocalDate date) {
-        return Clock.fixed(date.atTime(10, 0).atZone(ZoneId.systemDefault()).toInstant(), ZoneId.systemDefault());
+        return Clock.fixed(date.atTime(10, 0).toInstant(ZoneOffset.UTC), ZoneOffset.UTC);
     }
 
     @Test
@@ -242,6 +245,33 @@ class TaskServiceTest {
         assertEquals(LocalDate.of(2025, 4, 14), next.dueDate());
         assertEquals(Priority.HIGH, next.priority());
         assertEquals(Recurrence.MONTHLY, next.recurrence());
+        assertEquals(SuccessorIds.forParent(rent.syncId()), next.syncId());
+        assertTrue(service.isProvisional(next.id()));
+        assertFalse(service.isProvisional(rent.id()));
+    }
+
+    @Test
+    void testFinishingRepeatingTaskUsesUtcDateAndAtMostOnceEvenAfterDelete() {
+        Clock nyClock = Clock.fixed(Instant.parse("2026-12-01T02:00:00Z"), ZoneId.of("America/New_York"));
+        TaskService utcService = new TaskService(repository, nyClock);
+        Task task = utcService.createTask("Water plants", null, LocalDate.of(2026, 11, 29),
+                Priority.MEDIUM, Recurrence.DAILY);
+
+        utcService.markDone(task.id());
+        Task next = utcService.getAllTasks().get(1);
+        assertEquals(SuccessorIds.forParent(task.syncId()), next.syncId());
+        assertEquals(LocalDate.of(2026, 12, 1), next.dueDate());
+        assertEquals(LocalDateTime.of(2026, 12, 1, 2, 0), next.createdAt());
+        assertTrue(utcService.isProvisional(next.id()));
+
+        utcService.deleteTask(next.id());
+        utcService.markUndone(task.id());
+        utcService.markDone(task.id());
+        assertEquals(1, utcService.getAllTasks().size());
+
+        Task restored = utcService.undoDelete();
+        assertNotEquals(next.syncId(), restored.syncId());
+        assertFalse(utcService.isProvisional(restored.id()));
     }
 
     @Test

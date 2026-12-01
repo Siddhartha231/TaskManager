@@ -53,12 +53,4 @@ public interface TaskRepository {
     default Set<Integer> provisionalTaskIds() {
         return Set.of();
     }
-
-    default boolean hasLocalSuccessor(Task parent) {
-        return false;
-    }
-
-    default void insertLocalSuccessor(Task parent, Task successor) {
-        insert(successor);
-    }
 }

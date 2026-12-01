@@ -177,21 +177,12 @@ public class TaskService {
     }
 
     private void completeTask(TaskRepository transaction, Task completed) {
-        if (transaction.isLinkedWorkspace()) {
-            // Correcting an upload-blocked task creates it on the server. A completed create has no successor.
-            boolean createsOnServer = transaction.uploadBlockReason(completed.id()) != null;
-            Task next = createsOnServer ? null : nextOccurrence(completed);
-            transaction.update(completed);
-            if (next != null) {
-                transaction.insertProvisionalSuccessor(completed, next);
-            }
-            return;
-        }
-        boolean hasLocalSuccessor = transaction.hasLocalSuccessor(completed);
-        Task next = hasLocalSuccessor ? null : nextOccurrence(completed);
+        // Correcting an upload-blocked task creates it on the server. A completed create has no successor.
+        boolean createsOnServer = transaction.uploadBlockReason(completed.id()) != null;
+        Task next = createsOnServer ? null : nextOccurrence(completed);
         transaction.update(completed);
         if (next != null) {
-            transaction.insertLocalSuccessor(completed, next);
+            transaction.insertProvisionalSuccessor(completed, next);
         }
     }
 
@@ -244,17 +235,15 @@ public class TaskService {
         if (completed.recurrence() == Recurrence.NONE) {
             return null;
         }
-        Clock recurrenceClock = isLinkedWorkspace() ? clock.withZone(ZoneOffset.UTC) : clock;
-        LocalDate next = completed.recurrence().nextDueDate(completed.dueDate(), LocalDate.now(recurrenceClock));
+        Clock utcClock = clock.withZone(ZoneOffset.UTC);
+        LocalDate next = completed.recurrence().nextDueDate(completed.dueDate(), LocalDate.now(utcClock));
         if (!TaskValidation.isSupportedDueDate(next)) {
             throw new IllegalArgumentException("Completing this task would schedule its next occurrence outside "
                     + DUE_DATE_RANGE + ", so it was not marked done. Change its due date or set Repeats to Never first.");
         }
-        UUID syncId = isLinkedWorkspace()
-                ? SuccessorIds.forParent(completed.syncId())
-                : UUID.randomUUID();
         return new Task(0, completed.title(), completed.description(), next, completed.priority(),
-                false, LocalDateTime.now(recurrenceClock), completed.recurrence(), syncId);
+                false, LocalDateTime.now(utcClock), completed.recurrence(),
+                SuccessorIds.forParent(completed.syncId()));
     }
 
     // A row stored by an earlier version can still carry a date outside the shared range. It is
