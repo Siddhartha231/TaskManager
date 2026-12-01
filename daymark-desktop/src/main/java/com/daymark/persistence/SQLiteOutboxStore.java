@@ -110,8 +110,12 @@ public final class SQLiteOutboxStore {
                     ps.setString(5, request.method());
                     if (ps.executeUpdate() == 0) return false;
                 }
-                projector.recordSnapshot(request.accountId(), snapshot);
-                return projector.project(request.accountId(), taskUuid);
+                boolean newer = projector.recordSnapshot(request.accountId(), snapshot);
+                boolean changed = projector.project(request.accountId(), taskUuid);
+                // Operations on one task are acknowledged in order, so an equal or newer stored
+                // snapshot means the feed already delivered this write's change event.
+                if (!newer) changed |= projector.dropUncreatedSuccessor(request.accountId(), taskUuid);
+                return changed;
             } catch (SQLException e) { throw SQLiteTaskRepository.storageFailure(e); }
         });
     }

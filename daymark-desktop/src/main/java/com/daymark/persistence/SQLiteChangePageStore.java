@@ -7,7 +7,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -68,16 +70,25 @@ public final class SQLiteChangePageStore {
                 return ApplyResult.SUPERSEDED;
             }
             Set<UUID> affected = new LinkedHashSet<>();
+            Map<UUID, Long> pulledVersions = new LinkedHashMap<>();
             for (ChangeEvent event : page.events()) {
                 for (ChangeEvent.Change change : event.changes()) {
+                    UUID taskUuid = change.snapshot().taskUuid();
+                    pulledVersions.merge(taskUuid, change.snapshot().version(), Math::max);
                     if (projector.recordSnapshot(accountId, change.snapshot())) {
-                        affected.add(change.snapshot().taskUuid());
+                        affected.add(taskUuid);
                     }
                 }
             }
             boolean tasksChanged = false;
             for (UUID taskUuid : affected) {
                 tasksChanged |= projector.project(accountId, taskUuid);
+            }
+            // The feed has now caught up on these tasks, so any successor the server created is recorded.
+            for (Map.Entry<UUID, Long> pulled : pulledVersions.entrySet()) {
+                if (projector.confirmedVersion(accountId, pulled.getKey()) <= pulled.getValue()) {
+                    tasksChanged |= projector.dropUncreatedSuccessor(accountId, pulled.getKey());
+                }
             }
             if (!page.nextCursor().equals(requestCursor)) {
                 saveCursor(accountId, page.nextCursor());

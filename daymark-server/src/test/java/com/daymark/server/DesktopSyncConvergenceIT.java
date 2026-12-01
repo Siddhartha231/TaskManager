@@ -250,6 +250,29 @@ class DesktopSyncConvergenceIT {
     }
 
     @Test
+    void completingAnAlreadyFinishedOccurrenceDropsTheUncreatedProvisionalSuccessor() throws Exception {
+        Task parent = createAndReplicate(Recurrence.WEEKLY);
+        UUID parentId = parent.syncId();
+        UUID childId = SuccessorIds.forParent(parentId);
+        a.tasks.updateTask(a.task(parentId).withRecurrence(Recurrence.NONE).withDone(true));
+        a.sync(CLEAN);
+
+        b.tasks.markDone(b.task(parentId).id());
+        assertEquals(parentId.toString(), b.provisionalParent(childId));
+        b.sync(CLEAN);
+        a.sync(CLEAN);
+
+        // B's whole-task update wins, but the parent was already done, so the server creates no successor.
+        assertConverged(3, 3, Map.of(parentId, 3L), parent.withDone(true));
+        for (Replica replica : List.of(a, b)) {
+            assertEquals(0, replica.sqlite.sql("SELECT count(*) FROM task_rows WHERE sync_account_id = ? AND sync_id = ?")
+                    .params(replica.localAccount, childId.toString()).query(Integer.class).single(),
+                    "uncreated successor row on " + replica.name);
+            replica.assertNoOutboxWork();
+        }
+    }
+
+    @Test
     void replayedAcknowledgmentCannotReplaceTheNewerPulledEdit() throws Exception {
         UUID id = createAndReplicate(Recurrence.NONE).syncId();
         Task editA = a.tasks.updateTask(a.task(id).withTitle("Edit from A"));

@@ -281,6 +281,74 @@ class SQLiteChangePageStoreTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void uncreatedProvisionalSuccessorIsDroppedOnlyOnceTheFeedHasTheCompletion(boolean acknowledgeFirst)
+            throws Exception {
+        try (DatabaseManager db = openDatabase()) {
+            long account = openAccount(db);
+            var repo = new SyncingTaskRepository(db, account);
+            var outbox = new SQLiteOutboxStore(db);
+            var notifications = new AtomicInteger();
+            var store = new SQLiteChangePageStore(db, notifications::incrementAndGet);
+            Task parent = task(UUID.randomUUID(), "Weekly").withRecurrence(Recurrence.WEEKLY);
+            assertEquals(APPLIED, store.applyPage(account, () -> true, null, page("created", event(live(parent, 1)))));
+            Task completed = repo.findAll().getFirst().withDone(true);
+            Task next = task(SuccessorIds.forParent(completed.syncId()), "Weekly").withRecurrence(Recurrence.WEEKLY);
+            Task provisional = repo.inTransaction(local -> {
+                local.update(completed);
+                return local.insertProvisionalSuccessor(completed, next);
+            });
+            // Another device already finished the task without repeating it, so the server
+            // accepts this completion as a parent-only change and creates no successor.
+            var parentOnly = page("completed", event(live(completed, 2)));
+            if (acknowledgeFirst) {
+                assertFalse(outbox.acknowledge(outbox.peek(account), new AckLiveTask(live(completed, 2))));
+                assertEquals(1, rowCount(db, next.syncId()), "the feed has not delivered the completion yet");
+                assertEquals(APPLIED, store.applyPage(account, () -> true, "created",
+                        page("stale", event(live(parent, 1)))));
+                assertEquals(1, rowCount(db, next.syncId()), "a stale parent version proves nothing");
+                assertEquals(APPLIED, store.applyPage(account, () -> true, "stale", parentOnly));
+                assertEquals(2, notifications.get(), "the first pull and the dropped successor");
+            } else {
+                assertEquals(APPLIED, store.applyPage(account, () -> true, "created", parentOnly));
+                assertEquals(1, rowCount(db, next.syncId()), "the completion is still queued");
+                assertTrue(outbox.acknowledge(outbox.peek(account), new AckLiveTask(live(completed, 2))));
+            }
+            assertEquals(0, rowCount(db, next.syncId()));
+            assertFalse(repo.provisionalTaskIds().contains(provisional.id()));
+            assertEquals(List.of(completed), repo.findAll());
+            assertEquals(new SQLiteOutboxStore.Counts(0, 0, 0), outbox.counts(account));
+            assertNull(confirmedVersion(db, account, next.syncId()));
+        }
+    }
+
+    @Test
+    void uncreatedProvisionalSuccessorWithItsOwnEditStaysForInspection() throws Exception {
+        try (DatabaseManager db = openDatabase()) {
+            long account = openAccount(db);
+            var repo = new SyncingTaskRepository(db, account);
+            var outbox = new SQLiteOutboxStore(db);
+            var store = new SQLiteChangePageStore(db, () -> { });
+            Task parent = task(UUID.randomUUID(), "Weekly").withRecurrence(Recurrence.WEEKLY);
+            assertEquals(APPLIED, store.applyPage(account, () -> true, null, page("created", event(live(parent, 1)))));
+            Task completed = repo.findAll().getFirst().withDone(true);
+            Task next = task(SuccessorIds.forParent(completed.syncId()), "Weekly").withRecurrence(Recurrence.WEEKLY);
+            Task provisional = repo.inTransaction(local -> {
+                local.update(completed);
+                return local.insertProvisionalSuccessor(completed, next);
+            });
+            repo.update(provisional.withTitle("Edited next occurrence"));
+            assertFalse(outbox.acknowledge(outbox.peek(account), new AckLiveTask(live(completed, 2))));
+            assertEquals(APPLIED, store.applyPage(account, () -> true, "created",
+                    page("completed", event(live(completed, 2)))));
+            assertEquals(1, rowCount(db, next.syncId()));
+            assertTrue(repo.isProvisional(provisional.id()));
+            assertEquals("Edited next occurrence", repo.findById(provisional.id()).title());
+            assertEquals(new SQLiteOutboxStore.Counts(1, 0, 0), outbox.counts(account));
+        }
+    }
+
     @Test
     void projectorUsesTheLocalCreateHistoryBeforeServerConfirmation() throws Exception {
         try (DatabaseManager db = openDatabase()) {
@@ -308,6 +376,16 @@ class SQLiteChangePageStoreTest {
 
     private static long openAccount(DatabaseManager db) {
         return new AccountWorkspaceService(db).openAccount("https://daymark.example", UUID.randomUUID(), "fixture");
+    }
+
+    private static int rowCount(DatabaseManager db, UUID taskUuid) throws SQLException {
+        try (var query = db.getConnection().prepareStatement("SELECT COUNT(*) FROM task_rows WHERE sync_id = ?")) {
+            query.setString(1, taskUuid.toString());
+            try (var result = query.executeQuery()) {
+                result.next();
+                return result.getInt(1);
+            }
+        }
     }
 
     private static Long confirmedVersion(DatabaseManager db, long account, UUID taskUuid) throws SQLException {

@@ -101,6 +101,52 @@ public final class ConfirmedTaskProjector {
         }
     }
 
+    /** Returns the stored confirmed version, or -1 when the task has no confirmed snapshot. */
+    long confirmedVersion(long accountId, UUID taskUuid) {
+        String sql = "SELECT version FROM sync_confirmed_tasks WHERE sync_account_id = ? AND task_uuid = ?";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setLong(1, accountId);
+            ps.setString(2, taskUuid.toString());
+            try (ResultSet row = ps.executeQuery()) {
+                return row.next() ? row.getLong(1) : -1;
+            }
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+    }
+
+    /**
+     * Removes a local provisional successor that the server never created. Call it only once
+     * the feed has delivered the parent at or after its newest confirmed version: the server
+     * creates a successor in the same change event as the completing parent update, so a
+     * successor created by then already has a confirmed snapshot. A successor with retained
+     * local operations of its own stays, so those edits remain inspectable.
+     */
+    boolean dropUncreatedSuccessor(long accountId, UUID parentUuid) {
+        synchronized (db) {
+            if (!db.inWriteTransaction()) {
+                throw new IllegalStateException("Task projection requires a database write transaction");
+            }
+            String sql = """
+                    DELETE FROM task_rows
+                    WHERE sync_account_id = ? AND provisional_of = ?
+                      AND NOT EXISTS (SELECT 1 FROM sync_confirmed_tasks c
+                                      WHERE c.sync_account_id = task_rows.sync_account_id
+                                        AND c.task_uuid = task_rows.sync_id)
+                      AND NOT EXISTS (SELECT 1 FROM sync_outbox o
+                                      WHERE o.sync_account_id = task_rows.sync_account_id
+                                        AND o.task_uuid IN (task_rows.sync_id, task_rows.provisional_of))
+                    """;
+            try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                ps.setLong(1, accountId);
+                ps.setString(2, parentUuid.toString());
+                return ps.executeUpdate() != 0;
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
+        }
+    }
+
     static boolean hasTombstone(Connection connection, long accountId, UUID taskUuid) {
         String sql = "SELECT 1 FROM sync_confirmed_tasks "
                 + "WHERE sync_account_id = ? AND task_uuid = ? AND deleted_at IS NOT NULL";
