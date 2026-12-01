@@ -44,7 +44,7 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 
 ## What it does
 
-- Sign in with GitHub to open your Daymark account's tasks; when signed out, Daymark shows a home page with no tasks and prevents creating tasks until sign-in. Sign-in lasts until explicit Sign out (access-token expiry keeps your workspace open and marks the session as needing sign-in for future network use; restarting the app currently starts at the home page until persistent sign-in is added)
+- Sign in with GitHub to open your Daymark account's tasks. Restarting Daymark reopens the same workspace, even offline, while access-token renewal runs in the background. Sign out returns you to the home page and keeps your local tasks and queued edits for the next sign-in. If the OS credential store is unavailable, Daymark tells you that sign-in lasts only for the current run.
 - Separate task lists and outboxes per account and server origin on the same computer
 - One-time linking of tasks from older Daymark versions right after sign-in, requiring any broken legacy rows (invalid title, malformed or out-of-range due date, or missing/malformed creation date) to be fixed or deleted first
 - Add, edit and delete tasks (title, description, due date, priority)

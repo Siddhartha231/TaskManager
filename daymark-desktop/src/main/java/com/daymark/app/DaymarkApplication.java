@@ -1,5 +1,8 @@
 package com.daymark.app;
 
+import com.daymark.auth.DeviceAuthClient;
+import com.daymark.auth.KeyringCredentialStore;
+import com.daymark.auth.SessionManager;
 import com.daymark.persistence.AccountWorkspaceService;
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.ui.AccountController;
@@ -43,8 +46,9 @@ public class DaymarkApplication extends Application {
             Platform.exit();
             return;
         }
-        accountController = new AccountController(getHostServices()::showDocument);
         AccountWorkspaceService workspace = new AccountWorkspaceService(db);
+        SessionManager sessions = new SessionManager(db, workspace, new KeyringCredentialStore(), new DeviceAuthClient());
+        accountController = new AccountController(getHostServices()::showDocument, sessions);
         DaymarkShell shell = new DaymarkShell(db, accountController, workspace);
         Scene scene = new Scene(shell, 900, 600);
         scene.getStylesheets().add(getClass().getResource("/com/daymark/ui/daymark.css").toExternalForm());
@@ -52,7 +56,9 @@ public class DaymarkApplication extends Application {
         stage.setTitle("Daymark");
         stage.setScene(scene);
         stage.show();
-        if (startupCheck != null) {
+        if (startupCheck == null) {
+            accountController.restoreSession();
+        } else {
             // Report the file opened by SQLite to the packaged smoke test.
             try (var statement = db.getConnection().createStatement();
                  var row = statement.executeQuery("SELECT file FROM pragma_database_list WHERE name = 'main'")) {
@@ -73,9 +79,8 @@ public class DaymarkApplication extends Application {
     @Override
     public void stop() throws IOException {
         if (accountController != null) {
-            accountController.close();
-        }
-        if (db != null) {
+            accountController.closeAfterSessionWork(db::close);
+        } else if (db != null) {
             db.close();
         }
         if (startupMarker != null) {
