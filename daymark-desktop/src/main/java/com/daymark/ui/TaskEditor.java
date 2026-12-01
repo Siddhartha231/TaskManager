@@ -6,7 +6,7 @@ import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
 import javafx.event.ActionEvent;
 import javafx.geometry.Insets;
-import javafx.scene.Node;
+import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.DatePicker;
@@ -20,7 +20,6 @@ import javafx.scene.layout.GridPane;
 import javafx.util.StringConverter;
 
 import java.time.LocalDate;
-import java.time.chrono.IsoChronology;
 import java.time.format.DateTimeParseException;
 import java.util.Locale;
 
@@ -36,10 +35,12 @@ public class TaskEditor extends Dialog<Task> {
     private final TextField titleField = new TextField();
     private final TextArea descriptionArea = new TextArea();
     private final DatePicker dueDatePicker = new DatePicker();
-    private final DueDateConverter dueDateConverter = new DueDateConverter(Locale.getDefault(Locale.Category.FORMAT));
+    private final DueDateConverter dueDateConverter =
+            new DueDateConverter(Locale.getDefault(Locale.Category.FORMAT), dueDatePicker.getChronology());
     private final Label dueDateError = new Label();
     private final ComboBox<Priority> priorityBox = new ComboBox<>();
     private final ComboBox<Recurrence> repeatBox = new ComboBox<>();
+    private LocalDate validatedDueDate;
 
     // pass null to create a new task
     public TaskEditor(Task existing) {
@@ -66,7 +67,6 @@ public class TaskEditor extends Dialog<Task> {
         dueDateError.setWrapText(true);
         dueDateError.setVisible(false);
         dueDateError.setManaged(false);
-        dueDatePicker.setChronology(IsoChronology.INSTANCE);
         dueDatePicker.valueProperty().addListener((obs, oldDate, newDate) -> hideDueDateError());
         dueDatePicker.getEditor().textProperty().addListener((obs, oldText, newText) -> hideDueDateError());
         dueDatePicker.setConverter(new StringConverter<>() {
@@ -78,7 +78,8 @@ public class TaskEditor extends Dialog<Task> {
             @Override
             public LocalDate fromString(String text) {
                 try {
-                    return dueDateConverter.fromString(text);
+                    LocalDate date = dueDateConverter.fromString(text);
+                    return dueDateConverter.canRepresent(date) ? date : dueDatePicker.getValue();
                 } catch (DateTimeParseException ex) {
                     // DatePicker calls the converter on focus loss. Keep the old value and the user's text.
                     showDueDateError(INVALID_DATE_MESSAGE);
@@ -86,17 +87,17 @@ public class TaskEditor extends Dialog<Task> {
                 }
             }
         });
-        dueDatePicker.addEventFilter(KeyEvent.ANY, event -> {
-            if (event.getCode() == KeyCode.ENTER && !commitDueDate()) {
-                // The skin would otherwise replace invalid text with the last valid date on Enter.
-                event.consume();
-            }
-        });
 
         if (existing != null) {
             titleField.setText(existing.title());
             descriptionArea.setText(existing.description());
-            dueDatePicker.setValue(existing.dueDate());
+            LocalDate date = existing.dueDate();
+            if (dueDateConverter.canRepresent(date)) {
+                dueDatePicker.setValue(date);
+            } else {
+                // DatePicker rejects dates outside its chronology. Show the ISO date in its editor.
+                setOnShown(event -> dueDatePicker.getEditor().setText(dueDateConverter.toString(date)));
+            }
             priorityBox.setValue(existing.priority());
             repeatBox.setValue(existing.recurrence());
         }
@@ -123,10 +124,24 @@ public class TaskEditor extends Dialog<Task> {
 
         // The same rule TaskService applies, checked before the dialog closes so the
         // user keeps what they typed and can simply change or clear the date.
-        Node okButton = getDialogPane().lookupButton(ButtonType.OK);
+        Button okButton = (Button) getDialogPane().lookupButton(ButtonType.OK);
         okButton.addEventFilter(ActionEvent.ACTION, event -> {
             if (!commitDueDate()) {
                 event.consume();
+            }
+        });
+        dueDatePicker.addEventFilter(KeyEvent.ANY, event -> {
+            if (event.getCode() != KeyCode.ENTER) {
+                return;
+            }
+            // The skin would replace anything it can't commit with the last valid picker value.
+            if (!commitDueDate()) {
+                event.consume();
+            } else if (!dueDateConverter.canRepresent(validatedDueDate)) {
+                event.consume();
+                if (event.getEventType() == KeyEvent.KEY_RELEASED) {
+                    okButton.fire();
+                }
             }
         });
 
@@ -136,13 +151,13 @@ public class TaskEditor extends Dialog<Task> {
             }
             if (existing == null) {
                 return new Task(titleField.getText(), descriptionArea.getText(),
-                        dueDatePicker.getValue(), priorityBox.getValue())
+                        validatedDueDate, priorityBox.getValue())
                         .withRecurrence(repeatBox.getValue());
             }
             // tasks are immutable, so hand back an edited copy
             return existing.withTitle(titleField.getText())
                     .withDescription(descriptionArea.getText())
-                    .withDueDate(dueDatePicker.getValue())
+                    .withDueDate(validatedDueDate)
                     .withPriority(priorityBox.getValue())
                     .withRecurrence(repeatBox.getValue());
         });
@@ -151,8 +166,10 @@ public class TaskEditor extends Dialog<Task> {
     private boolean commitDueDate() {
         try {
             LocalDate date = dueDateConverter.fromString(dueDatePicker.getEditor().getText());
-            TaskValidation.checkDueDate(date);
-            dueDatePicker.setValue(date);
+            validatedDueDate = TaskValidation.checkDueDate(date);
+            if (dueDateConverter.canRepresent(date)) {
+                dueDatePicker.setValue(date);
+            }
             return true;
         } catch (DateTimeParseException ex) {
             showDueDateError(INVALID_DATE_MESSAGE);

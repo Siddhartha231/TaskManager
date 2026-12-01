@@ -4,7 +4,7 @@ import javafx.util.converter.LocalDateStringConverter;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
-import java.time.chrono.IsoChronology;
+import java.time.chrono.Chronology;
 import java.time.format.DateTimeParseException;
 import java.time.format.FormatStyle;
 import java.util.List;
@@ -21,20 +21,50 @@ class DueDateConverterTest {
                 LocalDate.of(-1, 1, 1), LocalDate.of(10000, 1, 1));
 
         for (Locale locale : List.of(Locale.US, Locale.UK, Locale.FRANCE, Locale.JAPAN)) {
-            DueDateConverter converter = new DueDateConverter(locale);
+            Chronology chronology = Chronology.ofLocale(locale);
+            DueDateConverter converter = new DueDateConverter(locale, chronology);
             for (LocalDate date : dates) {
                 assertEquals(date, converter.fromString(converter.toString(date)), locale.toString());
             }
 
             LocalDate ordinary = LocalDate.of(2025, 3, 14);
-            LocalDateStringConverter previous = new LocalDateStringConverter(FormatStyle.SHORT, locale, IsoChronology.INSTANCE);
+            LocalDateStringConverter previous = new LocalDateStringConverter(FormatStyle.SHORT, locale, chronology);
             assertEquals(previous.toString(ordinary), converter.toString(ordinary));
         }
     }
 
     @Test
+    void testThaiBuddhistDatesUseTheCalendarYearForDisplayAndInput() {
+        Locale locale = Locale.forLanguageTag("th-TH-u-ca-buddhist");
+        DueDateConverter converter = new DueDateConverter(locale, Chronology.ofLocale(locale));
+        LocalDate ordinary = LocalDate.of(2026, 3, 14);
+        LocalDate legacy = LocalDate.of(0, 1, 1);
+
+        assertEquals(ordinary, converter.fromString("14/3/2569"));
+        assertEquals("14/3/2569", converter.toString(ordinary));
+        assertEquals("0000-01-01", converter.toString(legacy));
+        assertEquals(legacy, converter.fromString(converter.toString(legacy)));
+        for (LocalDate date : List.of(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31))) {
+            assertEquals(date, converter.fromString(converter.toString(date)));
+        }
+    }
+
+    @Test
+    void testJapaneseEraAndIsoFallbackBothRoundTrip() {
+        Locale locale = Locale.forLanguageTag("ja-JP-u-ca-japanese");
+        DueDateConverter converter = new DueDateConverter(locale, Chronology.ofLocale(locale));
+        LocalDate heisei = LocalDate.of(1999, 1, 3);
+        LocalDate beforeMeiji = LocalDate.of(1860, 1, 1);
+
+        assertEquals(heisei, converter.fromString(converter.toString(heisei)));
+        assertFalse(converter.canRepresent(beforeMeiji));
+        assertEquals("1860-01-01", converter.toString(beforeMeiji));
+        assertEquals(beforeMeiji, converter.fromString(converter.toString(beforeMeiji)));
+    }
+
+    @Test
     void testBlankTextClearsTheDateAndInvalidTextIsRejected() {
-        DueDateConverter converter = new DueDateConverter(Locale.US);
+        DueDateConverter converter = new DueDateConverter(Locale.US, Chronology.ofLocale(Locale.US));
 
         assertNull(converter.fromString(" "));
         assertEquals(LocalDate.of(2026, 3, 14), converter.fromString("3/14/26"));
