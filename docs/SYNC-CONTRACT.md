@@ -134,13 +134,18 @@ create (`POST`).
 Completing a repeating task in an account workspace validates that the next due
 date (computed in UTC) is in range, queues the parent `PUT`, and inserts at most
 one local next occurrence in the same transaction with UUID
-`SuccessorIds.forParent(parent.syncId())`, due date from
-`Recurrence.nextDueDate` in UTC, UTC `created_at`, and no queued `POST` (the
-server creates it in the same event as the parent `PUT`). If a row with that
+`SuccessorIds.forParent(parent.syncId())`, `provisional_of` set to the parent's
+sync UUID, due date from `Recurrence.nextDueDate` in UTC, UTC `created_at`, and
+no queued `POST` (the server creates it in the same event as the parent `PUT`).
+While `provisional_of` is set, `due_date` and `created_at` are local estimates
+(computed from the local UTC date at completion); the confirmed server copy
+replaces them unless a pending `PUT` from the user overrides, and
+`provisional_of` is cleared when the server copy is applied. If a row with that
 UUID already exists in the account (including hidden rows), nothing is inserted
 so undone/done toggles produce at most one successor. Later edits or deletes of
-that local next occurrence queue normal `PUT` or `DELETE`, and undoing a delete
-of that next occurrence creates a fresh UUID and queues a `POST`.
+that local next occurrence preserve `provisional_of` and queue normal `PUT` or
+`DELETE`, and undoing a delete of that next occurrence creates a fresh UUID
+with `provisional_of = NULL` and queues a `POST`.
 
 This slice persists requests locally. Network delivery, receipt application,
 and pull processing are follow-up work.
