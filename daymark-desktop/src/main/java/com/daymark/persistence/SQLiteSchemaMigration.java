@@ -27,6 +27,7 @@ final class SQLiteSchemaMigration {
                     throw new SQLException("Database schema version " + version + " is newer than this application supports.");
                 }
                 if (version == CURRENT_VERSION) {
+                    createDesktopSession(statement);
                     statement.execute("COMMIT");
                     return;
                 }
@@ -35,6 +36,7 @@ final class SQLiteSchemaMigration {
                         "github_login TEXT, pull_cursor TEXT, UNIQUE(api_origin, account_uuid))");
                 migrateTasks(connection, statement);
                 createSyncTables(statement);
+                createDesktopSession(statement);
                 statement.execute("PRAGMA user_version = " + CURRENT_VERSION);
                 statement.execute("COMMIT");
             } catch (SQLException | RuntimeException failure) {
@@ -49,6 +51,15 @@ final class SQLiteSchemaMigration {
                 throw failure;
             }
         }
+    }
+
+    private static void createDesktopSession(Statement statement) throws SQLException {
+        statement.execute("""
+                CREATE TABLE IF NOT EXISTS desktop_session (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    sync_account_id INTEGER NOT NULL REFERENCES sync_accounts(id)
+                )
+                """);
     }
 
     private static void migrateTasks(Connection connection, Statement statement) throws SQLException {

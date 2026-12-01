@@ -1,0 +1,198 @@
+package com.daymark.auth;
+
+import com.daymark.auth.DeviceAuthClient.Account;
+import com.daymark.persistence.AccountWorkspaceService;
+import com.daymark.persistence.DatabaseManager;
+import com.daymark.persistence.DesktopSessionRepository;
+import com.daymark.persistence.DesktopSessionRepository.Workspace;
+
+import java.io.IOException;
+import java.util.Optional;
+import java.util.UUID;
+
+/** Restores and maintains one desktop session. Calls must be serialized by the caller. */
+public final class SessionManager implements AutoCloseable {
+    private static final String SESSION_ONLY = "Sign-in will not survive a restart on this device.";
+    private static final String RESTORE_UNAVAILABLE = "The OS credential store is unavailable. Sign in to open your tasks.";
+
+    private final AccountWorkspaceService workspaces;
+    private final DesktopSessionRepository remembered;
+    private final CredentialStore credentialStore;
+    private final DeviceAuthClient client;
+    private Workspace active;
+    private RunCredentials credentials;
+
+    public SessionManager(DatabaseManager db, AccountWorkspaceService workspaces,
+                          CredentialStore credentialStore, DeviceAuthClient client) {
+        this.workspaces = workspaces;
+        this.remembered = new DesktopSessionRepository(db);
+        this.credentialStore = credentialStore;
+        this.client = client;
+    }
+
+    /** Access carries only the short-lived bearer token, and is absent while working offline. */
+    public record Update(Workspace workspace, Account access, boolean canRenew, String notice) { }
+
+    public Update restore() {
+        var saved = remembered.find();
+        if (saved.isEmpty()) {
+            return signedOut("");
+        }
+        Workspace workspace = saved.get();
+        Optional<String> token;
+        try {
+            token = credentialStore.load(workspace.origin(), workspace.accountId());
+        } catch (CredentialStoreException unavailable) {
+            return signedOut(RESTORE_UNAVAILABLE);
+        }
+        if (token.isEmpty()) {
+            remembered.clear();
+            return signedOut("");
+        }
+        credentials = new RunCredentials();
+        credentials.token = token.get();
+        active = workspace;
+        return update(null);
+    }
+
+    public Update signIn(String origin, Account account) {
+        String normalizedOrigin = AccountWorkspaceService.normalizeOrigin(origin);
+        long id = workspaces.openAccount(normalizedOrigin, account.id(), account.login());
+        active = new Workspace(id, normalizedOrigin, account.id(), account.login());
+        credentials = new RunCredentials();
+        try {
+            if (account.refreshToken() != null) {
+                grants().save(normalizedOrigin, account);
+            }
+            if (credentials.persistent && credentials.token != null) {
+                remembered.remember(id);
+            } else {
+                remembered.clear();
+            }
+            return update(account);
+        } catch (IllegalStateException failure) {
+            deleteGrant();
+            throw failure;
+        }
+    }
+
+    public Update renew() throws InterruptedException {
+        if (active == null) {
+            return signedOut("");
+        }
+        if (credentials.token == null) {
+            return update(null);
+        }
+        boolean wasPersistent = credentials.persistent;
+        try {
+            return switch (grants().renew(active.origin(), active.accountId())) {
+                case SignInGrants.RenewResult.Renewed renewed -> {
+                    if (wasPersistent && !credentials.persistent) {
+                        remembered.clear();
+                    }
+                    yield update(renewed.account());
+                }
+                case SignInGrants.RenewResult.SignedOut rejected -> {
+                    remembered.clear();
+                    reset();
+                    yield signedOut(rejected.reason());
+                }
+            };
+        } catch (IOException unavailable) {
+            return update(null);
+        }
+    }
+
+    /** Clears local state before attempting best-effort remote revocation. */
+    public void signOut(Runnable afterLocalCleanup) throws InterruptedException {
+        if (active == null) {
+            afterLocalCleanup.run();
+            return;
+        }
+        Workspace workspace = active;
+        SignInGrants currentGrants = grants();
+        reset();
+        try {
+            remembered.clear();
+        } finally {
+            currentGrants.signOut(workspace.origin(), workspace.accountId(), afterLocalCleanup);
+        }
+    }
+
+    /** Drops a session after a local workspace failure without altering the server grant. */
+    public void discard() {
+        if (active != null) {
+            try {
+                remembered.clear();
+            } finally {
+                deleteGrant();
+            }
+        }
+    }
+
+    private void deleteGrant() {
+        credentials.delete(active.origin(), active.accountId());
+        reset();
+    }
+
+    private void reset() {
+        credentials = null;
+        active = null;
+    }
+
+    private SignInGrants grants() {
+        return new SignInGrants(credentials, client);
+    }
+
+    private Update update(Account account) {
+        Account access = account == null ? null : new Account(account.token(), account.expiresAt(),
+                account.id(), account.login());
+        boolean canRenew = credentials.token != null;
+        String notice = credentials.persistent && canRenew ? "" : SESSION_ONLY;
+        return new Update(active, access, canRenew, notice);
+    }
+
+    private static Update signedOut(String notice) {
+        return new Update(null, null, false, notice);
+    }
+
+    @Override
+    public void close() {
+        reset();
+        client.close();
+    }
+
+    /** Keeps the latest grant available for this run even if the credential store fails mid-rotation. */
+    private final class RunCredentials implements CredentialStore {
+        private String token;
+        private boolean persistent = true;
+
+        @Override
+        public Optional<String> load(String origin, UUID accountId) {
+            return Optional.ofNullable(token);
+        }
+
+        @Override
+        public void save(String origin, UUID accountId, String refreshToken) {
+            if (persistent) {
+                try {
+                    credentialStore.save(origin, accountId, refreshToken);
+                } catch (CredentialStoreException unavailable) {
+                    persistent = false;
+                    delete(origin, accountId);
+                }
+            }
+            token = refreshToken;
+        }
+
+        @Override
+        public void delete(String origin, UUID accountId) {
+            token = null;
+            try {
+                credentialStore.delete(origin, accountId);
+            } catch (CredentialStoreException unavailable) {
+                // The process copy is gone. The SQLite workspace selection is cleared separately.
+            }
+        }
+    }
+}

@@ -58,9 +58,14 @@ public final class SignInGrants {
     }
 
     public boolean signOut(String origin, UUID accountId) throws InterruptedException {
+        return signOut(origin, accountId, () -> { });
+    }
+
+    boolean signOut(String origin, UUID accountId, Runnable afterLocalCleanup) throws InterruptedException {
         Optional<String> existing = store.load(origin, accountId);
         // Delete the local copy unconditionally so offline sign-out clears local credentials.
         store.delete(origin, accountId);
+        afterLocalCleanup.run();
         if (existing.isEmpty()) {
             return true;
         }

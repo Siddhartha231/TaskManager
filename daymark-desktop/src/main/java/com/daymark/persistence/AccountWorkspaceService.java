@@ -99,7 +99,7 @@ public final class AccountWorkspaceService {
         });
     }
 
-    static String normalizeOrigin(String origin) {
+    public static String normalizeOrigin(String origin) {
         URI uri = DeviceAuthClient.validateOrigin(origin);
         String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
         int port = uri.getPort();
