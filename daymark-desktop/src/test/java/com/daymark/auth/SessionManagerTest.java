@@ -34,6 +34,7 @@ class SessionManagerTest {
     private static final UUID BOB = UUID.fromString("123e4567-e89b-12d3-a456-426614174002");
     private final TestCredentials credentials = new TestCredentials();
     private final AtomicInteger tokenStatus = new AtomicInteger(200);
+    private final AtomicReference<String> tokenRetryAfter = new AtomicReference<>();
     private final AtomicInteger signOutStatus = new AtomicInteger(204);
     private final AtomicInteger refreshCalls = new AtomicInteger();
     private final AtomicReference<String> refreshProof = new AtomicReference<>();
@@ -50,6 +51,10 @@ class SessionManagerTest {
         server.createContext("/api/v1/auth/token", exchange -> {
             refreshCalls.incrementAndGet();
             refreshProof.set(exchange.getRequestHeaders().getFirst("Authorization"));
+            String retryAfter = tokenRetryAfter.get();
+            if (retryAfter != null) {
+                exchange.getResponseHeaders().set("Retry-After", retryAfter);
+            }
             int status = tokenStatus.get();
             String body = switch (status) {
                 case 200 -> """
@@ -267,6 +272,31 @@ class SessionManagerTest {
             assertEquals(id, sessions.signIn(origin, alice()).workspace().id());
             assertEquals(List.of(task), new SyncingTaskRepository(db, id).findAll());
             assertEquals(queued, outbox(db));
+        }
+    }
+
+    @Test
+    void retryAfterHeaderIsPropagatedWithoutClearingTheSessionAndDefaultsWhenAbsent() throws Exception {
+        try (var db = database(); var sessions = manager(db)) {
+            var workspace = sessions.signIn(origin, alice()).workspace();
+
+            tokenStatus.set(429);
+            tokenRetryAfter.set("45");
+            var rateLimited = sessions.renew();
+            assertEquals(workspace, rateLimited.workspace());
+            assertNull(rateLimited.access());
+            assertTrue(rateLimited.canRenew());
+            assertEquals(45, rateLimited.retryAfterSeconds());
+            assertEquals(Optional.of("refresh-1"), credentials.load(origin, ALICE));
+            assertEquals(workspace, remembered(db).orElseThrow());
+
+            tokenStatus.set(503);
+            tokenRetryAfter.set(null);
+            var unavailable = sessions.renew();
+            assertEquals(workspace, unavailable.workspace());
+            assertNull(unavailable.access());
+            assertTrue(unavailable.canRenew());
+            assertEquals(DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS, unavailable.retryAfterSeconds());
         }
     }
 

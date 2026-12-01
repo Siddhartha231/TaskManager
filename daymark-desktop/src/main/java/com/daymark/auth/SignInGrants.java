@@ -15,9 +15,11 @@ public final class SignInGrants {
         this.client = Objects.requireNonNull(client, "client");
     }
 
-    public sealed interface RenewResult permits RenewResult.Renewed, RenewResult.SignedOut {
+    public sealed interface RenewResult
+            permits RenewResult.Renewed, RenewResult.SignedOut, RenewResult.RetryLater {
         record Renewed(DeviceAuthClient.Account account) implements RenewResult { }
         record SignedOut(String reason) implements RenewResult { }
+        record RetryLater(int retryAfterSeconds) implements RenewResult { }
     }
 
     public void save(String origin, DeviceAuthClient.Account account) {
@@ -54,6 +56,8 @@ public final class SignInGrants {
                 store.delete(origin, accountId);
                 yield new RenewResult.SignedOut(signedOut.error());
             }
+            case DeviceAuthClient.RefreshResult.RetryLater retryLater ->
+                    new RenewResult.RetryLater(retryLater.retryAfterSeconds());
         };
     }
 

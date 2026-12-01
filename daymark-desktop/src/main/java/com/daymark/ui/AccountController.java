@@ -34,8 +34,6 @@ import java.util.function.Supplier;
 
 /** Owns in-memory account state and the lifetime of the sign-in dialog. */
 public final class AccountController implements AutoCloseable {
-    private static final Duration RENEW_RETRY = Duration.seconds(30);
-
     private final Consumer<String> openBrowser;
     private final Function<String, DeviceAuthClient> clientFactory;
     private final SessionManager sessionManager;
@@ -336,7 +334,8 @@ public final class AccountController implements AutoCloseable {
                     } else {
                         applyAccess(update);
                         if (account == null && update.canRenew()) {
-                            scheduleSessionTick(RENEW_RETRY);
+                            scheduleSessionTick(Duration.seconds(
+                                    Math.max(1, update.retryAfterSeconds())));
                         }
                     }
                 });

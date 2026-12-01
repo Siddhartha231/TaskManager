@@ -31,7 +31,12 @@ public final class SessionManager implements AutoCloseable {
     }
 
     /** Access carries only the short-lived bearer token, and is absent while working offline. */
-    public record Update(Workspace workspace, Account access, boolean canRenew, String notice) { }
+    public record Update(Workspace workspace, Account access, boolean canRenew, String notice, int retryAfterSeconds) {
+        public Update(Workspace workspace, Account access, boolean canRenew, String notice) {
+            this(workspace, access, canRenew, notice,
+                    canRenew && access == null ? DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS : 0);
+        }
+    }
 
     public Update restore() {
         var saved = remembered.find();
@@ -97,9 +102,11 @@ public final class SessionManager implements AutoCloseable {
                     reset();
                     yield signedOut(rejected.reason());
                 }
+                case SignInGrants.RenewResult.RetryLater retryLater ->
+                        update(null, retryLater.retryAfterSeconds());
             };
         } catch (IOException unavailable) {
-            return update(null);
+            return update(null, DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS);
         }
     }
 
@@ -145,11 +152,18 @@ public final class SessionManager implements AutoCloseable {
     }
 
     private Update update(Account account) {
+        return update(account, 0);
+    }
+
+    private Update update(Account account, int retryAfterSeconds) {
         Account access = account == null ? null : new Account(account.token(), account.expiresAt(),
                 account.id(), account.login());
         boolean canRenew = credentials.token != null;
         String notice = credentials.persistent && canRenew ? "" : SESSION_ONLY;
-        return new Update(active, access, canRenew, notice);
+        int retry = canRenew && access == null
+                ? Math.max(1, retryAfterSeconds > 0 ? retryAfterSeconds : DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS)
+                : 0;
+        return new Update(active, access, canRenew, notice, retry);
     }
 
     private static Update signedOut(String notice) {

@@ -132,6 +132,7 @@ class DeviceAuthClientTest {
         AtomicReference<String> lastAuth = new AtomicReference<>();
         AtomicReference<String> lastMethod = new AtomicReference<>();
         AtomicInteger tokenStatus = new AtomicInteger(200);
+        AtomicReference<String> tokenRetryAfter = new AtomicReference<>();
         AtomicReference<String> tokenBody = new AtomicReference<>("""
                 {"access_token":"fresh-access","token_type":"Bearer","expires_in":900,
                  "refresh_token":"rotated-refresh",
@@ -154,6 +155,10 @@ class DeviceAuthClientTest {
             try (exchange) {
                 lastMethod.set(exchange.getRequestMethod());
                 lastAuth.set(exchange.getRequestHeaders().getFirst("Authorization"));
+                String retryAfter = tokenRetryAfter.get();
+                if (retryAfter != null) {
+                    exchange.getResponseHeaders().set("Retry-After", retryAfter);
+                }
                 byte[] bytes = tokenBody.get().getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(tokenStatus.get(), bytes.length);
                 exchange.getResponseBody().write(bytes);
@@ -195,7 +200,27 @@ class DeviceAuthClientTest {
             assertEquals("This GitHub account is not allowed to sign in.", forbidden.error());
 
             tokenStatus.set(503);
+            tokenRetryAfter.set(null);
             tokenBody.set("{\"code\":\"storage_unavailable\",\"message\":\"down\"}");
+            var retryDefault = assertInstanceOf(DeviceAuthClient.RefreshResult.RetryLater.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertEquals(DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS, retryDefault.retryAfterSeconds());
+
+            tokenStatus.set(429);
+            tokenRetryAfter.set("45");
+            tokenBody.set("{\"code\":\"rate_limited\",\"message\":\"slow down\"}");
+            var retryHeader = assertInstanceOf(DeviceAuthClient.RefreshResult.RetryLater.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertEquals(45, retryHeader.retryAfterSeconds());
+
+            tokenStatus.set(503);
+            tokenRetryAfter.set("not-a-number");
+            var retryInvalid = assertInstanceOf(DeviceAuthClient.RefreshResult.RetryLater.class,
+                    client.refresh(origin, "rotated-refresh"));
+            assertEquals(DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS, retryInvalid.retryAfterSeconds());
+
+            tokenStatus.set(500);
+            tokenRetryAfter.set(null);
             assertThrows(IOException.class, () -> client.refresh(origin, "rotated-refresh"));
 
             client.signOut(origin, "rotated-refresh");

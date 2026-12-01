@@ -21,6 +21,8 @@ import java.util.concurrent.TimeoutException;
 
 /** Client for the device session and rotating grant endpoints. */
 public final class DeviceAuthClient implements AutoCloseable {
+    public static final int DEFAULT_POLL_RETRY_SECONDS = 5;
+    public static final int DEFAULT_REFRESH_RETRY_SECONDS = 30;
     public static final String VERIFICATION_URI = "https://github.com/login/device";
     private static final String PATH = "/api/v1/auth/github/device/sessions";
     private static final String TOKEN_PATH = "/api/v1/auth/token";
@@ -68,9 +70,11 @@ public final class DeviceAuthClient implements AutoCloseable {
 
     public record PollResult(Account account, int retrySeconds, String error) { }
 
-    public sealed interface RefreshResult permits RefreshResult.Renewed, RefreshResult.SignedOut {
+    public sealed interface RefreshResult
+            permits RefreshResult.Renewed, RefreshResult.SignedOut, RefreshResult.RetryLater {
         record Renewed(Account account) implements RefreshResult { }
         record SignedOut(String error) implements RefreshResult { }
+        record RetryLater(int retryAfterSeconds) implements RefreshResult { }
     }
 
     public Session start() throws IOException, InterruptedException {
@@ -95,7 +99,9 @@ public final class DeviceAuthClient implements AutoCloseable {
                 BoundedBody.bytes(MAX_RESPONSE_BYTES));
         int status = response.statusCode();
         if (status == 429 || status == 503) {
-            int retry = response.headers().firstValue("Retry-After").map(DeviceAuthClient::retryDelay).orElse(5);
+            int retry = response.headers().firstValue("Retry-After")
+                    .map(value -> retryDelay(value, DEFAULT_POLL_RETRY_SECONDS))
+                    .orElse(DEFAULT_POLL_RETRY_SECONDS);
             return new PollResult(null, retry, null);
         }
         if (status != 200 && status != 202) {
@@ -136,7 +142,10 @@ public final class DeviceAuthClient implements AutoCloseable {
             return new RefreshResult.SignedOut(forbiddenMessage(response.body()));
         }
         if (status == 429 || status == 503) {
-            throw new IOException("Daymark sign-in is temporarily unavailable. Please try again shortly.");
+            int retryAfter = response.headers().firstValue("Retry-After")
+                    .map(value -> retryDelay(value, DEFAULT_REFRESH_RETRY_SECONDS))
+                    .orElse(DEFAULT_REFRESH_RETRY_SECONDS);
+            return new RefreshResult.RetryLater(retryAfter);
         }
         if (status != 200) {
             throw new IOException("Could not renew Daymark sign-in (HTTP " + status + ").");
@@ -261,7 +270,11 @@ public final class DeviceAuthClient implements AutoCloseable {
         return node.intValue();
     }
 
-    private static int retryDelay(String value) {
-        try { return Math.max(1, Integer.parseInt(value)); } catch (NumberFormatException e) { return 5; }
+    private static int retryDelay(String value, int fallback) {
+        try {
+            return Math.max(1, Integer.parseInt(value.trim()));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
     }
 }

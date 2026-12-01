@@ -26,6 +26,7 @@ class SignInGrantsTest {
     void savesAfterSignInRenewsBeforeReturningAndHandles401And403AndTransportErrors() throws Exception {
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         AtomicInteger tokenStatus = new AtomicInteger(200);
+        AtomicReference<String> tokenRetryAfter = new AtomicReference<>();
         AtomicReference<String> tokenBody = new AtomicReference<>("""
                 {"access_token":"access-2","token_type":"Bearer","expires_in":900,
                  "refresh_token":"refresh-2",
@@ -35,6 +36,10 @@ class SignInGrantsTest {
 
         server.createContext("/api/v1/auth/token", exchange -> {
             try (exchange) {
+                String retryAfter = tokenRetryAfter.get();
+                if (retryAfter != null) {
+                    exchange.getResponseHeaders().set("Retry-After", retryAfter);
+                }
                 byte[] bytes = tokenBody.get().getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(tokenStatus.get(), bytes.length);
                 exchange.getResponseBody().write(bytes);
@@ -68,11 +73,21 @@ class SignInGrantsTest {
             assertEquals("refresh-2", renewed.account().refreshToken());
             assertEquals(Optional.of("refresh-2"), recordingStore.load(origin, ACCOUNT_ID));
 
-            // Transport / 503 / 429 error leaves the stored grant untouched.
+            // 503 / 429 map to RetryLater with Retry-After seconds and leave the stored grant untouched.
             tokenStatus.set(503);
+            tokenRetryAfter.set(null);
             tokenBody.set("{\"code\":\"storage_unavailable\",\"message\":\"down\"}");
-            assertThrows(IOException.class, () -> grants.renew(origin, ACCOUNT_ID));
+            var retryDefault = assertInstanceOf(SignInGrants.RenewResult.RetryLater.class, grants.renew(origin, ACCOUNT_ID));
+            assertEquals(DeviceAuthClient.DEFAULT_REFRESH_RETRY_SECONDS, retryDefault.retryAfterSeconds());
             assertEquals(Optional.of("refresh-2"), recordingStore.load(origin, ACCOUNT_ID));
+
+            tokenStatus.set(429);
+            tokenRetryAfter.set("45");
+            tokenBody.set("{\"code\":\"rate_limited\",\"message\":\"slow down\"}");
+            var retryHeader = assertInstanceOf(SignInGrants.RenewResult.RetryLater.class, grants.renew(origin, ACCOUNT_ID));
+            assertEquals(45, retryHeader.retryAfterSeconds());
+            assertEquals(Optional.of("refresh-2"), recordingStore.load(origin, ACCOUNT_ID));
+            tokenRetryAfter.set(null);
 
             // 401 maps to SignedOut and deletes the stored grant.
             tokenStatus.set(401);
