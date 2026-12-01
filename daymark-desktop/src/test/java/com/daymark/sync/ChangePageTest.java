@@ -85,21 +85,21 @@ class ChangePageTest {
         assertEquals("same", ChangePage.decode(page("same", false), "same").nextCursor());
     }
 
-    private static ObjectNode page(String cursor, boolean more, ObjectNode... events) {
+    static ObjectNode page(String cursor, boolean more, ObjectNode... events) {
         ObjectNode object = JSON.createObjectNode().put("next_cursor", cursor).put("has_more", more);
         var entries = object.putArray("events");
         for (ObjectNode event : events) entries.add(event);
         return object;
     }
 
-    private static ObjectNode event(String version, ObjectNode... changes) {
+    static ObjectNode event(String version, ObjectNode... changes) {
         ObjectNode object = JSON.createObjectNode().put("version", version);
         var entries = object.putArray("changes");
         for (ObjectNode change : changes) entries.add(change);
         return object;
     }
 
-    private static ObjectNode change(String kind, ObjectNode task) {
+    static ObjectNode change(String kind, ObjectNode task) {
         return JSON.createObjectNode().put("kind", kind).set("task", task);
     }
 }

@@ -11,6 +11,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -18,7 +19,8 @@ import java.util.concurrent.TimeUnit;
 
 /** Sends immutable outbox snapshots and interprets server receipts. */
 public final class OutboxDeliveryClient implements AutoCloseable {
-    private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(20);
+    static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(20);
+    static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private final HttpClient http;
     private final Duration timeout;
 
@@ -29,7 +31,7 @@ public final class OutboxDeliveryClient implements AutoCloseable {
     OutboxDeliveryClient(Duration timeout) {
         this.timeout = timeout;
         this.http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER)
-                .connectTimeout(Duration.ofSeconds(10)).build();
+                .connectTimeout(CONNECT_TIMEOUT).build();
     }
 
     public record Request(long sequence, long accountId, UUID operationUuid, UUID taskUuid, String method,
@@ -115,11 +117,7 @@ public final class OutboxDeliveryClient implements AutoCloseable {
         int status = response.statusCode();
         if (status == 401) return new Unauthorized();
         if (status == 429 || status == 503) {
-            long seconds = response.headers().firstValue("Retry-After").map(value -> {
-                try { long n = Long.parseLong(value.trim()); return n >= 0 ? n : 30L; }
-                catch (NumberFormatException e) { return 30L; }
-            }).orElse(30L);
-            return new RetryLater(Duration.ofSeconds(seconds));
+            return new RetryLater(RetryAfter.read(response.headers(), Instant.now()));
         }
         if (status == 400 || status == 403 || status == 404 || status == 409
                 || status == 413 || status == 415 || status == 422) {
