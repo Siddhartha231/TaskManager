@@ -185,15 +185,16 @@ public class TaskService {
         });
     }
 
-    public void deleteTask(int id) {
-        repository.inTransaction(transaction -> {
+    /** Returns false when the task was already gone, for example after a synced deletion. */
+    public boolean deleteTask(int id) {
+        return repository.inTransaction(transaction -> {
             Task task = transaction.findById(id);
             if (task == null) {
-                return null;
+                return false;
             }
             transaction.delete(id);
             transaction.afterCommit(() -> lastDeleted = task);
-            return task;
+            return true;
         });
     }
 
