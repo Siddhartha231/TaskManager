@@ -106,7 +106,7 @@ when verifying its task listing. Public authentication and persistence are futur
 
 ## Multi-Agent Orchestration & Model Routing
 
-### 1. Primary Orchestrator (Current Session Model — Default: `gpt-6.2-sol`)
+### 1. Primary Orchestrator (Current Session Model — Default: `gpt-6.1-sol`)
 - Own task decomposition, cross-file context, user clarification, and final integration.
 - Default to `medium` reasoning effort for planning; escalate to `high` only for ambiguous architecture or multi-service refactors.
 - Never delegate vague prompts to subagents. Every subagent prompt must specify: (a) exact target files, (b) expected output/interface, and (c) verification command.
