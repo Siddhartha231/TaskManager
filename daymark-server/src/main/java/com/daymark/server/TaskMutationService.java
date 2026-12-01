@@ -2,6 +2,7 @@ package com.daymark.server;
 
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.SuccessorIds;
+import com.daymark.domain.SyncLimits;
 import com.daymark.domain.TaskValidation;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -181,6 +182,11 @@ class TaskMutationService {
     private Result record(UUID account, UUID operation, Method method, UUID target, byte[] fingerprint, int status,
                           Object view, Long eventVersion) {
         byte[] body = json.writeValueAsBytes(view);
+        // Stored receipts use ESCAPE_NON_ASCII and must remain bounded by SyncLimits.MAX_RECEIPT_BYTES.
+        if (body.length > SyncLimits.MAX_RECEIPT_BYTES) {
+            throw new IllegalStateException("Receipt size " + body.length
+                    + " exceeds SyncLimits.MAX_RECEIPT_BYTES (" + SyncLimits.MAX_RECEIPT_BYTES + ")");
+        }
         repository.storeReceipt(account, operation, new Receipt(method.name(), target, fingerprint, status, body),
                 eventVersion);
         return new Result(status, body);

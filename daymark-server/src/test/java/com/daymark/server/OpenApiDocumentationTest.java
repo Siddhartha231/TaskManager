@@ -199,6 +199,7 @@ class OpenApiDocumentationTest {
         assertResponse(taskItem().required("put"), "404", "Error");
         assertResponse(taskItem().required("delete"), "404", "Error");
         for (JsonNode write : List.of(taskCollection().required("post"), taskItem().required("put"))) {
+            assertResponse(write, "413", "Error");
             assertResponse(write, "415", "Error");
             assertResponse(write, "422", "ValidationError");
         }

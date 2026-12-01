@@ -21,10 +21,12 @@ final class OpenApiSchemas {
     static Components components() {
         var schemas = new Components();
         schemas.addSchemas("CreateTask", editableFields(object("id", "created_at", "title"), true)
+                .description("Task creation payload. Request bodies are capped at 2 MiB (2,097,152 bytes).")
                 .addProperty("id", uuid().description("Client-generated task UUID, separate from the operation UUID."))
                 .addProperty("created_at", localDateTime()));
         schemas.addSchemas("UpdateTask", editableFields(
-                object("title", "description", "due_date", "priority", "recurrence", "done"), false));
+                object("title", "description", "due_date", "priority", "recurrence", "done"), false)
+                .description("Task replacement payload. Request bodies are capped at 2 MiB (2,097,152 bytes)."));
         schemas.addSchemas("Task", object("id", "title", "description", "due_date", "priority", "recurrence", "done",
                         "created_at", "updated_at", "deleted_at", "version")
                 .addProperty("id", uuid())

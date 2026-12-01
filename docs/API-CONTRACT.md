@@ -20,7 +20,7 @@ Both reads accept an integer limit from 1 through 200, default 50. Pagination to
 
 ## Request schemas and validation
 
-POST and PUT accept JSON objects with `Content-Type: application/json`. Reject unknown fields, including attempts to set ownership, version, or authoritative timestamps. The write rules below preserve the behavior of [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java) and the history in the existing [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java).
+POST and PUT accept JSON objects up to 2 MiB (`SyncLimits.MAX_REQUEST_BYTES`) with `Content-Type: application/json`. Reject unknown fields, including attempts to set ownership, version, or authoritative timestamps. The write rules below preserve the behavior of [TaskService](../daymark-desktop/src/main/java/com/daymark/service/TaskService.java) and the history in the existing [Task record](../daymark-core/src/main/java/com/daymark/domain/Task.java).
 
 | Field | Create | Update |
 | --- | --- | --- |
@@ -174,6 +174,7 @@ Errors return a JSON object with a stable `code` and a human-readable `message`.
 | 401 | Missing, invalid, or expired token. Include `WWW-Authenticate: Bearer`. Resume with the original pending operation after authenticating as the same account. |
 | 404 | Update or delete target absent in this account. A foreign task receives the same response as an unknown task. |
 | 409 | `task_exists`, `task_deleted`, or `idempotency_key_reused`. Surface the terminal conflict and stop retrying the rejected operation. |
+| 413 | `payload_too_large`: request body exceeds 2 MiB (`SyncLimits.MAX_REQUEST_BYTES`). Surface the terminal error and stop retrying the rejected operation. |
 | 415 / 422 | Unsupported request media type / well-formed JSON that violates the write contract. |
 | 429 / 503 | Retry with backoff and the same key and payload. Honor `Retry-After` when present. Retry a lost connection after send using the same operation. |
 

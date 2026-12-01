@@ -33,6 +33,7 @@ public final class SQLiteOutbox {
             statement.setInt(7, operation.formatVersion());
             statement.executeUpdate();
         }
+        SQLiteOutboxStore.blockDependents(connection, syncAccountId);
         return operation;
     }
 }

@@ -67,7 +67,6 @@ The [Phase 1 task API contract](API-CONTRACT.md) defines the endpoint paths, req
 
 ## Unresolved questions
 
-- How should the UI present terminal conflicts and blocked follow-up edits?
 - When should a later release compact history, and how will clients resynchronize after an expired cursor or a server restore while preserving pending work?
 
 ## Verification for future implementation
@@ -131,5 +130,41 @@ that local next occurrence preserve `provisional_of` and queue normal `PUT` or
 `DELETE`, and undoing a delete of that next occurrence creates a fresh UUID
 with `provisional_of = NULL` and queues a `POST`.
 
-This slice persists requests locally. Network delivery, receipt application,
-and pull processing are follow-up work.
+### Desktop outbound delivery
+
+While an account workspace is open, its outbound worker sends pending requests
+in SQLite sequence order. It sends the original method, path, body and operation
+UUID as the idempotency key. Error responses and `DELETE` receipts are capped at
+64 KiB (`SyncLimits.MIN_RECEIPT_BYTES`). Because the server can store and replay
+receipts with non-ASCII and control characters escaped as 6-byte `\uXXXX`
+sequences (and 12-byte surrogate pairs for 4-byte UTF-8 supplementary
+characters), successful `POST` and `PUT` receipts are bounded by
+`SyncLimits.maxReceiptBytes(requestBodyBytes)` in `daymark-core`: up to
+`6 * requestBodyBytes` plus a 4 KiB allowance for server-added fields, floored at
+64 KiB and capped at `SyncLimits.MAX_RECEIPT_BYTES` (derived from the 2 MiB
+`SyncLimits.MAX_REQUEST_BYTES` ceiling). Each successful receipt removes the acknowledged
+envelope and records the confirmed task or tombstone in one transaction. A
+newer confirmed version or a remaining operation for that task protects the
+local view from an older receipt. Push never advances the pull cursor.
+
+A success response with unparseable JSON, a missing version, or a mismatched
+task UUID is a transport failure. The envelope stays pending and retries with
+the same idempotency key and body. The client leaves confirmed state and failure
+details untouched.
+
+Transport failures leave envelopes pending for retry. The worker applies bounded
+exponential backoff and honors a server Retry-After on throttling or temporary
+unavailability. A rejected access token requests session renewal. Signing out
+or switching accounts cancels the request and fences its result. The server may
+already have committed it, so the next attempt uses the original key.
+
+A terminal error preserves the failed envelope. Later edits to the same task or
+its provisional successors stay blocked, and unrelated tasks continue.
+**Sync Details** shows each failed or blocked operation's sequence, task title
+and UUID when available, HTTP method, delivery state, and error code. The dialog
+is read-only. **Account → Sync Now** resumes pending work during local transport
+backoff. Server retry windows still apply.
+
+The sync label reports outbound delivery. Pull processing and changes from other
+devices follow in Lesson 15, including server confirmation of provisional
+successors that have no receipt of their own.

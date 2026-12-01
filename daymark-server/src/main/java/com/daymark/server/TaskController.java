@@ -1,7 +1,9 @@
 package com.daymark.server;
 
+import com.daymark.domain.SyncLimits;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -11,7 +13,6 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -22,6 +23,9 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectReader;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.List;
 import java.util.UUID;
 
@@ -53,8 +57,9 @@ class TaskController {
     @PostMapping(path = TASKS_PATH, consumes = MediaType.APPLICATION_JSON_VALUE)
     ResponseEntity<byte[]> create(@AuthenticationPrincipal Jwt jwt,
                                   @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String key,
-                                  @RequestBody byte[] body) {
+                                  HttpServletRequest httpRequest) throws IOException {
         UUID account = ServerConfiguration.requireAccount(jwt);
+        byte[] body = readBody(httpRequest);
         UUID operation = operationId(key);
         TaskWrite request = TaskWrite.parse(parse(body), null);
         return response(mutationService.execute(account, operation, TaskMutationService.Method.POST,
@@ -64,8 +69,9 @@ class TaskController {
     @PutMapping(path = TASK_PATH, consumes = MediaType.APPLICATION_JSON_VALUE)
     ResponseEntity<byte[]> update(@AuthenticationPrincipal Jwt jwt, @PathVariable("id") String id,
                                   @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String key,
-                                  @RequestBody byte[] body) {
+                                  HttpServletRequest httpRequest) throws IOException {
         UUID account = ServerConfiguration.requireAccount(jwt);
+        byte[] body = readBody(httpRequest);
         UUID target = targetId(id);
         UUID operation = operationId(key);
         TaskWrite request = TaskWrite.parse(parse(body), target);
@@ -75,14 +81,35 @@ class TaskController {
     @DeleteMapping(TASK_PATH)
     ResponseEntity<byte[]> delete(@AuthenticationPrincipal Jwt jwt, @PathVariable("id") String id,
                                   @RequestHeader(name = IDEMPOTENCY_KEY, required = false) String key,
-                                  @RequestBody(required = false) byte[] body) {
+                                  HttpServletRequest httpRequest) throws IOException {
         UUID account = ServerConfiguration.requireAccount(jwt);
         UUID target = targetId(id);
         UUID operation = operationId(key);
-        if (body != null && body.length != 0) {
+        if (httpRequest.getContentLengthLong() > 0 || httpRequest.getInputStream().read() != -1) {
             throw ApiException.badRequest("unexpected_body", "DELETE requires an empty request body.");
         }
         return response(mutationService.execute(account, operation, TaskMutationService.Method.DELETE, target, null));
+    }
+
+    private static byte[] readBody(HttpServletRequest httpRequest) throws IOException {
+        long contentLength = httpRequest.getContentLengthLong();
+        if (contentLength > SyncLimits.MAX_REQUEST_BYTES) {
+            throw ApiException.payloadTooLarge();
+        }
+        int initialCapacity = contentLength > 0 ? (int) contentLength : 4096;
+        var buffer = new ByteArrayOutputStream(Math.min(initialCapacity, SyncLimits.MAX_REQUEST_BYTES));
+        byte[] chunk = new byte[8192];
+        int total = 0;
+        InputStream input = httpRequest.getInputStream();
+        int read;
+        while ((read = input.read(chunk)) != -1) {
+            if (read > SyncLimits.MAX_REQUEST_BYTES - total) {
+                throw ApiException.payloadTooLarge();
+            }
+            buffer.write(chunk, 0, read);
+            total += read;
+        }
+        return buffer.toByteArray();
     }
 
     private JsonNode parse(byte[] body) {

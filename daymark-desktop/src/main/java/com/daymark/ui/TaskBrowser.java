@@ -5,6 +5,8 @@ import com.daymark.domain.Task;
 import com.daymark.io.CsvTasks;
 import com.daymark.io.IcsExporter;
 import com.daymark.service.TaskService;
+import com.daymark.persistence.SQLiteOutboxStore.Issue;
+import com.daymark.sync.SyncStatus;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
@@ -78,6 +80,9 @@ public class TaskBrowser extends BorderPane {
 
     // bottom right: says what just happened, with an Undo button after a delete
     private final Label statusLabel = new Label();
+    private final Label syncStatusLabel = new Label();
+    private final Button syncDetailsButton = new Button("Sync Details");
+    private final Supplier<List<Issue>> syncIssues;
     private final Button importDetailsButton = new Button("Import Details");
     private final Button undoButton = new Button("Undo");
 
@@ -86,6 +91,11 @@ public class TaskBrowser extends BorderPane {
     }
 
     public TaskBrowser(TaskService service, AccountController accountController) {
+        this(service, accountController, List::of);
+    }
+
+    TaskBrowser(TaskService service, AccountController accountController, Supplier<List<Issue>> syncIssues) {
+        this.syncIssues = syncIssues;
         this.service = service;
         this.accountController = accountController;
 
@@ -99,6 +109,12 @@ public class TaskBrowser extends BorderPane {
         statusLabel.setId("statusLabel");
         statusLabel.getStyleClass().add("status-label");
         undoButton.setId("undoButton");
+        syncStatusLabel.setId("syncStatusLabel");
+        syncStatusLabel.getStyleClass().add("status-label");
+        syncDetailsButton.setId("syncDetailsButton");
+        syncDetailsButton.setVisible(false);
+        syncDetailsButton.managedProperty().bind(syncDetailsButton.visibleProperty());
+        syncDetailsButton.setOnAction(event -> showSyncDetails());
 
         setTop(buildTopBar());
         setCenter(buildTable());
@@ -114,6 +130,8 @@ public class TaskBrowser extends BorderPane {
     public void close() {
         guard.close();
         importDetailsButton.setOnAction(null);
+        syncDetailsButton.setOnAction(null);
+        syncDetailsButton.setVisible(false);
         importDetailsButton.setVisible(false);
         undoButton.setVisible(false);
         allTasks.clear();
@@ -362,10 +380,44 @@ public class TaskBrowser extends BorderPane {
         importDetailsButton.managedProperty().bind(importDetailsButton.visibleProperty());
 
         HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel,
-                importDetailsButton, undoButton);
+                importDetailsButton, undoButton, syncStatusLabel, syncDetailsButton);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(10, 15, 15, 15));
         return bar;
+    }
+
+    void updateSyncStatus(SyncStatus status) {
+        if (guard.isClosed()) return;
+        syncStatusLabel.setText(status.label());
+        syncDetailsButton.setVisible(status.failed() + status.blocked() > 0);
+    }
+
+    void reloadFromStorage() { loadTasks(); }
+
+    private void showSyncDetails() {
+        if (guard.isClosed()) return;
+        String rows;
+        try {
+            rows = syncIssues.get().stream().map(issue ->
+                    "#" + issue.sequence() + "  " + (issue.title() == null || issue.title().isBlank()
+                            ? issue.taskUuid().toString() : issue.title() + " (" + issue.taskUuid() + ")")
+                            + "  " + issue.method() + "  " + issue.state() + "  " + issue.errorCode()
+                            + ("blocked".equals(issue.state()) ? " — Waiting on an earlier failed change." : " — The server could not accept this change."))
+                    .collect(Collectors.joining("\n"));
+        } catch (IllegalStateException ex) {
+            showError("Could not load sync details.");
+            return;
+        }
+        TextArea details = new TextArea(rows);
+        details.setId("syncDetails");
+        details.setEditable(false);
+        details.setWrapText(true);
+        details.setPrefRowCount(8);
+        Alert alert = new Alert(Alert.AlertType.INFORMATION);
+        alert.setTitle("Sync Details");
+        alert.setHeaderText("Changes requiring attention");
+        alert.getDialogPane().setContent(details);
+        showOwnedDialog(alert);
     }
 
     // reload everything from the db after every change, simpler than keeping the list in sync

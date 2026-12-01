@@ -19,10 +19,12 @@ import java.util.function.Supplier;
 final class SessionCoordinator {
     interface Listener {
         void onWorkspaceOpened(Workspace workspace);
+        default void onWorkspaceOpened(Workspace workspace, long version) { onWorkspaceOpened(workspace); }
         void onSignedOut(String notice);
         void onMenuStateChanged(String statusText, boolean signInDisabled, boolean signOutDisabled);
         void onNoticeChanged(String notice);
         void onAccessUpdated(Account access, boolean needsSignIn);
+        default void onAccessUpdated(Account access, boolean needsSignIn, long version) { onAccessUpdated(access, needsSignIn); }
     }
 
     @FunctionalInterface
@@ -50,6 +52,10 @@ final class SessionCoordinator {
     private Account account;
     private boolean needsSignIn;
     private ScheduledTick pendingTick;
+    private String rejectedRenewalToken;
+    private boolean renewalRequested;
+    private boolean renewalInFlight;
+    private boolean renewalRetryPending;
 
     SessionCoordinator(SessionManager sessionManager, Executor uiExecutor,
                        TickScheduler tickScheduler, Listener listener) {
@@ -168,7 +174,8 @@ final class SessionCoordinator {
     }
 
     private void openWorkspace(Supplier<SessionManager.Update> open, boolean restored) {
-        if (closed) {
+        // Account switches go through sign-out, which invalidates the binding and renewal state.
+        if (closed || workspace != null || openingWorkspace) {
             return;
         }
         openingWorkspace = true;
@@ -190,7 +197,7 @@ final class SessionCoordinator {
                     workspace = update.workspace();
                     listener.onMenuStateChanged("Signed in as " + workspace.login(), true, false);
                     listener.onNoticeChanged(update.notice());
-                    listener.onWorkspaceOpened(workspace);
+                    listener.onWorkspaceOpened(workspace, version);
                     if (currentSession(version)) {
                         applyAccess(update);
                         if (restored) {
@@ -212,7 +219,7 @@ final class SessionCoordinator {
         account = update.access();
         needsSignIn = account == null;
         listener.onNoticeChanged(update.notice());
-        listener.onAccessUpdated(account, needsSignIn);
+        listener.onAccessUpdated(account, needsSignIn, sessionVersion);
         if (account != null) {
             scheduleExpiry();
         }
@@ -240,9 +247,10 @@ final class SessionCoordinator {
             return;
         }
         if (workspace != null) {
+            renewalRetryPending = false;
             account = null;
             needsSignIn = true;
-            listener.onAccessUpdated(null, true);
+            listener.onAccessUpdated(null, true, sessionVersion);
             renewSession();
             return;
         }
@@ -251,14 +259,25 @@ final class SessionCoordinator {
         }
         needsSignIn = true;
         account = new Account("", account.expiresAt(), account.id(), account.login());
-        listener.onAccessUpdated(account, true);
+        listener.onAccessUpdated(account, true, sessionVersion);
         listener.onMenuStateChanged("Signed in as " + account.login() + " (sign in required for sync)", false, false);
     }
 
+    void requestTokenRenewal(long expectedVersion, String rejectedToken) {
+        if (!currentSession(expectedVersion) || workspace == null) return;
+        String currentToken = account == null ? null : account.token();
+        if (!Objects.equals(rejectedToken, currentToken)) return;
+        if (renewalRequested && Objects.equals(rejectedRenewalToken, rejectedToken)) return;
+        renewalRequested = true;
+        rejectedRenewalToken = rejectedToken;
+        renewSession();
+    }
+
     private void renewSession() {
-        if (closed || sessionManager == null) {
+        if (closed || sessionManager == null || renewalInFlight || renewalRetryPending) {
             return;
         }
+        renewalInFlight = true;
         long version = sessionVersion;
         sessionWorker.execute(() -> {
             try {
@@ -267,11 +286,13 @@ final class SessionCoordinator {
                     if (!currentSession(version)) {
                         return;
                     }
+                    renewalInFlight = false;
                     if (update.workspace() == null) {
                         showSignedOut(update.notice());
                     } else {
                         applyAccess(update);
                         if (account == null && update.canRenew()) {
+                            renewalRetryPending = true;
                             scheduleTick(Duration.ofSeconds(Math.max(1, update.retryAfterSeconds())));
                         }
                     }
@@ -290,6 +311,10 @@ final class SessionCoordinator {
 
     private void showSignedOut(String reason) {
         sessionVersion++;
+        renewalRequested = false;
+        renewalInFlight = false;
+        renewalRetryPending = false;
+        rejectedRenewalToken = null;
         openingWorkspace = false;
         cancelTick();
         account = null;
