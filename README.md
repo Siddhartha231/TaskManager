@@ -44,17 +44,18 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 
 ## What it does
 
+- Sign in with GitHub to open your Daymark account's tasks; when signed out, Daymark shows a home page with no tasks and prevents creating tasks until sign-in. Sign-in lasts until explicit Sign out (access-token expiry keeps your workspace open and marks the session as needing sign-in for future network use; restarting the app currently starts at the home page until persistent sign-in is added)
+- Separate task lists and outboxes per account and server origin on the same computer
+- One-time linking of tasks from older Daymark versions right after sign-in, requiring any broken legacy rows (invalid title, malformed or out-of-range due date, or missing/malformed creation date) to be fixed or deleted first
 - Add, edit and delete tasks (title, description, due date, priority)
 - Due dates anywhere from `0001-01-01` through `9999-12-31`, the same range the Daymark API
-  accepts, so a task saved here can always be synced later. An older database that already holds
-  a date outside that range keeps it: the row is marked with ⚠, and you change or clear the date
-  before anything else about that task can be changed.
+  accepts, so a task saved here can always be synced
 - Mark tasks done / undone
 - Switch between Today (due today or overdue), All Tasks and Completed
 - Filter by priority and search by text
 - Overdue tasks show up in red
 - Quick add: type a whole task on one line, like `essay due fri !high`
-- Repeating tasks (daily, weekly, monthly) - finishing one creates the next one
+- Repeating tasks (daily, weekly, monthly) - finishing one queues the completion and creates one local next occurrence using the deterministic UUIDv5 ID
 - Undo for delete
 - Keyboard shortcuts for everything (press F1 in the app for the list)
 - Import and export tasks as CSV, and export a `.ics` file to put due dates on a calendar
@@ -320,22 +321,18 @@ There are tests for every layer:
 
 I split the code into layers on purpose to get some practice with it:
 
-- `domain` - the `Task` record and the `Priority` and `Recurrence` enums, no dependencies on anything else.
+- `domain` - the `Task` record, `Priority` and `Recurrence` enums, `TaskValidation`, and `SuccessorIds` (deterministic UUIDv5 next-occurrence IDs), with no UI or database dependencies.
   Tasks are immutable, changing one means making a copy with `withTitle(...)` etc.
 - `persistence` - `TaskRepository` is the interface the rest of the app uses.
-  `DatabaseManager` opens the SQLite connection, creates the table and upgrades older
-  database files that are missing newer columns,
-  `SQLiteTaskRepository` implements the interface and does the actual SQL. If a stored
-  date is malformed the task still loads (without the date) instead of crashing.
+  `DatabaseManager` opens the SQLite connection and runs `SQLiteSchemaMigration`.
+  `SyncingTaskRepository` scopes tasks to a signed-in account and queues operations in `SQLiteOutbox`, while `AccountWorkspaceService` manages account workspaces and one-time linking of older unowned rows.
 - `service` - `TaskService` has the validation rules (empty title, max length, due-date range etc.)
   and the mark done / undone logic, repeating tasks and undo. The UI only ever talks to
   this layer, and this layer only knows about `TaskRepository`, not SQLite.
   `QuickAddParser` turns a line of text into a task.
 - `io` - `CsvTasks` reads and writes CSV, `IcsExporter` writes the calendar file. Both only
   deal with text, so they're tested without touching the disk.
-- `ui` - `TaskBrowser` is the main window, `TaskEditor` is the add/edit dialog, `Theme`
-  switches between light and dark. All the styling is in `daymark.css`, where each theme
-  is just a set of color variables.
+- `ui` - `DaymarkShell` switches between `HomePage` (signed-out view) and `TaskBrowser` (signed-in task list), `LegacyLinkDialog` handles one-time linking of older unowned tasks, `AccountController` runs GitHub device sign-in, `TaskEditor` is the add/edit dialog, and `Theme` switches between light and dark. All the styling is in `daymark.css`, where each theme is just a set of color variables.
 - `app` - `DaymarkApplication` just wires everything together and starts JavaFX
 
 ## Things I want to add

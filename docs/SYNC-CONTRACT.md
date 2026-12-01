@@ -51,11 +51,9 @@ Both clients accept a `due_date` from `0001-01-01` through `9999-12-31`, inclusi
 Desktop rules that follow from it:
 
 - **New writes.** Creating, editing, quick add and CSV import refuse out-of-range dates with the shared message. CSV import skips invalid rows and imports the rest. The status line shows the count, and **Import Details** lists each skipped data row with its reason.
-- **Recurring completion.** The desktop service checks the successor date before writing anything. If the next occurrence would fall after `9999-12-31`, the service refuses the completion and the task stays undone. On successful validation, the desktop updates the parent and inserts the successor in separate repository calls.
+- **Recurring completion.** The desktop service checks the successor date before writing anything. If the next occurrence would fall after `9999-12-31`, the service refuses the completion and the task stays undone. On successful validation in an account workspace, the desktop queues the parent update and inserts at most one local next occurrence in the same transaction with the deterministic UUIDv5 ID (`SuccessorIds.forParent(parent.syncId())`) and UTC date/creation time without queuing a `POST`.
 - **Legacy rows.** The desktop reads and lists dates from earlier versions as stored and marks out-of-range dates with ⚠ and a tooltip. CSV export preserves those dates. Calendar export omits unfinished tasks with those dates and reports how many it omitted. The user must change or clear an out-of-range date before saving other edits, changing completion status, or importing the row from CSV. Undoing a delete re-creates the row exactly as stored.
-- **Linking and first upload.** After explicit account linking, legacy rows with an out-of-range date are excluded from the first upload and never enter the outbox, so no queued operation can be one the server permanently rejects with 422. They are flagged for the user and upload normally once their date is corrected or cleared. Nothing is uploaded, corrected or removed automatically.
-
-The upload preview and the sync flag belong to the Phase 2 client work; the desktop already shows the row marker.
+- **Linking older data.** Every task belongs to a signed-in Daymark account; there are no device-only tasks. After sign-in, if unowned rows from an earlier version exist on the computer, a one-time confirmation dialog lists any broken rows (out-of-range or malformed due date, invalid title, or missing/malformed `created_at`) and keeps confirmation disabled until each broken row is fixed or deleted. Nothing is uploaded, corrected, or removed automatically.
 
 ## Examples
 
@@ -87,43 +85,61 @@ with an empty placeholder view, and assigns a persistent task UUID to each
 existing row while preserving its integer ID and stored task fields. Downgrading
 to an older desktop build is unsupported: older builds fail closed at startup on
 the placeholder view rather than reading hidden linked rows or bypassing the
-outbox. The device-only workspace remains available without signing in. A linked
-workspace is identified by the validated API origin and Daymark account UUID.
-Closing the app, signing out, or reaching token expiry returns the desktop to
-the device-only workspace until sign-in. The linked rows and pending operations
-stay in SQLite.
+outbox.
+
+Every task belongs to a signed-in Daymark account; there are no device-only
+tasks. When signed out, the window shows a home page with the app name, a
+one-line description, and a "Sign in with GitHub" button, with no tasks shown or
+created. An account workspace is identified by the normalized API origin and
+Daymark account UUID, and shows only that account's tasks; other accounts' rows
+and outbox entries stay stored and hidden. Sign-in lasts until explicit Sign
+out: access-token expiry keeps the account workspace open and marks the session
+as needing sign-in for future network use rather than hiding tasks. Restarting
+the desktop app still begins at the home page (persistent sign-in across restarts
+is planned).
 
 Desktop write transactions keep JDBC autocommit enabled and own transaction
 boundaries explicitly with SQL `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK`. If
 beginning a transaction fails (for example, on a busy lock), nothing is left
 open and the database manager stays usable for subsequent writes.
 
-The upload preview shows the destination, the selected local tasks, rows that
-need correction, and any repeating parent/next-occurrence pairs, with an option
-to exclude completed rows in bulk. Confirming moves the selection into the
-account workspace and queues eligible creates together. When a selection
-contains both a repeating parent and its live device-only next occurrence, the
-user must choose either to stop repeating the completed parent (linking it with
-recurrence `NONE` in both the row and its queued create) or to keep the
-completed parent on the device. An invalid legacy row stays visible in the
-linked workspace and enters the queue when its issue is corrected or cleared.
-Independently migrated copies can have different UUIDs, so review the selection
-before linking a second copy.
+Right after sign-in, if unowned rows from an earlier version exist
+(`sync_account_id IS NULL` and `hidden = 0`), Daymark shows a one-time
+confirmation dialog naming the GitHub login, server origin, and task count
+("Add N tasks from this computer to `<login>` at `<origin>`?"). Broken legacy
+rows (a due date outside `0001-01-01` through `9999-12-31`, a malformed due
+date, an invalid title, or a missing/malformed `created_at`) are listed with
+per-row **Edit**, **Delete**, and (for missing/malformed `created_at`) **Use now
+as creation date** actions, and **Confirm** stays disabled until every broken
+row is fixed or deleted. Cancelling leaves all unowned rows unowned, queues
+nothing, opens the account's task list, and offers the dialog again on the next
+sign-in. Confirming rechecks the unowned set inside the write transaction and
+links all of them together in ascending ID order with one queued `POST` each.
+If legacy recurring pairs (`sync_local_successors` rows whose parent and
+successor are both unowned) are present, the dialog notes that completed
+parents stop repeating (`NONE` in both the row and its `POST` body) so the
+server never creates a second next occurrence. Independently migrated copies can
+have different UUIDs, so review before confirming.
 
-For a linked workspace, each local write and its API request envelope commit
-together. The outbox stores a separate operation UUID, the API method and path,
-the original UTF-8 body, and the SQLite sequence for replay in order. Deleting a
-task hides it locally, and Undo copies the hidden row's stored columns verbatim
-(including raw `created_at` and `due_date`) with a new local ID and a fresh
-UUID, preserving any upload block and queuing a create only when unblocked.
+For an account workspace, each local write and its API request envelope commit
+together. The outbox stores a separate operation UUID, the API method (`POST`,
+`PUT`, or `DELETE`) and path, the original UTF-8 body, and the SQLite sequence
+for replay in order, with an `AFTER INSERT` trigger creating the matching pending
+delivery row in `sync_outbox_delivery`. Deleting a task hides it locally, and
+Undo copies the hidden row's stored columns verbatim (including raw
+`created_at` and `due_date`) with a new local ID and a fresh UUID, queuing a
+create (`POST`).
 
-Linked recurrence is server-owned: completing a linked recurring task validates
-that the next due date is in range (unless the task is upload-blocked) and
-queues only the parent update, leaving successor creation to the server change
-feed when delivery and pull are implemented. In the device-only workspace,
-completing a repeating task creates at most one local successor per parent in
-the same transaction, which changes earlier behavior where marking a task
-undone and done again could create another successor.
+Completing a repeating task in an account workspace validates that the next due
+date (computed in UTC) is in range, queues the parent `PUT`, and inserts at most
+one local next occurrence in the same transaction with UUID
+`SuccessorIds.forParent(parent.syncId())`, due date from
+`Recurrence.nextDueDate` in UTC, UTC `created_at`, and no queued `POST` (the
+server creates it in the same event as the parent `PUT`). If a row with that
+UUID already exists in the account (including hidden rows), nothing is inserted
+so undone/done toggles produce at most one successor. Later edits or deletes of
+that local next occurrence queue normal `PUT` or `DELETE`, and undoing a delete
+of that next occurrence creates a fresh UUID and queues a `POST`.
 
 This slice persists requests locally. Network delivery, receipt application,
 and pull processing are follow-up work.
