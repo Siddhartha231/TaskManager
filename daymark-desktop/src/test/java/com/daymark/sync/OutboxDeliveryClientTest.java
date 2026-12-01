@@ -91,6 +91,29 @@ class OutboxDeliveryClientTest {
             assertInstanceOf(OutboxDeliveryClient.TransportFailure.class, client.send(origin, "s", request("POST")).get());
         }
     }
+    @Test void invalidSuccessReceiptsAreRetryableTransportFailures() throws Exception {
+        var payload = new AtomicReference<String>();
+        String origin = serve(exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            respond(exchange, exchange.getRequestMethod().equals("POST") ? 201 : 200, payload.get());
+        });
+        try (var client = new OutboxDeliveryClient()) {
+            for (String method : java.util.List.of("POST", "PUT", "DELETE")) {
+                String receipt = method.equals("DELETE")
+                        ? """
+                        {"id":"%s","updated_at":"2026-01-01T00:00:00Z","deleted_at":"2026-01-01T00:00:00Z","version":"1"}
+                        """.formatted(task)
+                        : live(task);
+                for (String body : java.util.List.of("{broken", receipt.replace(",\"version\":\"1\"", ""),
+                        receipt.replace(task.toString(), UUID.randomUUID().toString()))) {
+                    payload.set(body);
+                    assertInstanceOf(OutboxDeliveryClient.TransportFailure.class,
+                            client.send(origin, "test-access", request(method)).get(3, TimeUnit.SECONDS));
+                }
+            }
+        }
+    }
+
     @Test void acceptsAReceiptEchoingALargeValidDescription() throws Exception {
         String description = "é".repeat(40_000);
         String origin = serve(exchange -> {
