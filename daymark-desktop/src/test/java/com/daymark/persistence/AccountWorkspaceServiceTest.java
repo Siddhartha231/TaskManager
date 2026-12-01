@@ -16,7 +16,9 @@ import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -31,75 +33,186 @@ class AccountWorkspaceServiceTest {
     Path directory;
 
     @Test
-    void previewReportsParentAndLiveNextOccurrencePair() {
-        Path file = directory.resolve("preview-pair.db");
+    void oneTimeLinkingApprovesAllRowsInIdOrderWithOriginalCreatedAt() throws Exception {
+        Path file = directory.resolve("link-all.db");
         try (DatabaseManager db = new DatabaseManager(file.toString())) {
-            var device = new TaskService(new SQLiteTaskRepository(db), FIXED_CLOCK);
-            Task parent = device.createTask("Pay rent", null, LocalDate.of(2026, 11, 30),
-                    Priority.HIGH, Recurrence.MONTHLY);
-            device.markDone(parent.id());
+            var unownedRepo = new SQLiteTaskRepository(db);
+            LocalDateTime createdFirst = LocalDateTime.of(2022, 1, 2, 3, 4, 5);
+            LocalDateTime createdSecond = LocalDateTime.of(2023, 6, 7, 8, 9, 10);
+            LocalDateTime createdThird = LocalDateTime.of(2024, 11, 12, 13, 14, 15);
+            Task first = unownedRepo.insert(new Task(0, "First", null, LocalDate.of(2026, 12, 1),
+                    Priority.LOW, false, createdFirst, Recurrence.NONE));
+            Task second = unownedRepo.insert(new Task(0, "Second", "notes", null,
+                    Priority.MEDIUM, true, createdSecond, Recurrence.NONE));
+            Task third = unownedRepo.insert(new Task(0, "Third", null, LocalDate.of(2026, 12, 5),
+                    Priority.HIGH, false, createdThird, Recurrence.WEEKLY));
 
-            List<Task> all = device.getAllTasks();
-            assertEquals(2, all.size());
-            Task next = all.get(1);
+            var accounts = new AccountWorkspaceService(db, FIXED_CLOCK);
+            long accountId = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "alice");
+            List<AccountWorkspaceService.Candidate> candidates = accounts.preview(accountId);
+            assertEquals(3, candidates.size());
+            assertTrue(candidates.stream().noneMatch(AccountWorkspaceService.Candidate::isBroken));
 
-            var accounts = new AccountWorkspaceService(db);
-            long account = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "owner");
-            List<AccountWorkspaceService.Candidate> candidates = accounts.preview(account);
+            accounts.link(accountId, candidates);
 
-            assertEquals(2, candidates.size());
-            assertEquals(next.id(), candidates.get(0).nextOccurrenceId());
-            assertNull(candidates.get(0).parentId());
-            assertEquals(parent.id(), candidates.get(1).parentId());
-            assertNull(candidates.get(1).nextOccurrenceId());
+            assertTrue(unownedRepo.findAll().isEmpty());
+            assertTrue(accounts.preview(accountId).isEmpty());
 
-            List<AccountWorkspaceService.RecurringPair> pairs = AccountWorkspaceService.findRecurringPairs(candidates);
-            assertEquals(1, pairs.size());
-            assertEquals(parent.id(), pairs.getFirst().parent().id());
-            assertEquals(next.id(), pairs.getFirst().nextOccurrence().id());
+            var linkedRepo = new SyncingTaskRepository(db, accountId);
+            assertEquals(3, linkedRepo.findAll().size());
+            assertNull(linkedRepo.uploadBlockReason(first.id()));
+            assertNull(linkedRepo.uploadBlockReason(second.id()));
+            assertNull(linkedRepo.uploadBlockReason(third.id()));
+
+            List<UUID> queuedTaskUuids = outboxTaskUuids(db.getConnection());
+            assertEquals(List.of(first.syncId(), second.syncId(), third.syncId()), queuedTaskUuids);
+            assertEquals(3, deliveryCount(db.getConnection()));
+
+            assertTrue(outboxBody(db.getConnection(), first.syncId()).contains("\"created_at\":\"" + createdFirst + "\""));
+            assertTrue(outboxBody(db.getConnection(), second.syncId()).contains("\"created_at\":\"" + createdSecond + "\""));
+            assertTrue(outboxBody(db.getConnection(), third.syncId()).contains("\"created_at\":\"" + createdThird + "\""));
         }
     }
 
     @Test
-    void reviewerScenarioLinkingOnlyParentAllowsUndoneAndDoneInLinkedWorkspace() throws Exception {
-        Path file = directory.resolve("reviewer-scenario.db");
+    void cancellationLeavesRowsUnownedWithEmptyOutboxAndOffersAgainNextSignIn() throws Exception {
+        Path file = directory.resolve("cancel-link.db");
+        UUID accountUuid = UUID.randomUUID();
         try (DatabaseManager db = new DatabaseManager(file.toString())) {
-            var deviceRepo = new SQLiteTaskRepository(db);
-            var deviceService = new TaskService(deviceRepo, FIXED_CLOCK);
-            Task parent = deviceService.createTask("Water plants", null, LocalDate.of(2026, 11, 30),
-                    Priority.MEDIUM, Recurrence.DAILY);
-            deviceService.markDone(parent.id());
-            Task successor = deviceService.getAllTasks().get(1);
+            var unownedRepo = new SQLiteTaskRepository(db);
+            Task saved = unownedRepo.insert(new Task("Legacy task", null, null, Priority.MEDIUM));
 
-            var accounts = new AccountWorkspaceService(db);
-            long account = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "owner");
-            AccountWorkspaceService.Candidate parentCandidate = accounts.preview(account).stream()
-                    .filter(candidate -> candidate.id() == parent.id())
-                    .findFirst()
-                    .orElseThrow();
-            accounts.link(account, List.of(parentCandidate));
+            var accounts = new AccountWorkspaceService(db, FIXED_CLOCK);
+            long accountId = accounts.openAccount("https://daymark.example", accountUuid, "alice");
+            List<AccountWorkspaceService.Candidate> firstPreview = accounts.preview(accountId);
+            assertEquals(1, firstPreview.size());
 
-            assertEquals(List.of(successor), deviceRepo.findAll());
-            assertEquals(1, outboxCount(db.getConnection()));
+            // User clicks Cancel instead of link().
+            assertEquals(List.of(saved), unownedRepo.findAll());
+            assertTrue(new SyncingTaskRepository(db, accountId).findAll().isEmpty());
+            assertEquals(0, outboxCount(db.getConnection()));
 
-            var linkedService = new TaskService(new SyncingTaskRepository(db, account), FIXED_CLOCK);
-            linkedService.markUndone(parent.id());
-            clearOutbox(db.getConnection());
-
-            assertDoesNotThrow(() -> linkedService.markDone(parent.id()));
-
-            assertEquals(1, outboxCount(db.getConnection()));
-            assertEquals("PUT", singleOutboxMethod(db.getConnection(), parent.syncId()));
-            assertEquals(1, successorRowCount(db.getConnection(), parent.syncId()));
-            assertEquals(1, linkedService.getAllTasks().size());
-            assertTrue(linkedService.getAllTasks().getFirst().done());
-            assertEquals(1, deviceRepo.findAll().size());
+            // Next sign-in still offers the unowned task.
+            long reopenedAccountId = accounts.openAccount("https://daymark.example", accountUuid, "alice");
+            assertEquals(accountId, reopenedAccountId);
+            List<AccountWorkspaceService.Candidate> nextPreview = accounts.preview(reopenedAccountId);
+            assertEquals(1, nextPreview.size());
+            assertEquals(saved.syncId(), nextPreview.getFirst().taskUuid());
         }
     }
 
     @Test
-    void linkingBothWithStopRepeatingClearsParentRecurrenceInRowAndOutboxPost() throws Exception {
-        Path file = directory.resolve("stop-repeating.db");
+    void repeatedLinkingIsRefusedAndNeverProducesDuplicatePosts() throws Exception {
+        Path file = directory.resolve("repeat-link.db");
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            var unownedRepo = new SQLiteTaskRepository(db);
+            unownedRepo.insert(new Task("Single task", null, null, Priority.MEDIUM));
+
+            var accounts = new AccountWorkspaceService(db, FIXED_CLOCK);
+            long accountId = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "alice");
+            List<AccountWorkspaceService.Candidate> snapshot = accounts.preview(accountId);
+            accounts.link(accountId, snapshot);
+            assertEquals(1, outboxCount(db.getConnection()));
+
+            IllegalStateException repeat = assertThrows(IllegalStateException.class,
+                    () -> accounts.link(accountId, snapshot));
+            assertTrue(repeat.getMessage().toLowerCase().contains("refresh and try again"), repeat.getMessage());
+            assertEquals(1, outboxCount(db.getConnection()));
+        }
+    }
+
+    @Test
+    void brokenLegacyRowsBlockLinkingUntilFixedDeletedOrCreationDateSet() throws Exception {
+        Path file = directory.resolve("broken-rows.db");
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
+            var unownedRepo = new SQLiteTaskRepository(db);
+            Task outOfRange = unownedRepo.insert(new Task("Out of range", null, LocalDate.of(0, 2, 29), Priority.LOW));
+            UUID malformedDateUuid = UUID.randomUUID();
+            UUID badTitleUuid = UUID.randomUUID();
+            UUID nullCreatedUuid = UUID.randomUUID();
+            UUID malformedCreatedUuid = UUID.randomUUID();
+            try (PreparedStatement ps = db.getConnection().prepareStatement(
+                    "INSERT INTO task_rows (title, due_date, priority, done, created_at, recurrence, sync_id) "
+                            + "VALUES (?, ?, 'MEDIUM', 0, ?, 'NONE', ?)")) {
+                ps.setString(1, "Bad due date");
+                ps.setString(2, "not-a-date");
+                ps.setString(3, "2024-01-01T10:00:00");
+                ps.setString(4, malformedDateUuid.toString());
+                ps.executeUpdate();
+
+                ps.setString(1, "   ");
+                ps.setString(2, null);
+                ps.setString(3, "2024-01-01T10:00:00");
+                ps.setString(4, badTitleUuid.toString());
+                ps.executeUpdate();
+
+                ps.setString(1, "Missing created");
+                ps.setString(2, null);
+                ps.setString(3, null);
+                ps.setString(4, nullCreatedUuid.toString());
+                ps.executeUpdate();
+
+                ps.setString(1, "Malformed created");
+                ps.setString(2, null);
+                ps.setString(3, "yesterday");
+                ps.setString(4, malformedCreatedUuid.toString());
+                ps.executeUpdate();
+            }
+
+            var accounts = new AccountWorkspaceService(db, FIXED_CLOCK);
+            long accountId = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "alice");
+            List<AccountWorkspaceService.Candidate> brokenPreview = accounts.preview(accountId);
+            assertEquals(5, brokenPreview.size());
+            assertTrue(brokenPreview.stream().allMatch(AccountWorkspaceService.Candidate::isBroken));
+            assertFalse(brokenPreview.get(0).invalidCreatedAt());
+            assertFalse(brokenPreview.get(1).invalidCreatedAt());
+            assertFalse(brokenPreview.get(2).invalidCreatedAt());
+            assertTrue(brokenPreview.get(3).invalidCreatedAt());
+            assertTrue(brokenPreview.get(4).invalidCreatedAt());
+
+            // Linking refuses while any broken row remains and queues nothing.
+            assertThrows(IllegalStateException.class, () -> accounts.link(accountId, brokenPreview));
+            assertEquals(0, outboxCount(db.getConnection()));
+            assertEquals(5, unownedRepo.findAll().size());
+
+            // Repair row 1 (out-of-range due date) and row 2 (malformed due date) via unowned repo.
+            unownedRepo.update(brokenPreview.get(0).snapshot().withDueDate(LocalDate.of(2026, 12, 10)));
+            unownedRepo.update(brokenPreview.get(1).snapshot().withDueDate(null));
+            // Delete row 3 (blank title) and row 5 (malformed created_at) via unowned repo.
+            unownedRepo.delete(brokenPreview.get(2).id());
+            unownedRepo.delete(brokenPreview.get(4).id());
+            // Use now as creation date on row 4 (missing created_at).
+            accounts.setCreatedAtToNow(brokenPreview.get(3).id());
+
+            // Repairs must not queue anything.
+            assertEquals(0, outboxCount(db.getConnection()));
+
+            // Using the stale preview is refused.
+            IllegalStateException stale = assertThrows(IllegalStateException.class,
+                    () -> accounts.link(accountId, brokenPreview));
+            assertTrue(stale.getMessage().toLowerCase().contains("refresh and try again"), stale.getMessage());
+
+            // Re-reading shows 3 healthy rows; linking succeeds and keeps upload_block_reason NULL.
+            List<AccountWorkspaceService.Candidate> repaired = accounts.preview(accountId);
+            assertEquals(3, repaired.size());
+            assertTrue(repaired.stream().noneMatch(AccountWorkspaceService.Candidate::isBroken));
+
+            accounts.link(accountId, repaired);
+
+            assertTrue(unownedRepo.findAll().isEmpty());
+            var linkedRepo = new SyncingTaskRepository(db, accountId);
+            assertEquals(3, linkedRepo.findAll().size());
+            assertNull(linkedRepo.uploadBlockReason(outOfRange.id()));
+            assertEquals(3, outboxCount(db.getConnection()));
+            String expectedCreatedAt = LocalDateTime.now(FIXED_CLOCK).toString();
+            assertTrue(outboxBody(db.getConnection(), nullCreatedUuid)
+                    .contains("\"created_at\":\"" + expectedCreatedAt + "\""));
+        }
+    }
+
+    @Test
+    void linkingAllLegacyRecurringPairsSetsCompletedParentRecurrenceToNone() throws Exception {
+        Path file = directory.resolve("recurring-pair.db");
         try (DatabaseManager db = new DatabaseManager(file.toString())) {
             var deviceRepo = new SQLiteTaskRepository(db);
             var deviceService = new TaskService(deviceRepo, FIXED_CLOCK);
@@ -108,19 +221,20 @@ class AccountWorkspaceServiceTest {
             deviceService.markDone(parent.id());
             Task next = deviceService.getAllTasks().get(1);
 
-            var accounts = new AccountWorkspaceService(db);
+            var accounts = new AccountWorkspaceService(db, FIXED_CLOCK);
             long account = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "owner");
             List<AccountWorkspaceService.Candidate> preview = accounts.preview(account);
+            assertEquals(2, preview.size());
+            assertEquals(1, AccountWorkspaceService.findRecurringPairs(preview).size());
 
-            assertThrows(IllegalStateException.class, () -> accounts.link(account, preview));
-            assertEquals(0, outboxCount(db.getConnection()));
-
-            accounts.link(account, preview, AccountWorkspaceService.RecurringPairChoice.STOP_REPEATING);
+            accounts.link(account, preview);
 
             assertTrue(deviceRepo.findAll().isEmpty());
             var linkedRepo = new SyncingTaskRepository(db, account);
             assertEquals(Recurrence.NONE, linkedRepo.findById(parent.id()).recurrence());
             assertEquals(Recurrence.WEEKLY, linkedRepo.findById(next.id()).recurrence());
+            assertNull(linkedRepo.uploadBlockReason(parent.id()));
+            assertNull(linkedRepo.uploadBlockReason(next.id()));
 
             String parentPostBody = outboxBody(db.getConnection(), parent.syncId());
             assertTrue(parentPostBody.contains("\"recurrence\":\"NONE\""), parentPostBody);
@@ -130,38 +244,46 @@ class AccountWorkspaceServiceTest {
     }
 
     @Test
-    void linkingWithKeepParentLocalLeavesParentOnDeviceAndLinksNextOccurrence() throws Exception {
-        Path file = directory.resolve("keep-parent-local.db");
+    void transactionRollbackMidwayThroughLinkingLeavesNoRowsLinkedAndManagerUsable() throws Exception {
+        Path file = directory.resolve("rollback-link.db");
         try (DatabaseManager db = new DatabaseManager(file.toString())) {
-            var deviceRepo = new SQLiteTaskRepository(db);
-            var deviceService = new TaskService(deviceRepo, FIXED_CLOCK);
-            Task parent = deviceService.createTask("Take vitamins", null, LocalDate.of(2026, 11, 30),
-                    Priority.LOW, Recurrence.DAILY);
-            deviceService.markDone(parent.id());
-            Task next = deviceService.getAllTasks().get(1);
+            var unownedRepo = new SQLiteTaskRepository(db);
+            unownedRepo.insert(new Task("First", null, null, Priority.LOW));
+            unownedRepo.insert(new Task("Second", null, null, Priority.HIGH));
 
-            var accounts = new AccountWorkspaceService(db);
-            long account = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "owner");
-            List<AccountWorkspaceService.Candidate> preview = accounts.preview(account);
+            var accounts = new AccountWorkspaceService(db, FIXED_CLOCK);
+            long accountId = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "alice");
+            List<AccountWorkspaceService.Candidate> preview = accounts.preview(accountId);
 
-            accounts.link(account, preview, AccountWorkspaceService.RecurringPairChoice.KEEP_PARENT_LOCAL);
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("""
+                        CREATE TRIGGER abort_second_outbox
+                        BEFORE INSERT ON sync_outbox
+                        WHEN (SELECT count(*) FROM sync_outbox) >= 1
+                        BEGIN
+                            SELECT RAISE(ABORT, 'simulated failure on second outbox insert');
+                        END
+                        """);
+            }
 
-            List<Task> remainingDevice = deviceRepo.findAll();
-            assertEquals(1, remainingDevice.size());
-            assertEquals(parent.id(), remainingDevice.getFirst().id());
-            assertEquals(Recurrence.DAILY, remainingDevice.getFirst().recurrence());
+            assertThrows(IllegalStateException.class, () -> accounts.link(accountId, preview));
 
-            var linkedRepo = new SyncingTaskRepository(db, account);
-            List<Task> linked = linkedRepo.findAll();
-            assertEquals(1, linked.size());
-            assertEquals(next.id(), linked.getFirst().id());
-            assertEquals(1, outboxCount(db.getConnection()));
-            assertEquals("POST", singleOutboxMethod(db.getConnection(), next.syncId()));
+            assertEquals(2, unownedRepo.findAll().size());
+            assertTrue(new SyncingTaskRepository(db, accountId).findAll().isEmpty());
+            assertEquals(0, outboxCount(db.getConnection()));
+            assertEquals(0, deliveryCount(db.getConnection()));
+            assertFalse(db.inWriteTransaction());
 
-            // Subsequent preview no longer pairs the parent because its successor is already linked.
-            List<AccountWorkspaceService.Candidate> afterPreview = accounts.preview(account);
-            assertEquals(1, afterPreview.size());
-            assertNull(afterPreview.getFirst().nextOccurrenceId());
+            try (Statement stmt = db.getConnection().createStatement()) {
+                stmt.execute("DROP TRIGGER abort_second_outbox");
+            }
+
+            // DatabaseManager stays usable and retry succeeds cleanly.
+            accounts.link(accountId, accounts.preview(accountId));
+            assertTrue(unownedRepo.findAll().isEmpty());
+            assertEquals(2, new SyncingTaskRepository(db, accountId).findAll().size());
+            assertEquals(2, outboxCount(db.getConnection()));
+            assertEquals(2, deliveryCount(db.getConnection()));
         }
     }
 
@@ -173,23 +295,23 @@ class AccountWorkspaceServiceTest {
         }
     }
 
-    private static void clearOutbox(Connection connection) throws Exception {
-        try (Statement stmt = connection.createStatement()) {
-            stmt.execute("DELETE FROM sync_outbox");
+    private static int deliveryCount(Connection connection) throws Exception {
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT count(*) FROM sync_outbox_delivery")) {
+            assertTrue(rs.next());
+            return rs.getInt(1);
         }
     }
 
-    private static String singleOutboxMethod(Connection connection, UUID taskUuid) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT method FROM sync_outbox WHERE task_uuid = ?")) {
-            ps.setString(1, taskUuid.toString());
-            try (ResultSet rs = ps.executeQuery()) {
-                assertTrue(rs.next());
-                String method = rs.getString(1);
-                assertFalse(rs.next());
-                return method;
+    private static List<UUID> outboxTaskUuids(Connection connection) throws Exception {
+        List<UUID> uuids = new ArrayList<>();
+        try (Statement stmt = connection.createStatement();
+             ResultSet rs = stmt.executeQuery("SELECT task_uuid FROM sync_outbox ORDER BY sequence")) {
+            while (rs.next()) {
+                uuids.add(UUID.fromString(rs.getString(1)));
             }
         }
+        return uuids;
     }
 
     private static String outboxBody(Connection connection, UUID taskUuid) throws Exception {
@@ -201,17 +323,6 @@ class AccountWorkspaceServiceTest {
                 byte[] bytes = rs.getBytes(1);
                 assertFalse(rs.next());
                 return new String(bytes, StandardCharsets.UTF_8);
-            }
-        }
-    }
-
-    private static int successorRowCount(Connection connection, UUID parentUuid) throws Exception {
-        try (PreparedStatement ps = connection.prepareStatement(
-                "SELECT count(*) FROM sync_local_successors WHERE parent_uuid = ?")) {
-            ps.setString(1, parentUuid.toString());
-            try (ResultSet rs = ps.executeQuery()) {
-                assertTrue(rs.next());
-                return rs.getInt(1);
             }
         }
     }

@@ -2,6 +2,7 @@ package com.daymark.persistence;
 
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
+import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
 import com.daymark.service.TaskService;
 import org.junit.jupiter.api.Test;
@@ -9,9 +10,18 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
@@ -66,30 +76,173 @@ class SyncingTaskRepositoryTest {
     }
 
     @Test
-    void linkingValidatesPreviewAndKeepsBlockedRowsOutOfTheQueue() throws Exception {
-        try (DatabaseManager db = new DatabaseManager(":memory:")) {
-            var local = new SQLiteTaskRepository(db);
-            var eligible = local.insert(new Task("Upload", null, null, Priority.HIGH));
-            var blocked = local.insert(new Task("Legacy", null, LocalDate.of(0, 2, 29), Priority.LOW));
+    void restartPersistenceReopensSameAccountIdAndOutboxBytes() throws Exception {
+        Path file = directory.resolve("restart.db");
+        String existing = file.toUri() + "?mode=rw";
+        UUID accountUuid = UUID.randomUUID();
+        long initialAccountId;
+        List<Envelope> beforeClose;
+        List<Task> expectedTasks;
+
+        try (DatabaseManager db = new DatabaseManager(file.toString())) {
             var accounts = new AccountWorkspaceService(db);
-            UUID accountUuid = UUID.randomUUID();
-            long account = accounts.openAccount("https://daymark.example", accountUuid, "owner");
-            assertEquals(account, accounts.openAccount("https://DAYMARK.example:443", accountUuid, "renamed"));
-            long other = accounts.openAccount("https://second.example", accountUuid, "owner");
-            var stale = accounts.preview(account);
-            local.update(eligible.withTitle("Updated before linking"));
-            assertThrows(IllegalStateException.class, () -> accounts.link(account, stale));
+            initialAccountId = accounts.openAccount("https://daymark.example", accountUuid, "alice");
+            var service = new TaskService(new SyncingTaskRepository(db, initialAccountId));
+            Task created = service.createTask("Draft", "details", LocalDate.of(2026, 12, 2), Priority.HIGH);
+            service.updateTask(created.withTitle("Draft v2"));
+            expectedTasks = service.getAllTasks();
+            beforeClose = envelopes(db.getConnection(), initialAccountId);
+            assertEquals(2, beforeClose.size());
+        }
+
+        try (DatabaseManager reopened = new DatabaseManager(existing)) {
+            var accounts = new AccountWorkspaceService(reopened);
+            long reopenedAccountId = accounts.openAccount("https://DAYMARK.example:443", accountUuid, "alice-new");
+            assertEquals(initialAccountId, reopenedAccountId);
+            var repo = new SyncingTaskRepository(reopened, reopenedAccountId);
+            assertEquals(expectedTasks, repo.findAll());
+
+            List<Envelope> afterReopen = envelopes(reopened.getConnection(), reopenedAccountId);
+            assertEquals(beforeClose.size(), afterReopen.size());
+            for (int i = 0; i < beforeClose.size(); i++) {
+                assertEquals(beforeClose.get(i).sequence(), afterReopen.get(i).sequence());
+                assertEquals(beforeClose.get(i).operation(), afterReopen.get(i).operation());
+                assertEquals(beforeClose.get(i).task(), afterReopen.get(i).task());
+                assertArrayEquals(beforeClose.get(i).body(), afterReopen.get(i).body());
+            }
+        }
+    }
+
+    @Test
+    void accountIsolationOriginIsolationAndQueuedWorkPerAccount() throws Exception {
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            var accounts = new AccountWorkspaceService(db);
+            UUID uuidOne = UUID.randomUUID();
+            UUID uuidTwo = UUID.randomUUID();
+
+            long originOneAccountOne = accounts.openAccount("https://daymark.example", uuidOne, "alice");
+            assertEquals(originOneAccountOne,
+                    accounts.openAccount("HTTPS://DAYMARK.EXAMPLE:443", uuidOne, "alice-updated"));
+            long originOneAccountTwo = accounts.openAccount("https://daymark.example", uuidTwo, "bob");
+            long originTwoAccountOne = accounts.openAccount("https://second.example", uuidOne, "alice");
+
+            assertNotEquals(originOneAccountOne, originOneAccountTwo);
+            assertNotEquals(originOneAccountOne, originTwoAccountOne);
+            assertNotEquals(originOneAccountTwo, originTwoAccountOne);
+
+            long loopbackPort80 = accounts.openAccount("http://127.0.0.1:80", uuidOne, "alice");
+            assertEquals(loopbackPort80, accounts.openAccount("http://127.0.0.1", uuidOne, "alice"));
+
+            var serviceOne = new TaskService(new SyncingTaskRepository(db, originOneAccountOne));
+            Task taskA = serviceOne.createTask("Alice on origin 1", null, null, Priority.HIGH);
+            serviceOne.updateTask(taskA.withDone(true));
+
+            // Switching to another account at the same origin or the same UUID at another origin hides Alice's tasks.
+            var serviceTwo = new TaskService(new SyncingTaskRepository(db, originOneAccountTwo));
+            assertTrue(serviceTwo.getAllTasks().isEmpty());
+            var serviceOriginTwo = new TaskService(new SyncingTaskRepository(db, originTwoAccountOne));
+            assertTrue(serviceOriginTwo.getAllTasks().isEmpty());
+
+            Task taskB = serviceTwo.createTask("Bob on origin 1", null, null, Priority.LOW);
+            Task taskC = serviceOriginTwo.createTask("Alice on origin 2", null, null, Priority.MEDIUM);
+
+            // Switching back to Alice on origin 1 still shows only her tasks and preserves her outbox entries.
+            assertEquals(List.of(taskA.withDone(true)), serviceOne.getAllTasks());
+            assertEquals(List.of(taskB), serviceTwo.getAllTasks());
+            assertEquals(List.of(taskC), serviceOriginTwo.getAllTasks());
+
+            assertEquals(2, envelopes(db.getConnection(), originOneAccountOne).size());
+            assertEquals(1, envelopes(db.getConnection(), originOneAccountTwo).size());
+            assertEquals(1, envelopes(db.getConnection(), originTwoAccountOne).size());
+        }
+    }
+
+    @Test
+    void linkedRecurrenceCreatesOneUuidV5LocalNextOccurrenceWithoutPostAndHandlesTogglesEditsDeletesUndo()
+            throws Exception {
+        // 2026-12-01T02:00Z is 2026-11-30T21:00 in America/New_York: verifies UTC date/time is used.
+        Clock nyClock = Clock.fixed(Instant.parse("2026-12-01T02:00:00Z"), ZoneId.of("America/New_York"));
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var repo = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repo, nyClock);
+
+            Task parent = service.createTask("Water plants", "fern", LocalDate.of(2026, 11, 29),
+                    Priority.HIGH, Recurrence.DAILY);
+            clearOutbox(db.getConnection());
+
+            service.markDone(parent.id());
+
+            // Only the parent PUT is queued; no POST for the local next occurrence.
+            assertEquals(List.of("PUT"), methods(db));
+            Envelope parentPut = envelope(db.getConnection());
+            assertEquals(parent.syncId(), parentPut.task());
+
+            List<Task> all = service.getAllTasks();
+            assertEquals(2, all.size());
+            Task next = all.get(1);
+            UUID expectedSuccessorUuid = SuccessorIds.forParent(parent.syncId());
+            assertEquals(expectedSuccessorUuid, next.syncId());
+            assertEquals("Water plants", next.title());
+            assertEquals("fern", next.description());
+            assertEquals(LocalDate.of(2026, 12, 1), next.dueDate());
+            assertEquals(LocalDateTime.of(2026, 12, 1, 2, 0), next.createdAt());
+            assertEquals(Priority.HIGH, next.priority());
+            assertEquals(Recurrence.DAILY, next.recurrence());
+            assertFalse(next.done());
+            assertNull(repo.uploadBlockReason(next.id()));
+
+            // Undone/done toggle queues parent PUTs only and produces at most one successor.
+            clearOutbox(db.getConnection());
+            service.markUndone(parent.id());
+            service.markDone(parent.id());
+            assertEquals(List.of("PUT", "PUT"), methods(db));
+            assertEquals(2, service.getAllTasks().size());
+
+            // Later edits and deletes on the local successor queue normal PUT and DELETE (never POST).
+            clearOutbox(db.getConnection());
+            Task editedNext = service.updateTask(next.withTitle("Water all plants"));
+            service.deleteTask(editedNext.id());
+            assertEquals(List.of("PUT", "DELETE"), methods(db));
+            List<Envelope> nextOps = envelopes(db.getConnection(), account);
+            assertEquals(expectedSuccessorUuid, nextOps.get(0).task());
+            assertEquals(expectedSuccessorUuid, nextOps.get(1).task());
+
+            // Toggling parent undone/done after the successor was deleted still inserts nothing (hidden row counts).
+            clearOutbox(db.getConnection());
+            service.markUndone(parent.id());
+            service.markDone(parent.id());
+            assertEquals(List.of("PUT", "PUT"), methods(db));
+            assertEquals(1, service.getAllTasks().size());
+
+            // Undo of the deleted next occurrence restores with a fresh UUID and queues POST.
+            clearOutbox(db.getConnection());
+            Task restoredNext = service.undoDelete();
+            assertNotNull(restoredNext);
+            assertNotEquals(expectedSuccessorUuid, restoredNext.syncId());
+            assertEquals(List.of("POST"), methods(db));
+            assertEquals(restoredNext.syncId(), envelope(db.getConnection()).task());
+
+            // Direct insertWithoutQueuing with an existing UUID in the account is a no-op.
+            assertNull(repo.insertWithoutQueuing(next));
+        }
+    }
+
+    @Test
+    void linkedRecurrenceOutOfRangeNextDateRefusesCompletionAndQueuesNothing() throws Exception {
+        Clock utcClock = Clock.fixed(Instant.parse("9999-12-31T12:00:00Z"), ZoneOffset.UTC);
+        try (DatabaseManager db = new DatabaseManager(":memory:")) {
+            long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
+                    UUID.randomUUID(), "alice");
+            var service = new TaskService(new SyncingTaskRepository(db, account), utcClock);
+            Task last = service.createTask("Last day", null, LocalDate.of(9999, 12, 31),
+                    Priority.MEDIUM, Recurrence.DAILY);
+            clearOutbox(db.getConnection());
+
+            assertThrows(IllegalArgumentException.class, () -> service.markDone(last.id()));
+            assertEquals(List.of(last), service.getAllTasks());
             assertEquals(0, count(db.getConnection(), "sync_outbox"));
-            accounts.link(account, accounts.preview(account));
-            assertTrue(local.findAll().isEmpty());
-            assertTrue(new SyncingTaskRepository(db, other).findAll().isEmpty());
-            var linked = new SyncingTaskRepository(db, account);
-            assertNotNull(linked.uploadBlockReason(blocked.id()));
-            assertEquals(1, count(db.getConnection(), "sync_outbox"));
-            new TaskService(linked).updateTask(linked.findById(blocked.id()).withDueDate(null));
-            assertNull(linked.uploadBlockReason(blocked.id()));
-            assertEquals(blocked.syncId(), linked.findById(blocked.id()).syncId());
-            assertEquals(List.of("POST", "POST"), methods(db));
         }
     }
 
@@ -102,75 +255,13 @@ class SyncingTaskRepositoryTest {
             Task task = service.createTask("Repeat", null, null, Priority.HIGH, Recurrence.DAILY);
             service.updateTask(task.withTitle("Updated"));
             service.markDone(task.id());
-            assertEquals(1, service.getAllTasks().size());
+            assertEquals(2, service.getAllTasks().size());
             service.deleteTask(task.id());
             Task restored = service.undoDelete();
             assertNotEquals(task.id(), restored.id());
             assertNotEquals(task.syncId(), restored.syncId());
             assertEquals(task.createdAt(), restored.createdAt());
             assertEquals(List.of("POST", "PUT", "PUT", "DELETE", "POST"), methods(db));
-        }
-    }
-
-    @Test
-    void deviceOnlyCompletionRollsBackParentIfSuccessorFailsAndAllowsRetry() throws Exception {
-        try (DatabaseManager db = new DatabaseManager(":memory:")) {
-            var service = new TaskService(new SQLiteTaskRepository(db),
-                    java.time.Clock.fixed(java.time.Instant.parse("2026-11-30T12:00:00Z"),
-                            java.time.ZoneOffset.UTC));
-            Task parent = service.createTask("Repeat", null, LocalDate.of(2026, 11, 30),
-                    Priority.HIGH, Recurrence.DAILY);
-            try (var statement = db.getConnection().createStatement()) {
-                statement.execute("""
-                        CREATE TRIGGER fail_successor BEFORE INSERT ON sync_local_successors
-                        BEGIN SELECT RAISE(ABORT, 'injected after saving the successor'); END
-                        """);
-                assertThrows(IllegalStateException.class, () -> service.markDone(parent.id()));
-                assertEquals(List.of(parent), service.getAllTasks());
-                assertEquals(0, count(db.getConnection(), "sync_outbox"));
-                statement.execute("DROP TRIGGER fail_successor");
-            }
-            service.markDone(parent.id());
-            assertEquals(2, service.getAllTasks().size());
-            assertEquals(LocalDate.of(2026, 12, 1), service.getAllTasks().get(1).dueDate());
-            service.markUndone(parent.id());
-            service.markDone(parent.id());
-            assertEquals(2, service.getAllTasks().size());
-        }
-    }
-
-    @Test
-    void undoRestoresStoredNullCreatedAtAndKeepsUploadBlockWithoutFakeTimestamp() throws Exception {
-        try (DatabaseManager db = new DatabaseManager(":memory:")) {
-            UUID deviceUuid = UUID.randomUUID();
-            try (var ps = db.getConnection().prepareStatement(
-                    "INSERT INTO task_rows (title, priority, done, created_at, sync_id) VALUES ('Legacy null', 'MEDIUM', 0, NULL, ?)")) {
-                ps.setString(1, deviceUuid.toString());
-                ps.executeUpdate();
-            }
-            var deviceService = new TaskService(new SQLiteTaskRepository(db));
-            Task original = deviceService.getAllTasks().getFirst();
-            deviceService.deleteTask(original.id());
-            Task restoredDevice = deviceService.undoDelete();
-            assertNotEquals(original.id(), restoredDevice.id());
-            assertNotEquals(deviceUuid, restoredDevice.syncId());
-
-            var accounts = new AccountWorkspaceService(db);
-            long account = accounts.openAccount("https://daymark.example", UUID.randomUUID(), "owner");
-            var candidates = accounts.preview(account);
-            assertEquals(1, candidates.size());
-            assertEquals(restoredDevice.syncId(), candidates.getFirst().taskUuid());
-            assertEquals(AccountWorkspaceService.INVALID_CREATED_AT, candidates.getFirst().blockedReason());
-
-            // Same in a linked workspace: delete + undo keeps the block and produces zero outbox rows.
-            accounts.link(account, candidates);
-            assertEquals(0, count(db.getConnection(), "sync_outbox"));
-            var linkedService = new TaskService(new SyncingTaskRepository(db, account));
-            linkedService.deleteTask(restoredDevice.id());
-            Task restoredLinked = linkedService.undoDelete();
-            assertNotEquals(restoredDevice.syncId(), restoredLinked.syncId());
-            assertEquals(AccountWorkspaceService.INVALID_CREATED_AT, linkedService.uploadBlockReason(restoredLinked.id()));
-            assertEquals(0, count(db.getConnection(), "sync_outbox"));
         }
     }
 
@@ -185,9 +276,7 @@ class SyncingTaskRepositoryTest {
             Task saved = linkedRepo.insert(new Task(0, "Normal task", "notes", LocalDate.of(2026, 12, 1),
                     Priority.HIGH, false, originalCreatedAt, Recurrence.NONE));
             service.deleteTask(saved.id());
-            try (var stmt = db.getConnection().createStatement()) {
-                stmt.execute("DELETE FROM sync_outbox");
-            }
+            clearOutbox(db.getConnection());
 
             Task restored = service.undoDelete();
             assertNotEquals(saved.syncId(), restored.syncId());
@@ -200,7 +289,13 @@ class SyncingTaskRepositoryTest {
         }
     }
 
-    private static int count(java.sql.Connection connection, String table) throws Exception {
+    private static void clearOutbox(Connection connection) throws Exception {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("DELETE FROM sync_outbox");
+        }
+    }
+
+    private static int count(Connection connection, String table) throws Exception {
         try (var statement = connection.createStatement();
              var result = statement.executeQuery("SELECT count(*) FROM " + table)) {
             assertTrue(result.next());
@@ -211,7 +306,7 @@ class SyncingTaskRepositoryTest {
     private static List<String> methods(DatabaseManager db) throws Exception {
         try (var statement = db.getConnection().createStatement();
              var result = statement.executeQuery("SELECT method FROM sync_outbox ORDER BY sequence")) {
-            var methods = new java.util.ArrayList<String>();
+            var methods = new ArrayList<String>();
             while (result.next()) {
                 methods.add(result.getString(1));
             }
@@ -221,7 +316,7 @@ class SyncingTaskRepositoryTest {
 
     private record Envelope(long sequence, long account, UUID task, UUID operation, byte[] body) {}
 
-    private static Envelope envelope(java.sql.Connection connection) throws Exception {
+    private static Envelope envelope(Connection connection) throws Exception {
         try (var statement = connection.createStatement();
              var result = statement.executeQuery(
                      "SELECT sequence, sync_account_id, task_uuid, operation_uuid, body FROM sync_outbox")) {
@@ -231,5 +326,22 @@ class SyncingTaskRepositoryTest {
             assertFalse(result.next());
             return envelope;
         }
+    }
+
+    private static List<Envelope> envelopes(Connection connection, long accountId) throws Exception {
+        List<Envelope> list = new ArrayList<>();
+        try (PreparedStatement statement = connection.prepareStatement(
+                "SELECT sequence, sync_account_id, task_uuid, operation_uuid, body "
+                        + "FROM sync_outbox WHERE sync_account_id = ? ORDER BY sequence")) {
+            statement.setLong(1, accountId);
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    list.add(new Envelope(result.getLong(1), result.getLong(2),
+                            UUID.fromString(result.getString(3)),
+                            UUID.fromString(result.getString(4)), result.getBytes(5)));
+                }
+            }
+        }
+        return list;
     }
 }

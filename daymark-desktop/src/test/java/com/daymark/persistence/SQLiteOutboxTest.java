@@ -9,9 +9,12 @@ import org.junit.jupiter.api.Test;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -64,7 +67,65 @@ class SQLiteOutboxTest {
                 assertFalse(row.next());
             }
 
-            assertThrows(java.sql.SQLException.class, () -> SQLiteOutbox.enqueue(database, 12, "POST", task));
+            assertThrows(SQLException.class, () -> SQLiteOutbox.enqueue(database, 12, "POST", task));
+        }
+    }
+
+    @Test
+    void schemaRejectsPatchMethodAndTriggerCreatesDeliveryRowForEveryOutboxInsert() throws Exception {
+        try (DatabaseManager database = new DatabaseManager(":memory:")) {
+            Connection connection = database.getConnection();
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("INSERT INTO sync_accounts (id, api_origin, account_uuid) "
+                        + "VALUES (1, 'https://api.example.test', '00000000-0000-0000-0000-000000000001')");
+
+                assertThrows(SQLException.class, () -> statement.execute(
+                        "INSERT INTO sync_outbox (sync_account_id, operation_uuid, task_uuid, method, "
+                                + "request_path, body, format_version) VALUES "
+                                + "(1, '" + UUID.randomUUID() + "', '" + UUID.randomUUID()
+                                + "', 'PATCH', '/api/v1/tasks/1', X'7B7D', 1)"));
+
+                UUID opUuid = UUID.randomUUID();
+                UUID taskUuid = UUID.randomUUID();
+                statement.execute("INSERT INTO sync_outbox (sync_account_id, operation_uuid, task_uuid, method, "
+                        + "request_path, body, format_version) VALUES "
+                        + "(1, '" + opUuid + "', '" + taskUuid + "', 'POST', '/api/v1/tasks', X'7B7D', 1)");
+
+                try (ResultSet rs = statement.executeQuery(
+                        "SELECT o.sequence, d.sequence, d.state, d.error_code "
+                                + "FROM sync_outbox o LEFT JOIN sync_outbox_delivery d ON d.sequence = o.sequence")) {
+                    assertTrue(rs.next());
+                    assertEquals(rs.getLong(1), rs.getLong(2));
+                    assertEquals("pending", rs.getString(3));
+                    assertNull(rs.getString(4));
+                    assertFalse(rs.next());
+                }
+            }
+        }
+    }
+
+    @Test
+    void syncConfirmedTasksOrdersVersionNumerically() throws Exception {
+        try (DatabaseManager database = new DatabaseManager(":memory:")) {
+            Connection connection = database.getConnection();
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("INSERT INTO sync_accounts (id, api_origin, account_uuid) "
+                        + "VALUES (1, 'https://api.example.test', '00000000-0000-0000-0000-000000000001')");
+                for (int version : List.of(10, 2, 1)) {
+                    statement.execute("INSERT INTO sync_confirmed_tasks "
+                            + "(sync_account_id, task_uuid, version, updated_at, deleted_at, task_json) VALUES "
+                            + "(1, '" + UUID.randomUUID() + "', " + version
+                            + ", '2026-11-30T12:00:00Z', NULL, '{}')");
+                }
+                List<Integer> ordered = new ArrayList<>();
+                try (ResultSet rs = statement.executeQuery(
+                        "SELECT version FROM sync_confirmed_tasks WHERE sync_account_id = 1 ORDER BY version ASC")) {
+                    while (rs.next()) {
+                        ordered.add(rs.getInt(1));
+                    }
+                }
+                assertEquals(List.of(1, 2, 10), ordered);
+            }
         }
     }
 
@@ -88,7 +149,7 @@ class SQLiteOutboxTest {
     private OutboxOperation enqueue(DatabaseManager database, Task task, String method) {
         try {
             return SQLiteOutbox.enqueue(database, 12, method, task);
-        } catch (java.sql.SQLException e) {
+        } catch (SQLException e) {
             throw new IllegalStateException(e);
         }
     }
