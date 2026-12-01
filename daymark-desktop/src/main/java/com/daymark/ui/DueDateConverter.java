@@ -30,6 +30,10 @@ final class DueDateConverter extends StringConverter<LocalDate> {
         this.chronology = chronology;
         String pattern = DateTimeFormatterBuilder.getLocalizedDateTimePattern(
                 FormatStyle.SHORT, null, chronology, locale);
+        if (pattern.isBlank()) {
+            pattern = DateTimeFormatterBuilder.getLocalizedDateTimePattern(
+                    FormatStyle.SHORT, null, chronology, Locale.ROOT);
+        }
         if (chronology == IsoChronology.INSTANCE) {
             pattern = pattern.replace('y', 'u');
         }

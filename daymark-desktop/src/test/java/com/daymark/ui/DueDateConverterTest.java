@@ -50,6 +50,18 @@ class DueDateConverterTest {
     }
 
     @Test
+    void testMissingLocalizedDatePatternStillPreservesTheCalendarDate() {
+        Locale locale = Locale.forLanguageTag("es-DO-u-ca-buddhist");
+        DueDateConverter converter = new DueDateConverter(locale, Chronology.ofLocale(locale));
+        LocalDate date = LocalDate.of(2026, 3, 14);
+
+        String text = converter.toString(date);
+
+        assertTrue(text.contains("2569"), text);
+        assertEquals(date, converter.fromString(text));
+    }
+
+    @Test
     void testJapaneseEraAndIsoFallbackBothRoundTrip() {
         Locale locale = Locale.forLanguageTag("ja-JP-u-ca-japanese");
         DueDateConverter converter = new DueDateConverter(locale, Chronology.ofLocale(locale));
