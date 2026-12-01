@@ -85,8 +85,10 @@ account to exercise offline creation, whole-task edits in both commit orders,
 edit versus delete, recurring completion at a one-event page limit, and a
 replayed acknowledgment after a newer edit has been pulled. It checks the
 visible task rows, confirmed versions, cursors, and committed event and receipt
-counts across both replicas. The edit-versus-delete tests also check whether
-the losing edit stays available for inspection.
+counts across both replicas. The edit-versus-delete tests also check that
+an edit committed before the delete is acknowledged normally while the later
+tombstone hides the task, and that an edit arriving after the delete fails with
+`task_deleted` and stays available for inspection.
 
 Run the PostgreSQL integration tests from the repository root with Java 21 and
 Docker running.

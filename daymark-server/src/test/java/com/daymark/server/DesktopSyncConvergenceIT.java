@@ -158,7 +158,7 @@ class DesktopSyncConvergenceIT {
 
     @ParameterizedTest(name = "Edit commits before the delete: {0}")
     @ValueSource(booleans = {true, false})
-    void tombstoneHidesTheTaskAndTheLosingEditRemainsInspectable(boolean editFirst) throws Exception {
+    void tombstoneHidesTheTaskInBothOrdersAndOnlyAnEditAfterTheDeleteRemainsInspectable(boolean editFirst) throws Exception {
         UUID id = createAndReplicate(Recurrence.NONE).syncId();
         a.tasks.updateTask(a.task(id).withTitle("Offline edit on A"));
         Request edit = a.pending();
@@ -186,10 +186,19 @@ class DesktopSyncConvergenceIT {
         SyncStatus repeatedStatus = a.sync();
         b.sync(CLEAN);
         assertDeleted(deleteVersion, deleteVersion, id);
-        assertAll("the superseded edit remains available after further syncs",
-                () -> assertEquals(FAILED_EDIT, deliveryStatus, "delivery reports the losing edit"),
-                () -> assertEquals(FAILED_EDIT, repeatedStatus, "later pulls preserve the sync issue"),
-                () -> a.assertFailedEnvelope(edit));
+        if (editFirst) {
+            // The edit committed before the delete, so its replayed receipt is a valid acknowledgment.
+            // The later tombstone, not a sync issue, keeps the task hidden.
+            assertAll("the committed edit is acknowledged and the tombstone wins",
+                    () -> assertEquals(CLEAN, deliveryStatus, "replayed edit receipt acknowledges the envelope"),
+                    () -> assertEquals(CLEAN, repeatedStatus, "later pulls stay clean"),
+                    () -> a.assertNoOutboxWork());
+        } else {
+            assertAll("the superseded edit remains available after further syncs",
+                    () -> assertEquals(FAILED_EDIT, deliveryStatus, "delivery reports the losing edit"),
+                    () -> assertEquals(FAILED_EDIT, repeatedStatus, "later pulls preserve the sync issue"),
+                    () -> a.assertFailedEnvelope(edit));
+        }
     }
 
     @Test
@@ -437,6 +446,11 @@ class DesktopSyncConvergenceIT {
             return sqlite.sql("SELECT provisional_of FROM task_rows WHERE sync_account_id = ? AND sync_id = ?")
                     .params(localAccount, id.toString()).query((rs, row) -> Optional.ofNullable(rs.getString(1)))
                     .single().orElse(null);
+        }
+
+        void assertNoOutboxWork() {
+            assertEquals(new Counts(0, 0, 0), outbox.counts(localAccount), "outbox delivery state on " + name);
+            assertEquals(List.of(), outbox.issues(localAccount), "sync issues on " + name);
         }
 
         void assertFailedEnvelope(Request expected) {
