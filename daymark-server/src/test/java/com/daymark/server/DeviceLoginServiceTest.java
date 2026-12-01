@@ -19,8 +19,11 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -32,6 +35,7 @@ class DeviceLoginServiceTest {
     private final AtomicReference<Instant> now = new AtomicReference<>(Instant.parse("2026-11-30T15:00:00Z"));
     private final GitHubDeviceClient github = mock(GitHubDeviceClient.class);
     private final AccountRepository accounts = mock(AccountRepository.class);
+    private final DeviceGrantRepository grants = mock(DeviceGrantRepository.class);
     private final DaymarkTokens tokens = mock(DaymarkTokens.class);
     private final SentryErrorReporter reporter = mock(SentryErrorReporter.class);
     private DeviceLoginService login;
@@ -46,42 +50,44 @@ class DeviceLoginServiceTest {
         when(github.start()).thenReturn(new GitHubDeviceClient.DeviceCode("device", "ABCD-1234", 900, 5));
         when(github.poll("device")).thenReturn(approval);
         when(github.identify(approval)).thenReturn(new GitHubDeviceClient.Identity(101, "alice"));
-        login = new DeviceLoginService(github, accounts, tokens, settings, clock, reporter);
+        when(grants.issue(any(), any(), any())).thenReturn(UUID.randomUUID());
+        login = new DeviceLoginService(github, accounts, grants, tokens, settings, clock, new AuthRateLimiter(), reporter);
     }
 
     @Test
     void refusesToSignWhenPersistenceCrossesTheLoginDeadline() {
-        when(accounts.findOrCreate(101)).thenAnswer(call -> {
+        when(accounts.findOrCreate(101, "alice")).thenAnswer(call -> {
             now.updateAndGet(time -> time.plusSeconds(595));
             return UUID.randomUUID();
         });
         var session = startAndAdvance();
         assertEquals("login_expired", pollFailure(session));
         assertEquals("login_expired", pollFailure(session));
-        verifyNoInteractions(tokens);
+        verifyNoInteractions(tokens, grants);
     }
 
     @Test
     void databaseFailureEndsAConsumedGitHubGrantWithoutReplayingAToken() {
         var failure = new DataAccessResourceFailureException("synthetic failure");
-        when(accounts.findOrCreate(101)).thenThrow(failure);
+        when(accounts.findOrCreate(101, "alice")).thenThrow(failure);
         var session = startAndAdvance();
         assertEquals("restart_required", pollFailure(session));
         assertEquals("login_failed", pollFailure(session));
         verify(reporter).report(failure, SentryErrorReporter.Source.SIGN_IN_STORAGE);
-        verifyNoInteractions(tokens);
+        verifyNoInteractions(tokens, grants);
     }
 
     @Test
     void signingFailureIsReportedOnceAndTheAttemptKeepsItsTerminalResult() {
         UUID account = UUID.randomUUID();
         var failure = new JwtEncodingException("synthetic signing failure");
-        when(accounts.findOrCreate(101)).thenReturn(account);
+        when(accounts.findOrCreate(101, "alice")).thenReturn(account);
         when(tokens.issue(account)).thenThrow(failure);
         var session = startAndAdvance();
         assertEquals("restart_required", pollFailure(session));
         assertEquals("login_failed", pollFailure(session));
         verify(reporter).report(failure, SentryErrorReporter.Source.SIGN_IN_TOKEN);
+        verifyNoInteractions(grants);
     }
 
     @Test
@@ -89,7 +95,7 @@ class DeviceLoginServiceTest {
         UUID account = UUID.randomUUID();
         var resolving = new CountDownLatch(4);
         var release = new CountDownLatch(1);
-        when(accounts.findOrCreate(101)).thenAnswer(call -> {
+        when(accounts.findOrCreate(101, "alice")).thenAnswer(call -> {
             resolving.countDown();
             assertTrue(release.await(10, TimeUnit.SECONDS));
             return account;
@@ -115,14 +121,15 @@ class DeviceLoginServiceTest {
                 assertEquals(HttpStatus.BAD_GATEWAY, failure.status);
                 assertEquals("restart_required", failure.error.code());
                 assertEquals("login_failed", pollFailure(rejected));
-                verify(accounts, times(4)).findOrCreate(101);
-                verifyNoInteractions(tokens);
+                verify(accounts, times(4)).findOrCreate(101, "alice");
+                verifyNoInteractions(tokens, grants);
             } finally {
                 release.countDown();
             }
             for (var future : inFlight) {
                 var signedIn = assertInstanceOf(DeviceLoginService.SignedIn.class, future.get(5, TimeUnit.SECONDS));
                 assertEquals(account, signedIn.account().id());
+                assertNotNull(signedIn.refreshToken());
             }
         }
     }
@@ -193,7 +200,7 @@ class DeviceLoginServiceTest {
         var approval = new GitHubDeviceClient.Approved("synthetic_github_token");
         when(github.poll("device")).thenThrow(new GitHubDeviceClient.TemporaryFailure(12))
                 .thenReturn(approval);
-        when(accounts.findOrCreate(101)).thenReturn(account);
+        when(accounts.findOrCreate(101, "alice")).thenReturn(account);
         when(tokens.issue(account)).thenReturn("synthetic_daymark_token");
 
         var session = startAndAdvance();
@@ -215,9 +222,27 @@ class DeviceLoginServiceTest {
         assertEquals("Bearer", signedIn.tokenType());
         assertEquals(account, signedIn.account().id());
         assertEquals("alice", signedIn.account().githubLogin());
+        assertTrue(AuthTokens.isValidFormat(signedIn.refreshToken()));
         verify(github, times(2)).poll("device");
         verify(tokens).issue(account);
+        verify(grants).issue(eq(account), eq(AuthTokens.sha256(signedIn.refreshToken())), eq(now.get()));
         verifyNoInteractions(reporter);
+    }
+
+    @Test
+    void revokesIssuedGrantIfAttemptExpiresDuringGrantPersistence() {
+        UUID account = UUID.randomUUID();
+        UUID familyId = UUID.randomUUID();
+        when(accounts.findOrCreate(101, "alice")).thenReturn(account);
+        when(tokens.issue(account)).thenReturn("synthetic_daymark_token");
+        when(grants.issue(eq(account), any(), any())).thenAnswer(call -> {
+            now.updateAndGet(time -> time.plusSeconds(595));
+            return familyId;
+        });
+
+        var session = startAndAdvance();
+        assertEquals("login_expired", pollFailure(session));
+        verify(grants).revokeFamily(familyId, now.get());
     }
 
     private DeviceLoginService.Started startAndAdvance() {

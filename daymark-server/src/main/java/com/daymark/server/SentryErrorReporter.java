@@ -109,6 +109,7 @@ final class SentryErrorReporter {
                 || failure instanceof PageTokens.InvalidPageException
                 || failure instanceof ChangeQueryService.InvalidCursorException
                 || failure instanceof DeviceLoginService.Failure
+                || (failure instanceof DeviceGrantService.Failure grantFailure && grantFailure.status.is4xxClientError())
                 || (status != null && status.code().is4xxClientError())
                 || (failure instanceof IOException && DisconnectedClientHelper.isClientDisconnectedException(failure));
     }

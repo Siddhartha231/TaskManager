@@ -41,6 +41,7 @@ class OpenApiDocumentation {
 
     private static final String BEARER = "daymarkBearer";
     private static final String DEVICE = "deviceSession";
+    private static final String DEVICE_GRANT = "deviceGrant";
     private static final String CONFLICT_KEY = "idempotency_key_reused: this account used the key for a different method, target or normalized payload.";
     private static final String DEVICE_REQUEST = " Send an empty body. Available when GitHub device sign-in is enabled. "
             + "Requests with an Origin header are rejected. Use the Daymark desktop client for sign-in.";
@@ -60,7 +61,10 @@ class OpenApiDocumentation {
                             .description("Use the Daymark RS256 access token returned by device sign-in."))
                     .addSecuritySchemes(DEVICE, new SecurityScheme().type(SecurityScheme.Type.APIKEY)
                             .in(SecurityScheme.In.HEADER).name(HttpHeaders.AUTHORIZATION)
-                            .description("Supply the complete header value: DeviceSession <session_secret>.")));
+                            .description("Supply the complete header value: DeviceSession <session_secret>."))
+                    .addSecuritySchemes(DEVICE_GRANT, new SecurityScheme().type(SecurityScheme.Type.APIKEY)
+                            .in(SecurityScheme.In.HEADER).name(HttpHeaders.AUTHORIZATION)
+                            .description("Supply the complete header value: DeviceGrant <refresh_token>.")));
             // Replace inferred byte arrays and generic trees with the approved wire schemas. Describe
             // the device routes even on a development server where sign-in is disabled.
             api.setPaths(new Paths()
@@ -69,7 +73,9 @@ class OpenApiDocumentation {
                     .addPathItem(ChangeController.CHANGES_PATH, new PathItem().get(listChanges()))
                     .addPathItem(DeviceLoginController.SESSIONS, new PathItem().post(startDeviceLogin()))
                     .addPathItem(DeviceLoginController.POLL, new PathItem().post(pollDeviceLogin()))
-                    .addPathItem(DeviceLoginController.SESSION, new PathItem().delete(cancelDeviceLogin())));
+                    .addPathItem(DeviceLoginController.SESSION, new PathItem().delete(cancelDeviceLogin()))
+                    .addPathItem(DeviceGrantController.TOKEN, new PathItem().post(refreshDeviceGrant()))
+                    .addPathItem(DeviceGrantController.SIGN_OUT, new PathItem().post(signOutDeviceGrant())));
         };
     }
 
@@ -172,6 +178,39 @@ class OpenApiDocumentation {
                 .responses(deviceProofResponses("browser_origin_denied: use the desktop client.",
                         "login_expired, login_denied, login_consumed or login_failed")
                         .addApiResponse("204", noStore(new ApiResponse().description("Cancelled. No response body."))));
+    }
+
+    private static Operation refreshDeviceGrant() {
+        return deviceOperation("refreshDeviceGrant", "Renew access token with a rotating device grant", """
+                Rotates the presented device grant and issues a fresh Daymark access token and successor grant.
+                A lost-response retry within 60 seconds while the successor is still unused mints a fresh
+                successor once and revokes the unused one. Other reuse revokes the grant family.
+                """ + DEVICE_REQUEST)
+                .addSecurityItem(new SecurityRequirement().addList(DEVICE_GRANT))
+                .responses(grantResponses("browser_origin_denied or account_not_allowed.")
+                        .addApiResponse("200", noStore(json("DeviceSignedIn", "Access token renewed and grant rotated.")))
+                        .addApiResponse("503", noStore(retryable("Grant storage temporarily unavailable (storage_unavailable). Back off and retry.")))
+                        .addApiResponse("500", noStore(json("Error", "token_error or storage_error."))));
+    }
+
+    private static Operation signOutDeviceGrant() {
+        return deviceOperation("signOutDeviceGrant", "Revoke a device grant family", """
+                Revokes the grant family associated with the presented device grant. Idempotent for already-revoked
+                and unknown grants.
+                """ + DEVICE_REQUEST)
+                .addSecurityItem(new SecurityRequirement().addList(DEVICE_GRANT))
+                .responses(grantResponses("browser_origin_denied: use the desktop client.")
+                        .addApiResponse("204", noStore(new ApiResponse().description("Signed out. No response body.")))
+                        .addApiResponse("503", noStore(retryable("Grant storage temporarily unavailable (storage_unavailable). Back off and retry.")))
+                        .addApiResponse("500", noStore(json("Error", "storage_error."))));
+    }
+
+    private static ApiResponses grantResponses(String forbidden) {
+        return new ApiResponses()
+                .addApiResponse("400", noStore(json("Error", "unexpected_body or invalid_client_address.")))
+                .addApiResponse("401", noStore(challenge("DeviceGrant", "invalid_grant: missing, malformed, revoked, reused or unknown device grant.")))
+                .addApiResponse("403", noStore(json("Error", forbidden)))
+                .addApiResponse("429", deviceRetryable("rate_limited: wait at least the time in Retry-After."));
     }
 
     private static Operation taskOperation(String operationId, String tag, String summary, String description) {

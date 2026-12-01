@@ -38,9 +38,22 @@ class DeviceLoginConfiguration {
     }
 
     @Bean
-    DeviceLoginService deviceLoginService(GitHubDeviceClient github, AccountRepository accounts, DaymarkTokens tokens,
-                                          AuthSettings settings, Clock clock, SentryErrorReporter reporter) {
-        return new DeviceLoginService(github, accounts, tokens, settings, clock, reporter);
+    AuthRateLimiter authRateLimiter() {
+        return new AuthRateLimiter();
+    }
+
+    @Bean
+    DeviceLoginService deviceLoginService(GitHubDeviceClient github, AccountRepository accounts,
+                                          DeviceGrantRepository grants, DaymarkTokens tokens,
+                                          AuthSettings settings, Clock clock, AuthRateLimiter rateLimiter,
+                                          SentryErrorReporter reporter) {
+        return new DeviceLoginService(github, accounts, grants, tokens, settings, clock, rateLimiter, reporter);
+    }
+
+    @Bean
+    DeviceGrantService deviceGrantService(DeviceGrantRepository grants, DaymarkTokens tokens, AuthSettings settings,
+                                          Clock clock, AuthRateLimiter rateLimiter, SentryErrorReporter reporter) {
+        return new DeviceGrantService(grants, tokens, settings, clock, rateLimiter, reporter);
     }
 
     @Bean
@@ -50,10 +63,12 @@ class DeviceLoginConfiguration {
         var deviceRoutes = new OrRequestMatcher(
                 paths.matcher(HttpMethod.POST, DeviceLoginController.SESSIONS),
                 paths.matcher(HttpMethod.POST, DeviceLoginController.POLL),
-                paths.matcher(HttpMethod.DELETE, DeviceLoginController.SESSION));
+                paths.matcher(HttpMethod.DELETE, DeviceLoginController.SESSION),
+                paths.matcher(HttpMethod.POST, DeviceGrantController.TOKEN),
+                paths.matcher(HttpMethod.POST, DeviceGrantController.SIGN_OUT));
         return http.securityMatcher(deviceRoutes)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                // These routes have no cookie authentication and poll/cancel require explicit possession proof.
+                // These routes have no cookie authentication and require explicit possession proof or handle empty/idempotent grant headers directly.
                 .csrf(csrf -> csrf.ignoringRequestMatchers(deviceRoutes))
                 .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
                 .build();
