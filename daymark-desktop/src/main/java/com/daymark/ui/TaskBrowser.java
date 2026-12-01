@@ -48,6 +48,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
@@ -61,11 +62,15 @@ public class TaskBrowser extends BorderPane {
     // marks a row whose stored due date is outside the shared range (see the cell factory below)
     private static final String UNSUPPORTED_DATE_MARKER = " \u26a0";
 
+    // marks a locally generated next occurrence awaiting server confirmation
+    private static final String PROVISIONAL_MARKER = " \u23f3";
+
     private final TaskService service;
     private final AccountController accountController;
 
     private final TableView<Task> table = new TableView<>();
     private final ObservableList<Task> allTasks = FXCollections.observableArrayList();
+    private Set<Integer> provisionalIds = Set.of();
 
     private final ComboBox<String> viewBox = new ComboBox<>();
     private final ComboBox<String> priorityBox = new ComboBox<>();
@@ -222,6 +227,21 @@ public class TaskBrowser extends BorderPane {
     private TableView<Task> buildTable() {
         TableColumn<Task, String> titleCol = new TableColumn<>("Title");
         titleCol.setCellValueFactory(data -> new SimpleStringProperty(data.getValue().title()));
+        titleCol.setCellFactory(column -> new TableCell<>() {
+            @Override
+            protected void updateItem(String text, boolean empty) {
+                super.updateItem(text, empty);
+                TableRow<?> row = getTableRow();
+                Object item = row == null ? null : row.getItem();
+                if (empty || text == null || !(item instanceof Task task) || !provisionalIds.contains(task.id())) {
+                    setText(text);
+                    setTooltip(null);
+                    return;
+                }
+                setText(text + PROVISIONAL_MARKER);
+                setTooltip(new Tooltip("Next occurrence; the server will confirm its date"));
+            }
+        });
         titleCol.setPrefWidth(300);
 
         TableColumn<Task, String> dueCol = new TableColumn<>("Due Date");
@@ -360,8 +380,10 @@ public class TaskBrowser extends BorderPane {
     private void loadTasks() {
         try {
             allTasks.setAll(service.getAllTasks());
+            provisionalIds = service.provisionalTaskIds();
         } catch (IllegalStateException ex) {
             allTasks.clear();
+            provisionalIds = Set.of();
             showError("The task database is unavailable. " + ex.getMessage());
         }
         refreshTable();

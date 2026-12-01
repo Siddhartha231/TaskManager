@@ -5,7 +5,6 @@ import com.daymark.domain.Recurrence;
 import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
 import com.daymark.domain.TaskValidation;
-import com.daymark.persistence.SyncingTaskRepository;
 import com.daymark.persistence.TaskRepository;
 
 import java.time.Clock;
@@ -14,6 +13,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 
 import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
@@ -49,6 +49,14 @@ public class TaskService {
 
     public String uploadBlockReason(int id) {
         return repository.uploadBlockReason(id);
+    }
+
+    public boolean isProvisional(int id) {
+        return repository.isProvisional(id);
+    }
+
+    public Set<Integer> provisionalTaskIds() {
+        return repository.provisionalTaskIds();
     }
 
     public TaskService(TaskRepository repository) {
@@ -174,8 +182,8 @@ public class TaskService {
             boolean createsOnServer = transaction.uploadBlockReason(completed.id()) != null;
             Task next = createsOnServer ? null : nextOccurrence(completed);
             transaction.update(completed);
-            if (next != null && transaction instanceof SyncingTaskRepository syncing) {
-                syncing.insertWithoutQueuing(next);
+            if (next != null) {
+                transaction.insertProvisionalSuccessor(completed, next);
             }
             return;
         }

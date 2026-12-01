@@ -91,6 +91,7 @@ final class SQLiteSchemaMigration {
                 "done INTEGER DEFAULT 0, created_at TEXT, recurrence TEXT DEFAULT 'NONE', " +
                 "sync_id TEXT NOT NULL UNIQUE, sync_account_id INTEGER REFERENCES sync_accounts(id), " +
                 "hidden INTEGER NOT NULL DEFAULT 0, upload_block_reason TEXT, " +
+                "provisional_of TEXT, " +
                 "UNIQUE(sync_account_id, sync_id))");
         if (hasLegacyTasksTable && columns.contains("id") && columns.contains("title")) {
             String recurrence = columns.contains("recurrence") ? "recurrence" : "'NONE'";

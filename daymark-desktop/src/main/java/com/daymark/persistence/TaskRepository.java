@@ -3,6 +3,7 @@ package com.daymark.persistence;
 import com.daymark.domain.Task;
 
 import java.util.List;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -36,6 +37,21 @@ public interface TaskRepository {
 
     default String uploadBlockReason(int id) {
         return null;
+    }
+
+    /**
+     * Inserts a local provisional next occurrence for a completed repeating parent without
+     * queuing a create operation. Returns null if a row with the successor's sync UUID
+     * already exists in this workspace (including hidden rows).
+     */
+    Task insertProvisionalSuccessor(Task parent, Task successor);
+
+    default boolean isProvisional(int id) {
+        return false;
+    }
+
+    default Set<Integer> provisionalTaskIds() {
+        return Set.of();
     }
 
     default boolean hasLocalSuccessor(Task parent) {

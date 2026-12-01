@@ -224,8 +224,8 @@ class SyncingTaskRepositoryTest {
             assertEquals(List.of("POST"), methods(db));
             assertEquals(restoredNext.syncId(), envelope(db.getConnection()).task());
 
-            // Direct insertWithoutQueuing with an existing UUID in the account is a no-op.
-            assertNull(repo.insertWithoutQueuing(next));
+            // Direct insertProvisionalSuccessor with an existing UUID in the account is a no-op.
+            assertNull(repo.insertProvisionalSuccessor(parent, next));
         }
     }
 

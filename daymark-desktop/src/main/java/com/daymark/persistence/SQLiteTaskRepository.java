@@ -13,7 +13,10 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 
 public class SQLiteTaskRepository implements TaskRepository {
 
@@ -42,10 +45,14 @@ public class SQLiteTaskRepository implements TaskRepository {
     }
 
     protected Task insertRow(Task task, String uploadBlockReason) {
+        return insertRow(task, uploadBlockReason, null);
+    }
+
+    protected Task insertRow(Task task, String uploadBlockReason, UUID provisionalOf) {
         String sql = """
                 INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
-                                       created_at, sync_id, sync_account_id, upload_block_reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+                                       created_at, sync_id, sync_account_id, upload_block_reason, provisional_of)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             bindEditableFields(ps, task);
@@ -53,6 +60,7 @@ public class SQLiteTaskRepository implements TaskRepository {
             ps.setString(8, task.syncId().toString());
             ps.setObject(9, accountId);
             ps.setString(10, uploadBlockReason);
+            ps.setString(11, provisionalOf == null ? null : provisionalOf.toString());
             try (ResultSet keys = ps.executeQuery()) {
                 if (!keys.next()) {
                     throw new SQLException("Task insert returned no local ID");
@@ -61,6 +69,68 @@ public class SQLiteTaskRepository implements TaskRepository {
             }
         } catch (SQLException e) {
             throw storageFailure(e);
+        }
+    }
+
+    @Override
+    public Task insertProvisionalSuccessor(Task parent, Task successor) {
+        Objects.requireNonNull(parent, "parent");
+        Objects.requireNonNull(successor, "successor");
+        return db.write(() -> {
+            if (existsInAccount(successor.syncId())) {
+                return null;
+            }
+            return insertRow(successor, null, parent.syncId());
+        });
+    }
+
+    private boolean existsInAccount(UUID syncId) {
+        String sql = "SELECT 1 FROM task_rows WHERE sync_account_id IS ? AND sync_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setObject(1, accountId);
+            ps.setString(2, syncId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+    }
+
+    @Override
+    public boolean isProvisional(int id) {
+        synchronized (db) {
+            String sql = "SELECT provisional_of IS NOT NULL FROM task_rows "
+                    + "WHERE id = ? AND sync_account_id IS ? AND hidden = 0";
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setInt(1, id);
+                ps.setObject(2, accountId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    return rs.next() && rs.getInt(1) == 1;
+                }
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
+        }
+    }
+
+    @Override
+    public Set<Integer> provisionalTaskIds() {
+        synchronized (db) {
+            String sql = "SELECT id FROM task_rows "
+                    + "WHERE sync_account_id IS ? AND hidden = 0 AND provisional_of IS NOT NULL";
+            Set<Integer> ids = new HashSet<>();
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setObject(1, accountId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    while (rs.next()) {
+                        ids.add(rs.getInt(1));
+                    }
+                }
+                return Set.copyOf(ids);
+            } catch (SQLException e) {
+                throw storageFailure(e);
+            }
         }
     }
 
@@ -178,9 +248,9 @@ public class SQLiteTaskRepository implements TaskRepository {
             UUID freshSyncId = UUID.randomUUID();
             String sql = """
                     INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
-                                           created_at, sync_id, sync_account_id, upload_block_reason)
+                                           created_at, sync_id, sync_account_id, upload_block_reason, provisional_of)
                     SELECT title, description, due_date, priority, done, recurrence,
-                           created_at, ?, sync_account_id, upload_block_reason
+                           created_at, ?, sync_account_id, upload_block_reason, NULL
                     FROM task_rows
                     WHERE id = ? AND sync_account_id IS ? AND hidden = 1
                     RETURNING id
