@@ -25,6 +25,10 @@ public final class SQLiteChangePageStore {
     private final ConfirmedTaskProjector projector;
     private final Runnable onTasksChanged;
 
+    public SQLiteChangePageStore(DatabaseManager db) {
+        this(db, () -> { });
+    }
+
     public SQLiteChangePageStore(DatabaseManager db, Runnable onTasksChanged) {
         this.db = Objects.requireNonNull(db);
         this.connection = db.getConnection();
@@ -49,7 +53,14 @@ public final class SQLiteChangePageStore {
      */
     public ApplyResult applyPage(long accountId, BooleanSupplier sessionIsCurrent, String requestCursor,
                                  ChangePage page) {
+        return applyPage(accountId, sessionIsCurrent, requestCursor, page, () -> { });
+    }
+
+    /** Also notifies the caller of a visible task change, with the caller's session context. */
+    public ApplyResult applyPage(long accountId, BooleanSupplier sessionIsCurrent, String requestCursor,
+                                 ChangePage page, Runnable onPageTasksChanged) {
         Objects.requireNonNull(sessionIsCurrent);
+        Objects.requireNonNull(onPageTasksChanged);
         page.validate(requestCursor);
         return db.write(() -> {
             Cursor saved = loadCursor(accountId);
@@ -73,6 +84,7 @@ public final class SQLiteChangePageStore {
             }
             if (tasksChanged) {
                 db.afterCommit(onTasksChanged);
+                db.afterCommit(onPageTasksChanged);
             }
             return ApplyResult.APPLIED;
         });

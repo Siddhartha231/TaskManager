@@ -92,6 +92,7 @@ public final class AccountController implements AutoCloseable {
 
                     @Override
                     public void onWorkspaceOpened(Workspace opened, long version) {
+                        if (syncEngine != null) syncEngine.deactivate();
                         binding = new Binding(version, opened.id(), opened.origin(), opened.accountId());
                         workspaceOpened.accept(opened);
                         if (binding != null && syncEngine != null) syncEngine.activate(binding, null);
@@ -99,8 +100,8 @@ public final class AccountController implements AutoCloseable {
 
                     @Override
                     public void onSignedOut(String reason) {
-                        binding = null;
                         if (syncEngine != null) syncEngine.deactivate();
+                        binding = null;
                         cancelAttempt();
                         signedOut.run();
                     }
@@ -332,6 +333,7 @@ public final class AccountController implements AutoCloseable {
             return;
         }
         cancelAttempt();
+        if (syncEngine != null) syncEngine.deactivate();
         binding = null;
         syncNow.setDisable(true);
         coordinator.closeAfterSessionWork(afterSessionWork);

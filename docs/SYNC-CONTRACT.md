@@ -1,6 +1,6 @@
 # Daymark synchronization contract
 
-This document records the approved behavior for future synchronization. The JavaFX desktop app and the web app will work offline and synchronize through one shared API backed by PostgreSQL. Desktop data lives in SQLite and web data lives in IndexedDB. Calendar subscribers consume feeds from the API and have no role in task writes.
+This document records the approved synchronization behavior. The JavaFX desktop app works offline and synchronizes through a shared API backed by PostgreSQL. It stores local data in SQLite. The planned web client uses the same API and stores local data in IndexedDB. Calendar subscribers consume feeds from the API.
 
 The desktop keeps a local integer ID for each task row and a stable UUID for synchronization. A task row always references a Daymark account.
 
@@ -129,10 +129,37 @@ provisional insert. Local edits and deletes before confirmation preserve
 `provisional_of` and queue a `PUT` or `DELETE`. Undoing a delete creates a fresh
 UUID with `provisional_of = NULL` and queues a `POST`.
 
+### Desktop sync worker and status
+
+One background worker serves the active account workspace. Each turn sends up to
+eight pending outbox operations in SQLite sequence order, then pulls up to four
+change pages. If either direction has more work, another turn follows. The
+worker pulls when a workspace opens with usable access, after access renewal,
+after a push acknowledgment, on **Account → Sync Now**, and every 30 seconds
+after catching up while idle.
+
+Each direction backs off independently on transport failures, with delays from
+2 to 60 seconds. Both honor `Retry-After` on `429` and `503`, accepting a
+nonnegative delay in seconds or an HTTP date and defaulting to 30 seconds when
+the header is missing or invalid. **Sync Now** clears local backoff and honors
+server retry windows. A `401` pauses both directions for the rejected access
+token and requests a single session renewal. Signing out, switching accounts,
+or closing Daymark cancels in-flight HTTP and scheduled work. The worker checks
+the captured session before writing to SQLite, and the JavaFX callback checks
+the workspace binding again before refreshing the task list.
+
+- **Syncing** appears while requests are active or more work is ready.
+- **Synced** requires usable access, a successfully applied page with
+  `has_more=false`, and an empty outbox.
+- **Offline** appears when access is unavailable or the worker is waiting for
+  a retry with no work ready.
+- **Sync issue** takes precedence when outbound operations are failed or blocked
+  or the change feed has paused on a terminal response. **Sync Details** lists
+  the paused feed error and the failed or blocked operations.
+
 ### Desktop outbound delivery
 
-While an account workspace is open, its outbound worker sends pending requests
-in SQLite sequence order. It sends the original method, path, body and operation
+The worker sends the original method, path, body and operation
 UUID as the idempotency key. Error responses and `DELETE` receipts are capped at
 64 KiB (`SyncLimits.MIN_RECEIPT_BYTES`). Because the server can store and replay
 receipts with non-ASCII and control characters escaped as 6-byte `\uXXXX`
@@ -152,20 +179,25 @@ task UUID is a transport failure. The envelope stays pending and retries with
 the same idempotency key and body. The client leaves confirmed state and failure
 details untouched.
 
-Transport failures leave envelopes pending for retry. The worker applies bounded
-exponential backoff and honors a server Retry-After on throttling or temporary
-unavailability. A rejected access token requests session renewal. Signing out
-or switching accounts cancels the request and fences its result. The server may
-already have committed it, so the next attempt uses the original key.
+Transport failures leave envelopes pending for retry. The server may already
+have committed an operation when a connection closes, so the next attempt
+uses the original idempotency key.
 
 A terminal error preserves the failed envelope. Later edits to the same task or
 its provisional successors stay blocked, and unrelated tasks continue.
 **Sync Details** shows each failed or blocked operation's sequence, task title
 and UUID when available, HTTP method, delivery state, and error code. The dialog
-is read-only. **Account → Sync Now** resumes pending work during local transport
-backoff. Server retry windows still apply.
+is read-only.
 
 ### Desktop inbound pages and task projection
+
+The worker sends a Bearer-authenticated `GET /api/v1/changes` with an initial
+page limit of 50. It omits `after` on the first pull and URL-encodes the stored
+opaque cursor on later requests. Each request allows 10 seconds to connect and
+20 seconds for the response. If a page exceeds the byte limit, the client
+retries the same cursor at half the previous limit, down to one event. The
+byte limit allows two maximum-size task snapshots and page metadata, so a
+large recurring completion can fit in a one-event page.
 
 The desktop decodes and validates the entire change page before opening a write
 transaction. Events arrive in strictly increasing version order. The parent and
@@ -180,6 +212,11 @@ newer task snapshots, rebuilds the affected rows, and saves the returned cursor.
 The cursor advances even when outbound receipts already confirmed every task in
 the page. A failure rolls back the whole page and leaves earlier committed pages
 durable. Workspace change notifications run after commit.
+
+A server `invalid_cursor` response pauses automatic pull for the saved cursor
+while the workspace is open. The saved cursor, replica, and outbox are
+preserved, and outbound delivery continues. **Sync Details** reports the
+rejection. **Sync Now** can retry a terminal feed error with the same cursor.
 
 The projector starts with the newest confirmed snapshot for each account and
 task UUID. It replays retained outbox envelopes in sequence order, including
