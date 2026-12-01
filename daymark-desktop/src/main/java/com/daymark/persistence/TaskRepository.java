@@ -31,14 +31,6 @@ public interface TaskRepository {
 
     <T> T inTransaction(Function<TaskRepository, T> action);
 
-    default boolean isLinkedWorkspace() {
-        return false;
-    }
-
-    default String uploadBlockReason(int id) {
-        return null;
-    }
-
     /**
      * Inserts a local provisional next occurrence for a completed repeating parent without
      * queuing a create operation. Returns null if a row with the successor's sync UUID

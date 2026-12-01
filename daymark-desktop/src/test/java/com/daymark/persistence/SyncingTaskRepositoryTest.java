@@ -4,7 +4,6 @@ import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
-import com.daymark.io.CsvTasks;
 import com.daymark.service.TaskService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -35,7 +34,7 @@ class SyncingTaskRepositoryTest {
 
     @Test
     void taskAndEnvelopeRollBackTogetherAndCommittedRowsSurviveReopen() throws Exception {
-        Path file = directory.resolve("daymark.db");
+        Path file = directory.resolve(DatabaseManager.DATABASE_NAME);
         String existing = file.toUri() + "?mode=rw";
         Task first = new Task("Keep this", null, null, Priority.MEDIUM);
         Task rejected = new Task("Roll this back", null, null, Priority.MEDIUM);
@@ -161,7 +160,7 @@ class SyncingTaskRepositoryTest {
     }
 
     @Test
-    void linkedRecurrenceCreatesOneUuidV5LocalNextOccurrenceWithoutPostAndHandlesTogglesEditsDeletesUndo()
+    void recurrenceCreatesOneUuidV5LocalNextOccurrenceWithoutPostAndHandlesTogglesEditsDeletesUndo()
             throws Exception {
         // 2026-12-01T02:00Z is 2026-11-30T21:00 in America/New_York: verifies UTC date/time is used.
         Clock nyClock = Clock.fixed(Instant.parse("2026-12-01T02:00:00Z"), ZoneId.of("America/New_York"));
@@ -194,7 +193,6 @@ class SyncingTaskRepositoryTest {
             assertEquals(Priority.HIGH, next.priority());
             assertEquals(Recurrence.DAILY, next.recurrence());
             assertFalse(next.done());
-            assertNull(repo.uploadBlockReason(next.id()));
 
             // Undone/done toggle queues parent PUTs only and produces at most one successor.
             clearOutbox(db.getConnection());
@@ -233,7 +231,7 @@ class SyncingTaskRepositoryTest {
     }
 
     @Test
-    void linkedRecurrenceOutOfRangeNextDateRefusesCompletionAndQueuesNothing() throws Exception {
+    void recurrenceOutOfRangeNextDateRefusesCompletionAndQueuesNothing() throws Exception {
         Clock utcClock = Clock.fixed(Instant.parse("9999-12-31T12:00:00Z"), ZoneOffset.UTC);
         try (DatabaseManager db = new DatabaseManager(":memory:")) {
             long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
@@ -269,14 +267,14 @@ class SyncingTaskRepositoryTest {
     }
 
     @Test
-    void normalRowUndoInLinkedWorkspaceQueuesOnePostWithOriginalCreatedAt() throws Exception {
+    void undoQueuesOnePostWithOriginalCreatedAt() throws Exception {
         try (DatabaseManager db = new DatabaseManager(":memory:")) {
             long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
                     UUID.randomUUID(), "owner");
-            var linkedRepo = new SyncingTaskRepository(db, account);
-            var service = new TaskService(linkedRepo);
+            var repository = new SyncingTaskRepository(db, account);
+            var service = new TaskService(repository);
             LocalDateTime originalCreatedAt = LocalDateTime.of(2024, 5, 6, 7, 8, 9);
-            Task saved = linkedRepo.insert(new Task(0, "Normal task", "notes", LocalDate.of(2026, 12, 1),
+            Task saved = repository.insert(new Task(0, "Normal task", "notes", LocalDate.of(2026, 12, 1),
                     Priority.HIGH, false, originalCreatedAt, Recurrence.NONE));
             service.deleteTask(saved.id());
             clearOutbox(db.getConnection());
@@ -402,8 +400,8 @@ class SyncingTaskRepositoryTest {
     }
 
     @Test
-    void linkedQuickAddQueuesOnePostWithParsedFields() throws Exception {
-        Path file = directory.resolve("linked-quick-add.db");
+    void quickAddQueuesOnePostWithParsedFields() throws Exception {
+        Path file = directory.resolve("quick-add.db");
         String existing = file.toUri() + "?mode=rw";
         Clock utcClock = Clock.fixed(Instant.parse("2026-11-30T09:15:00Z"), ZoneOffset.UTC);
         long account;
@@ -436,79 +434,6 @@ class SyncingTaskRepositoryTest {
         try (DatabaseManager reopened = new DatabaseManager(existing)) {
             assertEquals(List.of(created), new SyncingTaskRepository(reopened, account).findAll());
             assertEquals(1, count(reopened.getConnection(), "sync_outbox"));
-        }
-    }
-
-    @Test
-    void linkedCsvImportStopsOnSecondOutboxErrorAndImportsDoneRowWithoutSuccessor() throws Exception {
-        Path file = directory.resolve("linked-csv-import.db");
-        String existing = file.toUri() + "?mode=rw";
-        long account;
-        Task firstImported;
-
-        try (DatabaseManager db = new DatabaseManager(file.toString())) {
-            account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
-                    UUID.randomUUID(), "alice");
-            var repo = new SyncingTaskRepository(db, account);
-            var service = new TaskService(repo);
-
-            List<Task> csvRows = CsvTasks.fromCsv("""
-                    title,description,due_date,priority,done,recurrence
-                    Row one,first,2026-12-01,HIGH,false,NONE
-                    Row two,second,2026-12-02,MEDIUM,false,NONE
-                    Row three,third,2026-12-03,LOW,false,NONE
-                    """);
-
-            try (Statement stmt = db.getConnection().createStatement()) {
-                stmt.execute("""
-                        CREATE TRIGGER abort_second_outbox BEFORE INSERT ON sync_outbox
-                        WHEN (SELECT count(*) FROM sync_outbox) >= 1
-                        BEGIN
-                            SELECT RAISE(ABORT, 'second outbox failed');
-                        END
-                        """);
-            }
-            TaskService.ImportResult partial;
-            try {
-                partial = service.importTasks(csvRows);
-            } finally {
-                try (Statement stmt = db.getConnection().createStatement()) {
-                    stmt.execute("DROP TRIGGER IF EXISTS abort_second_outbox");
-                }
-            }
-
-            assertEquals(1, partial.imported());
-            assertEquals(2, partial.skipped());
-            assertEquals(2, partial.rejected().get(0).row());
-            assertEquals("Row two", partial.rejected().get(0).title());
-            assertTrue(partial.rejected().get(0).reason().contains("database"), partial.rejected().get(0).reason());
-            assertEquals(3, partial.rejected().get(1).row());
-            assertEquals("Row three", partial.rejected().get(1).title());
-            assertEquals("Import stopped after a database error.", partial.rejected().get(1).reason());
-
-            assertEquals(1, service.getAllTasks().size());
-            firstImported = service.getAllTasks().getFirst();
-            assertEquals("Row one", firstImported.title());
-            assertEquals(List.of("POST"), methods(db));
-            assertEquals(firstImported.syncId(), envelope(db.getConnection()).task());
-
-            clearOutbox(db.getConnection());
-            List<Task> doneRow = CsvTasks.fromCsv("""
-                    title,description,due_date,priority,done,recurrence
-                    Already done,,2026-12-05,LOW,true,DAILY
-                    """);
-            TaskService.ImportResult doneResult = service.importTasks(doneRow);
-            assertEquals(1, doneResult.imported());
-            assertEquals(0, doneResult.skipped());
-            assertEquals(2, service.getAllTasks().size());
-            Task importedDone = service.getAllTasks().get(1);
-            assertTrue(importedDone.done());
-            assertEquals(List.of("POST"), methods(db));
-            assertEquals(importedDone.syncId(), envelope(db.getConnection()).task());
-        }
-
-        try (DatabaseManager reopened = new DatabaseManager(existing)) {
-            assertEquals(2, new SyncingTaskRepository(reopened, account).findAll().size());
         }
     }
 
@@ -629,8 +554,8 @@ class SyncingTaskRepositoryTest {
 
     private record TaskRowSnapshot(
             int id, String title, String description, String dueDate, String priority, int done,
-            String createdAt, String recurrence, String syncId, Long syncAccountId, int hidden,
-            String uploadBlockReason, String provisionalOf) {}
+            String createdAt, String recurrence, String syncId, long syncAccountId, int hidden,
+            String provisionalOf) {}
 
     private record OutboxRowSnapshot(
             long sequence, long syncAccountId, String operationUuid, String taskUuid,
@@ -648,11 +573,9 @@ class SyncingTaskRepositoryTest {
         try (Statement stmt = connection.createStatement();
              ResultSet rs = stmt.executeQuery(
                      "SELECT id, title, description, due_date, priority, done, created_at, recurrence, "
-                             + "sync_id, sync_account_id, hidden, upload_block_reason, provisional_of "
+                             + "sync_id, sync_account_id, hidden, provisional_of "
                              + "FROM task_rows ORDER BY id")) {
             while (rs.next()) {
-                long accountValue = rs.getLong("sync_account_id");
-                Long account = rs.wasNull() ? null : accountValue;
                 tasks.add(new TaskRowSnapshot(
                         rs.getInt("id"),
                         rs.getString("title"),
@@ -663,9 +586,8 @@ class SyncingTaskRepositoryTest {
                         rs.getString("created_at"),
                         rs.getString("recurrence"),
                         rs.getString("sync_id"),
-                        account,
+                        rs.getLong("sync_account_id"),
                         rs.getInt("hidden"),
-                        rs.getString("upload_block_reason"),
                         rs.getString("provisional_of")));
             }
         }

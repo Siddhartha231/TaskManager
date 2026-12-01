@@ -52,7 +52,6 @@ class RemoteChangeApplierTest {
             var repo = new SyncingTaskRepository(db, accountId);
             assertEquals(List.of(applied), repo.findAll());
             assertFalse(repo.isProvisional(applied.id()));
-            assertNull(repo.uploadBlockReason(applied.id()));
         }
 
         try (DatabaseManager reopened = new DatabaseManager(existing)) {

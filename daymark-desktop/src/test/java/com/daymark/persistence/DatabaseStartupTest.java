@@ -1,5 +1,7 @@
 package com.daymark.persistence;
 
+import com.daymark.domain.Priority;
+import com.daymark.domain.Task;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -12,6 +14,7 @@ import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -21,31 +24,43 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Exercises the public startup path in a fresh JVM, with its own home and working directory. */
 public class DatabaseStartupTest {
     private static final String CHILD_MODE = "database-startup-child";
-    private static final String CHILD_OUTPUT = "startup-ok|legacy-row|NONE";
+    private static final String SAVED_TASK = "Account task";
 
     @Test
-    void migratesLegacyDatabaseAndReopensItFromAnotherWorkingDirectory(@TempDir Path temp) throws Exception {
+    void leavesOldDatabasesUntouchedAndReopensAccountDataFromAnotherWorkingDirectory(@TempDir Path temp)
+            throws Exception {
         Path home = Files.createDirectory(temp.resolve("home"));
         Path firstLaunch = Files.createDirectory(temp.resolve("first-launch"));
         Path secondLaunch = Files.createDirectory(temp.resolve("second-launch"));
         Path selectedData = Files.createDirectory(temp.resolve("selected-data"));
-        Path legacy = firstLaunch.resolve("daymark.db");
-        createLegacyDatabase(legacy);
-        byte[] original = Files.readAllBytes(legacy);
+        Path appData = Files.createDirectories(dataDirectory(home, selectedData));
+        Path oldAppData = appData.resolve("daymark.db");
+        Path oldLaunchData = firstLaunch.resolve("daymark.db");
+        createOldDatabase(oldAppData);
+        createOldDatabase(oldLaunchData);
+        byte[] originalAppData = Files.readAllBytes(oldAppData);
+        byte[] originalLaunchData = Files.readAllBytes(oldLaunchData);
 
-        runChild(firstLaunch, home, selectedData, "LOCALAPPDATA");
+        runChild(firstLaunch, home, selectedData, "LOCALAPPDATA", "startup-ok|empty");
 
-        Path migrated = dataDirectory(home, selectedData).resolve("daymark.db");
-        assertTrue(Files.isRegularFile(migrated), "startup should put the database in the platform data directory");
-        assertArrayEquals(original, Files.readAllBytes(legacy), "migration must leave the source database unchanged");
-        assertEquals(2, countDatabases(temp), "only the original and selected database should exist");
+        Path current = appData.resolve(DatabaseManager.DATABASE_NAME);
+        assertTrue(Files.isRegularFile(current), "startup should create the new app-data database");
+        assertArrayEquals(originalAppData, Files.readAllBytes(oldAppData));
+        assertArrayEquals(originalLaunchData, Files.readAllBytes(oldLaunchData));
+        assertEquals(3, countDatabases(temp));
+
+        try (var db = new DatabaseManager(current.toUri() + "?mode=rw")) {
+            long account = new AccountWorkspaceService(db).openAccount(
+                    "https://daymark.example", new UUID(0, 1), "fixture");
+            new SyncingTaskRepository(db, account).insert(new Task(SAVED_TASK, null, null, Priority.MEDIUM));
+        }
 
         // Windows launchers can use different casing for the same environment variable.
-        runChild(secondLaunch, home, selectedData, "LocalAppData");
+        runChild(secondLaunch, home, selectedData, "LocalAppData", "startup-ok|" + SAVED_TASK);
 
-        assertFalse(Files.exists(secondLaunch.resolve("daymark.db")), "reopening must not create a database in the new working directory");
-        assertArrayEquals(original, Files.readAllBytes(legacy));
-        assertEquals(2, countDatabases(temp));
+        assertArrayEquals(originalAppData, Files.readAllBytes(oldAppData));
+        assertArrayEquals(originalLaunchData, Files.readAllBytes(oldLaunchData));
+        assertEquals(3, countDatabases(temp), "reopening must not create a database in the new working directory");
     }
 
     /** Child entry point: this deliberately invokes the real no-argument constructor. */
@@ -55,15 +70,17 @@ public class DatabaseStartupTest {
         }
         try (DatabaseManager database = new DatabaseManager();
              Statement statement = database.getConnection().createStatement();
-             var row = statement.executeQuery("SELECT title, recurrence FROM task_rows WHERE id = 1")) {
-            if (!row.next() || !"legacy-row".equals(row.getString(1)) || !"NONE".equals(row.getString(2)) || row.next()) {
-                throw new IllegalStateException("Unexpected database contents after startup");
+             var rows = statement.executeQuery("SELECT title FROM task_rows")) {
+            String title = rows.next() ? rows.getString(1) : "empty";
+            if (rows.next()) {
+                throw new IllegalStateException("Unexpected additional task after startup");
             }
-            System.out.println(CHILD_OUTPUT);
+            System.out.println("startup-ok|" + title);
         }
     }
 
-    private static void runChild(Path workingDirectory, Path home, Path dataRoot, String localAppDataKey)
+    private static void runChild(Path workingDirectory, Path home, Path dataRoot, String localAppDataKey,
+                                 String expectedOutput)
             throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", isWindows() ? "java.exe" : "java").toString();
         ProcessBuilder builder = new ProcessBuilder(java, "-Duser.home=" + home,
@@ -91,7 +108,7 @@ public class DatabaseStartupTest {
             assertTrue(child.waitFor(30, TimeUnit.SECONDS), "Database startup child exceeded 30 seconds");
             String output = Files.readString(childLog);
             assertEquals(0, child.exitValue(), output);
-            assertTrue(output.lines().anyMatch(CHILD_OUTPUT::equals), output);
+            assertTrue(output.lines().anyMatch(expectedOutput::equals), output);
         } finally {
             if (child.isAlive()) {
                 child.destroyForcibly();
@@ -100,13 +117,13 @@ public class DatabaseStartupTest {
         }
     }
 
-    private static void createLegacyDatabase(Path path) throws Exception {
+    private static void createOldDatabase(Path path) throws Exception {
         try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + path);
              Statement statement = connection.createStatement()) {
             statement.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT, "
                     + "due_date TEXT, priority TEXT, done INTEGER DEFAULT 0, created_at TEXT)");
             statement.execute("INSERT INTO tasks (id, title, description, due_date, priority, done, created_at) "
-                    + "VALUES (1, 'legacy-row', 'fixture', NULL, 'MEDIUM', 0, '2026-01-01T00:00:00')");
+                    + "VALUES (1, 'old-fixture-row', 'fixture', NULL, 'MEDIUM', 0, '2026-01-01T00:00:00')");
         }
     }
 

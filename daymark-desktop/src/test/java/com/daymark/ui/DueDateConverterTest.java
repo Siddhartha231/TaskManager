@@ -38,12 +38,10 @@ class DueDateConverterTest {
         Locale locale = Locale.forLanguageTag("th-TH-u-ca-buddhist");
         DueDateConverter converter = new DueDateConverter(locale, Chronology.ofLocale(locale));
         LocalDate ordinary = LocalDate.of(2026, 3, 14);
-        LocalDate legacy = LocalDate.of(0, 1, 1);
 
         assertEquals(ordinary, converter.fromString("14/3/2569"));
         assertEquals("14/3/2569", converter.toString(ordinary));
-        assertEquals("0000-01-01", converter.toString(legacy));
-        assertEquals(legacy, converter.fromString(converter.toString(legacy)));
+        assertEquals(LocalDate.of(0, 1, 1), converter.fromString("0000-01-01"));
         for (LocalDate date : List.of(LocalDate.of(1, 1, 1), LocalDate.of(9999, 12, 31))) {
             assertEquals(date, converter.fromString(converter.toString(date)));
         }

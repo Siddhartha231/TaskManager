@@ -1,6 +1,5 @@
 package com.daymark.ui;
 
-import com.daymark.persistence.AccountWorkspaceService;
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.DesktopSessionRepository.Workspace;
 import com.daymark.persistence.SyncingTaskRepository;
@@ -9,9 +8,6 @@ import javafx.geometry.Insets;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Label;
 import javafx.scene.layout.BorderPane;
-import javafx.stage.Window;
-
-import java.util.List;
 
 /**
  * Top-level application shell that switches between the signed-out home page and
@@ -20,13 +16,11 @@ import java.util.List;
 public final class DaymarkShell extends BorderPane {
     private final DatabaseManager db;
     private final AccountController accountController;
-    private final AccountWorkspaceService workspace;
     private final HomePage homePage;
 
-    public DaymarkShell(DatabaseManager db, AccountController accountController, AccountWorkspaceService workspace) {
+    public DaymarkShell(DatabaseManager db, AccountController accountController) {
         this.db = db;
         this.accountController = accountController;
-        this.workspace = workspace;
         this.homePage = new HomePage(accountController);
 
         setCenter(homePage);
@@ -43,15 +37,8 @@ public final class DaymarkShell extends BorderPane {
         accountController.setWorkspaceCallbacks(this::onSignedIn, this::onSignedOut);
     }
 
-    private void onSignedIn(Workspace account, boolean restored) {
+    private void onSignedIn(Workspace account) {
         try {
-            if (!restored) {
-                List<AccountWorkspaceService.Candidate> unowned = workspace.preview(account.id());
-                if (!unowned.isEmpty()) {
-                    Window owner = getScene() == null ? null : getScene().getWindow();
-                    LegacyLinkDialog.showAndWait(owner, account.login(), account.origin(), workspace, account.id(), db);
-                }
-            }
             TaskService accountService = new TaskService(new SyncingTaskRepository(db, account.id()));
             setCenter(new TaskBrowser(accountService, accountController));
         } catch (IllegalStateException ex) {

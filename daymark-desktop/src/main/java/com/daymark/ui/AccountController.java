@@ -71,7 +71,7 @@ public final class AccountController implements AutoCloseable {
     private Button browserButton;
     private Button retryButton;
     private BiConsumer<Account, String> signedIn = (account, origin) -> { };
-    private BiConsumer<Workspace, Boolean> workspaceOpened = (workspace, restored) -> { };
+    private Consumer<Workspace> workspaceOpened = workspace -> { };
     private Runnable signedOut = () -> { };
     private String authenticatedOrigin;
 
@@ -110,7 +110,7 @@ public final class AccountController implements AutoCloseable {
         this.signedOut = signedOut == null ? () -> { } : signedOut;
     }
 
-    void setWorkspaceCallbacks(BiConsumer<Workspace, Boolean> workspaceOpened, Runnable signedOut) {
+    void setWorkspaceCallbacks(Consumer<Workspace> workspaceOpened, Runnable signedOut) {
         this.workspaceOpened = workspaceOpened;
         this.signedOut = signedOut;
     }
@@ -259,7 +259,7 @@ public final class AccountController implements AutoCloseable {
                     workspace = update.workspace();
                     updateSignedInMenu(workspace.login());
                     notice.set(update.notice());
-                    workspaceOpened.accept(workspace, restored);
+                    workspaceOpened.accept(workspace);
                     if (currentSession(version)) {
                         applyAccess(update);
                         if (restored) {

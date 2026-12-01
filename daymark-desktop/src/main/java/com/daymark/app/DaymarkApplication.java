@@ -49,7 +49,7 @@ public class DaymarkApplication extends Application {
         AccountWorkspaceService workspace = new AccountWorkspaceService(db);
         SessionManager sessions = new SessionManager(db, workspace, new KeyringCredentialStore(), new DeviceAuthClient());
         accountController = new AccountController(getHostServices()::showDocument, sessions);
-        DaymarkShell shell = new DaymarkShell(db, accountController, workspace);
+        DaymarkShell shell = new DaymarkShell(db, accountController);
         Scene scene = new Scene(shell, 900, 600);
         scene.getStylesheets().add(getClass().getResource("/com/daymark/ui/daymark.css").toExternalForm());
 

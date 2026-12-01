@@ -24,7 +24,6 @@ import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
-import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyCode;
@@ -49,18 +48,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
-
-import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
-import static com.daymark.domain.TaskValidation.hasUnsupportedDueDate;
 
 public class TaskBrowser extends BorderPane {
 
-    // "uuuu" is the year as stored, so a legacy year 0 shows as 0000 rather than as 0001
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/uuuu");
-
-    // marks a row whose stored due date is outside the shared range (see the cell factory below)
-    private static final String UNSUPPORTED_DATE_MARKER = " \u26a0";
 
     // marks a locally generated next occurrence awaiting server confirmation
     private static final String PROVISIONAL_MARKER = " \u23f3";
@@ -81,7 +72,6 @@ public class TaskBrowser extends BorderPane {
 
     // bottom right: says what just happened, with an Undo button after a delete
     private final Label statusLabel = new Label();
-    private final Button importDetailsButton = new Button("Import Details");
     private final Button undoButton = new Button("Undo");
 
     public TaskBrowser(TaskService service) {
@@ -157,7 +147,6 @@ public class TaskBrowser extends BorderPane {
     private MenuBar buildMenuBar() {
         Menu fileMenu = new Menu("File");
         fileMenu.getItems().addAll(
-                menuItem("Import CSV...", shortcut(KeyCode.I), this::chooseImportCsv),
                 menuItem("Export CSV...", shortcut(KeyCode.S), this::chooseExportCsv),
                 menuItem("Export Calendar (.ics)...", shiftShortcut(KeyCode.S), this::chooseExportIcs));
 
@@ -248,24 +237,6 @@ public class TaskBrowser extends BorderPane {
         dueCol.setCellValueFactory(data -> {
             LocalDate due = data.getValue().dueDate();
             return new SimpleStringProperty(due == null ? "" : DATE_FORMAT.format(due));
-        });
-        // a stored date outside the shared range can only come from a row written by an earlier
-        // version. It is kept and shown as stored, with a marker so the user can find and fix it.
-        dueCol.setCellFactory(column -> new TableCell<>() {
-            @Override
-            protected void updateItem(String text, boolean empty) {
-                super.updateItem(text, empty);
-                TableRow<?> row = getTableRow();
-                Object item = row == null ? null : row.getItem();
-                if (empty || text == null || !(item instanceof Task task) || !hasUnsupportedDueDate(task)) {
-                    setText(text);
-                    setTooltip(null);
-                    return;
-                }
-                setText(text + UNSUPPORTED_DATE_MARKER);
-                setTooltip(new Tooltip("This due date is outside " + DUE_DATE_RANGE + ". Daymark keeps it as stored, "
-                        + "but the task cannot be changed or synced until you edit it and change or clear the date."));
-            }
         });
         dueCol.setPrefWidth(120);
 
@@ -365,12 +336,7 @@ public class TaskBrowser extends BorderPane {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        importDetailsButton.setId("importDetailsButton");
-        importDetailsButton.setVisible(false);
-        importDetailsButton.managedProperty().bind(importDetailsButton.visibleProperty());
-
-        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel,
-                importDetailsButton, undoButton);
+        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel, undoButton);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(10, 15, 15, 15));
         return bar;
@@ -508,17 +474,9 @@ public class TaskBrowser extends BorderPane {
                 captured.markUndone(selected.id());
             } else {
                 captured.markDone(selected.id());
-                if (captured.isLinkedWorkspace()) {
-                    String blocked = captured.uploadBlockReason(selected.id());
-                    showStatus(blocked == null ? "Done locally. Completion queued for sync."
-                            : "Done locally. Upload blocked. " + blocked);
-                } else {
-                    showStatus("Done");
-                }
+                showStatus("Done locally. Completion queued for sync.");
             }
         } catch (IllegalArgumentException ex) {
-            // a stored date outside the shared range, or a completion whose next occurrence
-            // would fall beyond 9999-12-31: explain and leave the task as it was
             showError(ex.getMessage());
         } catch (IllegalStateException ex) {
             showError("The task database is unavailable. " + ex.getMessage());
@@ -563,20 +521,9 @@ public class TaskBrowser extends BorderPane {
         }
     }
 
-    // ---- import / export ----
+    // ---- export ----
     // The choose... methods just ask for a file. The methods that take a File do the
     // work, which keeps them testable without a file dialog.
-
-    private void chooseImportCsv() {
-        TaskService captured = service;
-        FileChooser chooser = new FileChooser();
-        chooser.setTitle("Import tasks from CSV");
-        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("CSV files", "*.csv"));
-        File file = chooser.showOpenDialog(getScene().getWindow());
-        if (file != null && service == captured) {
-            importCsv(file);
-        }
-    }
 
     private void chooseExportCsv() {
         TaskService captured = service;
@@ -602,45 +549,6 @@ public class TaskBrowser extends BorderPane {
         return chooser.showSaveDialog(getScene().getWindow());
     }
 
-    void importCsv(File file) {
-        try {
-            List<Task> tasks = CsvTasks.fromCsv(Files.readString(file.toPath(), StandardCharsets.UTF_8));
-            TaskService.ImportResult result = service.importTasks(tasks);
-            loadTasks();
-            String summary = "Imported " + result.imported() + " tasks";
-            if (result.skipped() == 0) {
-                showStatus(summary);
-            } else {
-                showStatus(summary + ", skipped " + result.skipped());
-                importDetailsButton.setOnAction(event -> showImportDetails(result));
-                importDetailsButton.setVisible(true);
-            }
-        } catch (IOException ex) {
-            showError("Could not read " + file.getName() + ": " + ex.getMessage());
-        } catch (IllegalArgumentException ex) {
-            showError(ex.getMessage());
-        }
-    }
-
-    private void showImportDetails(TaskService.ImportResult result) {
-        String rows = result.rejected().stream()
-                .map(row -> "Row " + row.row() + " (\"" + row.title() + "\"): " + row.reason())
-                .collect(Collectors.joining("\n"));
-        TextArea details = new TextArea(rows);
-        details.setId("importDetails");
-        details.setEditable(false);
-        details.setWrapText(true);
-        details.setPrefRowCount(8);
-
-        Alert alert = new Alert(Alert.AlertType.INFORMATION);
-        alert.initOwner(getScene().getWindow());
-        alert.setTitle("CSV Import Details");
-        alert.setHeaderText("Skipped CSV rows");
-        alert.getDialogPane().setContent(details);
-        Theme.apply(alert);
-        alert.showAndWait();
-    }
-
     void exportCsv(File file) {
         try {
             Files.writeString(file.toPath(), CsvTasks.toCsv(allTasks), StandardCharsets.UTF_8);
@@ -654,17 +562,7 @@ public class TaskBrowser extends BorderPane {
         try {
             IcsExporter.ExportResult result = IcsExporter.export(allTasks, Instant.now());
             Files.writeString(file.toPath(), result.content(), StandardCharsets.UTF_8);
-            String summary = "Exported " + result.exported() + " unfinished tasks with due dates to " + file.getName();
-            int skipped = result.skippedUnsupportedDates();
-            if (skipped == 1) {
-                summary += ". 1 task with a date calendars cannot represent was not exported.";
-            } else if (skipped > 1) {
-                summary += ". " + skipped + " tasks with dates calendars cannot represent were not exported.";
-            }
-            showStatus(summary);
-            if (skipped > 0) {
-                statusLabel.setTooltip(new Tooltip(summary));
-            }
+            showStatus("Exported " + result.exported() + " unfinished tasks with due dates to " + file.getName());
         } catch (IOException ex) {
             showError("Could not write " + file.getName() + ": " + ex.getMessage());
         }
@@ -684,7 +582,6 @@ public class TaskBrowser extends BorderPane {
                 {"Ctrl+F", "Search (Esc clears it)"},
                 {"Ctrl+1 / 2 / 3", "Today / All Tasks / Completed"},
                 {"Ctrl+Shift+D", "Dark mode on / off"},
-                {"Ctrl+I", "Import CSV"},
                 {"Ctrl+S", "Export CSV"},
                 {"Ctrl+Shift+S", "Export calendar (.ics)"},
                 {"F1", "This list"},
@@ -720,9 +617,6 @@ public class TaskBrowser extends BorderPane {
     // a new message replaces the old one, and only a delete shows the Undo button
     private void showStatus(String message) {
         statusLabel.setText(message);
-        statusLabel.setTooltip(null);
-        importDetailsButton.setVisible(false);
-        importDetailsButton.setOnAction(null);
         undoButton.setVisible(false);
     }
 

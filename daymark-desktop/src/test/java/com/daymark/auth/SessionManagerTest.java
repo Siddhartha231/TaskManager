@@ -250,16 +250,17 @@ class SessionManagerTest {
     }
 
     @Test
-    void preSessionVersionOneDatabaseKeepsItsTasksAndQueueWhenReopened() throws Exception {
+    void signedOutRestartKeepsTheAccountsTasksAndQueue() throws Exception {
         Path file = directory.resolve("session.db");
         long id;
         Task task;
         List<String> queued;
-        try (var db = database(); var statement = db.getConnection().createStatement()) {
-            id = new AccountWorkspaceService(db).openAccount(origin, ALICE, "alice");
+        try (var db = database(); var sessions = manager(db)) {
+            id = sessions.signIn(origin, alice()).workspace().id();
             task = insertTask(db, id);
             queued = outbox(db);
-            statement.execute("DROP TABLE desktop_session");
+            sessions.signOut(() -> { });
+            assertTrue(remembered(db).isEmpty());
         }
         try (var db = new DatabaseManager(file.toUri() + "?mode=rw"); var sessions = manager(db)) {
             assertNull(sessions.restore().workspace());

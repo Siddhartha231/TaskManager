@@ -91,8 +91,8 @@ public final class RemoteChangeApplier {
     private Task insertConfirmedRow(Task task) {
         String sql = """
                 INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
-                                       created_at, sync_id, sync_account_id, hidden, upload_block_reason, provisional_of)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL)
+                                       created_at, sync_id, sync_account_id, hidden, provisional_of)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
                 RETURNING id
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -114,7 +114,7 @@ public final class RemoteChangeApplier {
         String sql = """
                 UPDATE task_rows
                 SET title = ?, description = ?, due_date = ?, priority = ?, done = ?, recurrence = ?,
-                    created_at = ?, hidden = 0, upload_block_reason = NULL, provisional_of = NULL
+                    created_at = ?, hidden = 0, provisional_of = NULL
                 WHERE id = ? AND sync_account_id = ? AND sync_id = ?
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
