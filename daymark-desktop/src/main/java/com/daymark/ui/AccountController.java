@@ -22,7 +22,6 @@ import javafx.stage.Stage;
 import javafx.util.Duration;
 
 import java.time.Instant;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -30,16 +29,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.Supplier;
 
 /** Owns in-memory account state and the lifetime of the sign-in dialog. */
 public final class AccountController implements AutoCloseable {
     private final Consumer<String> openBrowser;
     private final Function<String, DeviceAuthClient> clientFactory;
-    private final SessionManager sessionManager;
-    // Let queued local cleanup finish on app exit. Refresh and revocation use bounded HTTP calls.
-    private final ExecutorService sessionWorker = Executors.newSingleThreadExecutor(
-            runnable -> new Thread(runnable, "daymark-session"));
+    private final SessionCoordinator coordinator;
     private final Object attemptLock = new Object();
     private final ScheduledExecutorService workers = Executors.newScheduledThreadPool(2, runnable -> {
         Thread thread = new Thread(runnable, "daymark-device-auth");
@@ -53,16 +48,10 @@ public final class AccountController implements AutoCloseable {
     private final PauseTransition expiry = new PauseTransition();
     private final ReadOnlyStringWrapper notice = new ReadOnlyStringWrapper("");
     private volatile long generation;
-    private volatile boolean closed;
     private volatile DeviceAuthClient client;
     private String clientOrigin;
     private final java.util.List<DeviceAuthClient> retiredClients = new java.util.ArrayList<>();
     private Session session;
-    private Account account;
-    private Workspace workspace;
-    private long sessionVersion;
-    private boolean openingWorkspace;
-    private boolean needsSignIn;
     private ScheduledFuture<?> pending;
     private Stage dialog;
     private Label message;
@@ -89,7 +78,36 @@ public final class AccountController implements AutoCloseable {
                               SessionManager sessionManager) {
         this.openBrowser = openBrowser;
         this.clientFactory = clientFactory;
-        this.sessionManager = sessionManager;
+        this.coordinator = new SessionCoordinator(sessionManager, Platform::runLater,
+                this::scheduleSessionTick, new SessionCoordinator.Listener() {
+                    @Override
+                    public void onWorkspaceOpened(Workspace opened) {
+                        workspaceOpened.accept(opened);
+                    }
+
+                    @Override
+                    public void onSignedOut(String reason) {
+                        cancelAttempt();
+                        signedOut.run();
+                    }
+
+                    @Override
+                    public void onMenuStateChanged(String statusText, boolean signInDisabled, boolean signOutDisabled) {
+                        status.setText(statusText);
+                        signIn.setDisable(signInDisabled);
+                        signOut.setDisable(signOutDisabled);
+                    }
+
+                    @Override
+                    public void onNoticeChanged(String text) {
+                        notice.set(text);
+                    }
+
+                    @Override
+                    public void onAccessUpdated(Account access, boolean needsSignIn) {
+                        // Tracked by SessionCoordinator.
+                    }
+                });
         status.setDisable(true);
         signOut.setDisable(true);
         signIn.setOnAction(event -> showSignIn());
@@ -99,7 +117,7 @@ public final class AccountController implements AutoCloseable {
 
     public Menu menu() { return menu; }
 
-    public boolean needsSignIn() { return needsSignIn; }
+    public boolean needsSignIn() { return coordinator.needsSignIn(); }
 
     public ReadOnlyStringProperty noticeProperty() { return notice.getReadOnlyProperty(); }
 
@@ -114,13 +132,11 @@ public final class AccountController implements AutoCloseable {
     }
 
     public void restoreSession() {
-        if (sessionManager != null) {
-            openWorkspace(sessionManager::restore, true);
-        }
+        coordinator.restoreSession();
     }
 
     public void showSignIn() {
-        if (closed || openingWorkspace || workspace != null) { return; }
+        if (coordinator.isClosed() || coordinator.isOpeningWorkspace() || coordinator.workspace() != null) { return; }
         if (dialog != null) { dialog.toFront(); return; }
         dialog = new Stage();
         dialog.setTitle("Sign in with GitHub");
@@ -162,14 +178,14 @@ public final class AccountController implements AutoCloseable {
         authenticatedOrigin = origin;
         // Once a start is sent, let it return the proof needed to cancel even if the dialog closes.
         workers.execute(() -> {
-            if (closed || generation != attempt) return;
+            if (coordinator.isClosed() || generation != attempt) return;
             try {
                 DeviceAuthClient activeClient = getClient(origin);
-                if (closed || generation != attempt) return;
+                if (coordinator.isClosed() || generation != attempt) return;
                 Session created = activeClient.start();
                 boolean cancelled;
                 synchronized (attemptLock) {
-                    cancelled = closed || generation != attempt;
+                    cancelled = coordinator.isClosed() || generation != attempt;
                     if (!cancelled) session = created;
                 }
                 if (cancelled) { cancelRemote(activeClient, created); return; }
@@ -196,7 +212,7 @@ public final class AccountController implements AutoCloseable {
         return client;
     }
 
-    private boolean active(long attempt) { return !closed && dialog != null && generation == attempt; }
+    private boolean active(long attempt) { return !coordinator.isClosed() && dialog != null && generation == attempt; }
 
     private void schedulePoll(long attempt, int seconds) {
         Session current = session;
@@ -228,127 +244,15 @@ public final class AccountController implements AutoCloseable {
         session = null;
         String origin = authenticatedOrigin;
         dialog.close();
-        if (sessionManager != null) {
-            openWorkspace(() -> sessionManager.signIn(origin, verified), false);
-        } else {
-            account = verified;
-            needsSignIn = false;
-            updateSignedInMenu(verified.login());
-            scheduleExpiry();
-            signedIn.accept(account, origin);
-        }
+        coordinator.completeSignIn(origin, verified, () -> signedIn.accept(verified, origin));
     }
 
-    private void openWorkspace(Supplier<SessionManager.Update> open, boolean restored) {
-        openingWorkspace = true;
-        long version = ++sessionVersion;
-        signIn.setDisable(true);
-        sessionWorker.execute(() -> {
-            try {
-                var update = open.get();
-                Platform.runLater(() -> {
-                    if (!currentSession(version)) return;
-                    openingWorkspace = false;
-                    if (update.workspace() == null) {
-                        signIn.setDisable(false);
-                        notice.set(update.notice());
-                        return;
-                    }
-                    workspace = update.workspace();
-                    updateSignedInMenu(workspace.login());
-                    notice.set(update.notice());
-                    workspaceOpened.accept(workspace);
-                    if (currentSession(version)) {
-                        applyAccess(update);
-                        if (restored) {
-                            renewSession();
-                        }
-                    }
-                });
-            } catch (IllegalStateException ex) {
-                Platform.runLater(() -> {
-                    if (currentSession(version)) {
-                        showSignedOut("Could not open the account workspace.");
-                    }
-                });
-            }
-        });
-    }
-
-    private void updateSignedInMenu(String login) {
-        status.setText("Signed in as " + login);
-        signIn.setDisable(true);
-        signOut.setDisable(false);
-    }
-
-    private boolean currentSession(long version) {
-        return !closed && version == sessionVersion;
-    }
-
-    private void applyAccess(SessionManager.Update update) {
-        account = update.access();
-        needsSignIn = account == null;
-        notice.set(update.notice());
-        if (account != null) {
-            scheduleExpiry();
-        }
-    }
-
-    private void scheduleExpiry() {
-        long millis = Math.max(1, java.time.Duration.between(Instant.now(), account.expiresAt()).toMillis());
-        scheduleSessionTick(Duration.millis(millis));
-    }
-
-    private void scheduleSessionTick(Duration delay) {
-        expiry.setDuration(delay);
-        expiry.setOnFinished(event -> expireSession());
+    private SessionCoordinator.ScheduledTick scheduleSessionTick(java.time.Duration delay, Runnable action) {
+        expiry.stop();
+        expiry.setDuration(Duration.millis(Math.max(1, delay.toMillis())));
+        expiry.setOnFinished(event -> action.run());
         expiry.playFromStart();
-    }
-
-    private void expireSession() {
-        if (workspace != null) {
-            account = null;
-            needsSignIn = true;
-            renewSession();
-            return;
-        }
-        if (account == null) {
-            return;
-        }
-        needsSignIn = true;
-        account = new Account("", account.expiresAt(), account.id(), account.login());
-        status.setText("Signed in as " + account.login() + " (sign in required for sync)");
-        signIn.setDisable(false);
-        signOut.setDisable(false);
-    }
-
-    private void renewSession() {
-        long version = sessionVersion;
-        sessionWorker.execute(() -> {
-            try {
-                var update = sessionManager.renew();
-                Platform.runLater(() -> {
-                    if (!currentSession(version)) return;
-                    if (update.workspace() == null) {
-                        showSignedOut(update.notice());
-                    } else {
-                        applyAccess(update);
-                        if (account == null && update.canRenew()) {
-                            scheduleSessionTick(Duration.seconds(
-                                    Math.max(1, update.retryAfterSeconds())));
-                        }
-                    }
-                });
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            } catch (IllegalStateException ex) {
-                Platform.runLater(() -> {
-                    if (currentSession(version)) {
-                        discardWorkspace("Could not update the saved account session.");
-                    }
-                });
-            }
-        });
+        return expiry::stop;
     }
 
     private void failAndCancel(String text) { cancelAttempt(); fail(text); }
@@ -359,63 +263,11 @@ public final class AccountController implements AutoCloseable {
     }
 
     private void signOut() {
-        if (workspace == null) {
-            showSignedOut("");
-            return;
-        }
-        long version = ++sessionVersion;
-        expiry.stop();
-        account = null;
-        signOut.setDisable(true);
-        notice.set("Signing out...");
-        sessionWorker.execute(() -> {
-            try {
-                sessionManager.signOut(() -> Platform.runLater(() -> {
-                    if (currentSession(version)) {
-                        showSignedOut("");
-                    }
-                }));
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-            } catch (IllegalStateException ex) {
-                reportCleanupError(version + 1);
-            }
-        });
+        coordinator.signOut();
     }
 
     void discardWorkspace(String reason) {
-        long version = sessionVersion + 1;
-        sessionWorker.execute(() -> {
-            try {
-                sessionManager.discard();
-            } catch (IllegalStateException ex) {
-                reportCleanupError(version);
-            }
-        });
-        showSignedOut(reason);
-    }
-
-    private void reportCleanupError(long version) {
-        Platform.runLater(() -> {
-            if (currentSession(version)) {
-                notice.set("Could not remove the saved account session.");
-            }
-        });
-    }
-
-    private void showSignedOut(String reason) {
-        cancelAttempt();
-        sessionVersion++;
-        openingWorkspace = false;
-        expiry.stop();
-        account = null;
-        workspace = null;
-        needsSignIn = false;
-        notice.set(reason);
-        status.setText("Not signed in");
-        signIn.setDisable(false);
-        signOut.setDisable(true);
-        signedOut.run();
+        coordinator.discardWorkspace(reason);
     }
 
     private void cancelAttempt() {
@@ -443,26 +295,11 @@ public final class AccountController implements AutoCloseable {
     }
 
     public void closeAfterSessionWork(Runnable afterSessionWork) {
-        if (closed) {
+        if (coordinator.isClosed()) {
             return;
         }
-        closed = true;
         cancelAttempt();
-        expiry.stop();
-        account = null;
-        needsSignIn = false;
-        if (sessionManager != null) {
-            sessionWorker.execute(() -> {
-                try {
-                    sessionManager.close();
-                } finally {
-                    afterSessionWork.run();
-                }
-            });
-        } else {
-            afterSessionWork.run();
-        }
-        sessionWorker.shutdown();
+        coordinator.closeAfterSessionWork(afterSessionWork);
         workers.shutdown();
         Thread cleanup = new Thread(() -> {
             try {

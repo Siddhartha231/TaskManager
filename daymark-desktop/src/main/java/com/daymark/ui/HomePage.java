@@ -15,7 +15,7 @@ public final class HomePage extends BorderPane {
         title.setId("homeTitle");
         title.getStyleClass().add("app-title");
 
-        Label description = new Label("Offline-first task manager synced to your Daymark account.");
+        Label description = new Label("Offline-first task manager for your Daymark account.");
         description.setId("homeDescription");
         description.getStyleClass().add("status-label");
         description.setWrapText(true);

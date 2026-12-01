@@ -9,17 +9,18 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Label;
 import javafx.scene.layout.BorderPane;
 
+import java.util.function.Consumer;
+
 /**
  * Top-level application shell that switches between the signed-out home page and
  * the signed-in account's TaskBrowser.
  */
 public final class DaymarkShell extends BorderPane {
-    private final DatabaseManager db;
     private final AccountController accountController;
     private final HomePage homePage;
+    private TaskBrowser currentBrowser;
 
     public DaymarkShell(DatabaseManager db, AccountController accountController) {
-        this.db = db;
         this.accountController = accountController;
         this.homePage = new HomePage(accountController);
 
@@ -34,23 +35,35 @@ public final class DaymarkShell extends BorderPane {
         setBottom(notice);
         Theme.apply(this);
 
-        accountController.setWorkspaceCallbacks(this::onSignedIn, this::onSignedOut);
-    }
+        WorkspaceCoordinator coordinator = new WorkspaceCoordinator(db, accountController::discardWorkspace,
+                new WorkspaceHost() {
+                    @Override
+                    public void openBrowser(TaskService service) {
+                        currentBrowser = new TaskBrowser(service, accountController);
+                        setCenter(currentBrowser);
+                    }
 
-    private void onSignedIn(Workspace account) {
-        try {
-            TaskService accountService = new TaskService(new SyncingTaskRepository(db, account.id()));
-            setCenter(new TaskBrowser(accountService, accountController));
-        } catch (IllegalStateException ex) {
-            accountController.discardWorkspace("");
-            showWorkspaceError("Could not open the account workspace: " + ex.getMessage());
-        }
-    }
+                    @Override
+                    public void closeBrowser() {
+                        if (currentBrowser != null) {
+                            currentBrowser.close();
+                            currentBrowser = null;
+                        }
+                    }
 
-    private void onSignedOut() {
-        homePage.refreshTheme();
-        Theme.apply(this);
-        setCenter(homePage);
+                    @Override
+                    public void showHome() {
+                        homePage.refreshTheme();
+                        Theme.apply(DaymarkShell.this);
+                        setCenter(homePage);
+                    }
+
+                    @Override
+                    public void showWorkspaceError(String message) {
+                        DaymarkShell.this.showWorkspaceError(message);
+                    }
+                });
+        accountController.setWorkspaceCallbacks(coordinator::onSignedIn, coordinator::onSignedOut);
     }
 
     private void showWorkspaceError(String message) {
@@ -63,5 +76,40 @@ public final class DaymarkShell extends BorderPane {
         error.setContentText(message);
         Theme.apply(error);
         error.show();
+    }
+
+    interface WorkspaceHost {
+        void openBrowser(TaskService service);
+        void closeBrowser();
+        void showHome();
+        void showWorkspaceError(String message);
+    }
+
+    static final class WorkspaceCoordinator {
+        private final DatabaseManager db;
+        private final Consumer<String> discardWorkspace;
+        private final WorkspaceHost host;
+
+        WorkspaceCoordinator(DatabaseManager db, Consumer<String> discardWorkspace, WorkspaceHost host) {
+            this.db = db;
+            this.discardWorkspace = discardWorkspace;
+            this.host = host;
+        }
+
+        void onSignedIn(Workspace account) {
+            host.closeBrowser();
+            try {
+                TaskService accountService = new TaskService(new SyncingTaskRepository(db, account.id()));
+                host.openBrowser(accountService);
+            } catch (IllegalStateException ex) {
+                discardWorkspace.accept("");
+                host.showWorkspaceError("Could not open the account workspace: " + ex.getMessage());
+            }
+        }
+
+        void onSignedOut() {
+            host.closeBrowser();
+            host.showHome();
+        }
     }
 }
