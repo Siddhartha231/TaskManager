@@ -34,11 +34,22 @@ class IcsExporterTest {
                 + "UID:daymark-task-7-20250314@daymark\r\n"
                 + "DTSTAMP:20250312T150000Z\r\n"
                 + "DTSTART;VALUE=DATE:20250314\r\n"
+                + "DTEND;VALUE=DATE:20250315\r\n"
                 + "SUMMARY:Finish lab 4\r\n"
                 + "DESCRIPTION:due friday\r\n"
                 + "PRIORITY:1\r\n"
                 + "END:VEVENT\r\n"
                 + "END:VCALENDAR\r\n", ics);
+    }
+
+    @Test
+    void testLastSupportedDayUsesAOneDayDuration() {
+        String ics = IcsExporter.toIcs(List.of(
+                task(1, "Last day", null, LocalDate.of(9999, 12, 31), false, Recurrence.NONE)), now);
+
+        assertTrue(ics.contains("DTSTART;VALUE=DATE:99991231\r\n"));
+        assertTrue(ics.contains("DURATION:P1D\r\n"));
+        assertFalse(ics.contains("DTEND"));
     }
 
     @Test
@@ -58,7 +69,6 @@ class IcsExporterTest {
         assertEquals(List.of(tasks.get(1), tasks.get(2)), IcsExporter.exportable(tasks));
         assertTrue(result.content().contains("DTSTART;VALUE=DATE:00010101\r\n"));
         assertTrue(result.content().contains("DTSTART;VALUE=DATE:99991231\r\n"));
-        assertFalse(result.content().contains("DTEND"));
         assertFalse(result.content().contains("Year zero"));
         assertFalse(result.content().contains("Far future"));
     }

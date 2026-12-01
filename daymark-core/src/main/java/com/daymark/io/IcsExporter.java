@@ -70,8 +70,14 @@ public class IcsExporter {
             // the calendar uses the UID to tell events apart
             line(sb, "UID:daymark-task-" + task.id() + "-" + DATE.format(due) + "@daymark");
             line(sb, "DTSTAMP:" + STAMP.format(now));
-            // RFC 5545 gives a DATE-valued event without DTEND a duration of one day.
             line(sb, "DTSTART;VALUE=DATE:" + DATE.format(due));
+            // Outlook needs an explicit end or duration. The exclusive end must fit in a four-digit year.
+            LocalDate end = due.plusDays(1);
+            if (TaskValidation.isSupportedDueDate(end)) {
+                line(sb, "DTEND;VALUE=DATE:" + DATE.format(end));
+            } else {
+                line(sb, "DURATION:P1D");
+            }
             line(sb, "SUMMARY:" + escape(task.title()));
             if (task.description() != null) {
                 line(sb, "DESCRIPTION:" + escape(task.description()));
