@@ -82,27 +82,48 @@ Use temporary SQLite fixtures and real PostgreSQL integration tests to cover mig
 
 ## Desktop durable queue
 
-Desktop SQLite schema version 1 assigns a persistent task UUID to each existing
-row while preserving its integer ID and stored task fields. The device-only
-workspace remains available without signing in. A linked workspace is identified
-by the validated API origin and Daymark account UUID. Closing the app, signing
-out, or reaching token expiry returns the desktop to the device-only workspace
-until sign-in. The linked rows and pending operations stay in SQLite.
+Desktop SQLite schema version 1 moves tasks into `task_rows`, replaces `tasks`
+with an empty placeholder view, and assigns a persistent task UUID to each
+existing row while preserving its integer ID and stored task fields. Downgrading
+to an older desktop build is unsupported: older builds fail closed at startup on
+the placeholder view rather than reading hidden linked rows or bypassing the
+outbox. The device-only workspace remains available without signing in. A linked
+workspace is identified by the validated API origin and Daymark account UUID.
+Closing the app, signing out, or reaching token expiry returns the desktop to
+the device-only workspace until sign-in. The linked rows and pending operations
+stay in SQLite.
 
-The upload preview shows the destination, the selected local tasks and rows
-that need correction. Confirming moves the selection into the account workspace
-and queues eligible creates together. An invalid legacy date stays visible in
-the linked workspace and enters the queue when it is corrected or cleared.
+Desktop write transactions keep JDBC autocommit enabled and own transaction
+boundaries explicitly with SQL `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK`. If
+beginning a transaction fails (for example, on a busy lock), nothing is left
+open and the database manager stays usable for subsequent writes.
+
+The upload preview shows the destination, the selected local tasks, rows that
+need correction, and any repeating parent/next-occurrence pairs, with an option
+to exclude completed rows in bulk. Confirming moves the selection into the
+account workspace and queues eligible creates together. When a selection
+contains both a repeating parent and its live device-only next occurrence, the
+user must choose either to stop repeating the completed parent (linking it with
+recurrence `NONE` in both the row and its queued create) or to keep the
+completed parent on the device. An invalid legacy row stays visible in the
+linked workspace and enters the queue when its issue is corrected or cleared.
 Independently migrated copies can have different UUIDs, so review the selection
 before linking a second copy.
 
 For a linked workspace, each local write and its API request envelope commit
 together. The outbox stores a separate operation UUID, the API method and path,
 the original UTF-8 body, and the SQLite sequence for replay in order. Deleting a
-task hides it locally, and Undo creates a new task with a fresh UUID. A linked
-recurring completion queues a parent update. Its next occurrence will come
-from the server change feed when delivery and pull are implemented. Device-only
-recurrence still creates a local successor in the same transaction.
+task hides it locally, and Undo copies the hidden row's stored columns verbatim
+(including raw `created_at` and `due_date`) with a new local ID and a fresh
+UUID, preserving any upload block and queuing a create only when unblocked.
+
+Linked recurrence is server-owned: completing a linked recurring task validates
+that the next due date is in range (unless the task is upload-blocked) and
+queues only the parent update, leaving successor creation to the server change
+feed when delivery and pull are implemented. In the device-only workspace,
+completing a repeating task creates at most one local successor per parent in
+the same transaction, which changes earlier behavior where marking a task
+undone and done again could create another successor.
 
 This slice persists requests locally. Network delivery, receipt application,
 and pull processing are follow-up work.
