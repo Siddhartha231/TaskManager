@@ -44,7 +44,7 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 
 ## What it does
 
-- Sign in with GitHub to open your Daymark account's tasks. Restarting Daymark reopens the same workspace, even offline, while access-token renewal runs in the background. Sign out returns you to the home page and keeps your local tasks and queued edits for the next sign-in. If the OS credential store is unavailable, Daymark tells you that sign-in lasts only for the current run.
+- Sign in with GitHub to open your Daymark account's tasks. Restarting Daymark reopens the same workspace, even offline, while access-token renewal runs in the background (honoring `Retry-After` on `429`/`503` responses, defaulting to 30 seconds). Sign out hides the workspace immediately, deletes the local grant, and returns you to the home page while keeping your local tasks and queued edits for the next sign-in. If the OS credential store is unavailable, Daymark tells you that sign-in lasts only for the current run. A single-instance lock (`daymark.lock` in the app-data directory) prevents two desktop windows from opening the same profile concurrently; a second launch exits with a message without modifying the database or credentials. (Network sync is not yet implemented; edits stay queued locally.)
 - Separate task lists and outboxes per account and server origin on the same computer
 - Create, edit and delete tasks in your signed-in account
 - Due dates anywhere from `0001-01-01` through `9999-12-31`, the same range the Daymark API
@@ -126,9 +126,9 @@ Daymark stores its database at `%LOCALAPPDATA%\Daymark\daymark.db` on Windows
 `$XDG_DATA_HOME/daymark/daymark.db` on Linux when that variable is an absolute
 path (otherwise `~/.local/share/daymark/daymark.db`).
 
-Every task belongs to a signed-in Daymark account. Daymark initializes a missing
+Every task belongs to a signed-in Daymark account. Daymark acquires an OS file lock at `daymark.lock` in the same app-data directory before opening `daymark.db` or credentials, and initializes a missing
 or empty database. If the file has an older or unknown schema, startup reports
-an error and leaves the file untouched.
+an error and leaves the file untouched. See the [Windows Credential Manager manual checklist](docs/AUTH-CONTRACT.md#windows-credential-manager-manual-checklist) for manual native keyring verification steps.
 
 ## Building application images from source
 
