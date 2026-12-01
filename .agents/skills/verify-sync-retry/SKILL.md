@@ -1,6 +1,6 @@
 ---
 name: verify-sync-retry
-description: Verify Daymark outbound synchronization, lost acknowledgments, idempotent retries, and durable outbox acknowledgment using disposable test fixtures. Use for Lesson 14 outbound push, acknowledgment, retry/backoff, terminal conflict, or account-isolation review.
+description: Verify Daymark outbound synchronization, lost acknowledgments, idempotent retries, and durable outbox acknowledgment using disposable test fixtures. Use for Phase 2 outbound push, acknowledgment, retry/backoff, terminal conflict, or account-isolation review.
 ---
 
 # Verify Daymark sync retry
@@ -28,7 +28,7 @@ Verify that the automated test suite exercises the complete lost-acknowledgment 
 8. **Retry identically:** Retry delivery from the reopened database and assert on the wire that `Idempotency-Key` (`operation_uuid`), HTTP method, request path, and request body bytes are byte-for-byte identical to attempt 1.
 9. **Replay stored receipt:** Verify the server returns the stored `201` receipt bytes without re-executing the mutation.
 10. **Verify single server effect:** Confirm exactly one logical task row, one `operation_receipts` row for that `operation_uuid`, and one create event exist on the server.
-11. **Verify transactional acknowledgment:** Confirm `applyAcknowledgment` deletes the matching `sync_outbox` row (cascading to `sync_outbox_delivery`) and records the confirmed version and payload in `sync_confirmed_tasks` inside `DatabaseManager.write(...)`.
+11. **Verify transactional acknowledgment:** Confirm `SQLiteOutboxStore.acknowledge` deletes the matching `sync_outbox` row (cascading to `sync_outbox_delivery`) and records the confirmed version and payload in `sync_confirmed_tasks` inside `DatabaseManager.write(...)`.
 12. **Verify pull cursor immutability:** Confirm `sync_accounts.pull_cursor` is completely unchanged before and after POST, PUT, and DELETE acknowledgments.
 13. **Verify newer local edits remain intact:** Confirm that if a newer `PUT` or `DELETE` is queued in `sync_outbox` for the same `task_uuid` while the `POST` is in flight, acknowledging the `POST` updates `sync_confirmed_tasks` and clears only the `POST`, leaving the newer outbox operation `'pending'` and preserving the newer local values in `task_rows`.
 

@@ -134,9 +134,15 @@ with `provisional_of = NULL` and queues a `POST`.
 
 While an account workspace is open, its outbound worker sends pending requests
 in SQLite sequence order. It sends the original method, path, body and operation
-UUID as the idempotency key. Error responses are capped at 64 KiB. Successful
-write receipts can also echo the request body with a bounded allowance for
-server fields. Each successful receipt removes the acknowledged
+UUID as the idempotency key. Error responses and `DELETE` receipts are capped at
+64 KiB (`SyncLimits.MIN_RECEIPT_BYTES`). Because the server can store and replay
+receipts with non-ASCII and control characters escaped as 6-byte `\uXXXX`
+sequences (and 12-byte surrogate pairs for 4-byte UTF-8 supplementary
+characters), successful `POST` and `PUT` receipts are bounded by
+`SyncLimits.maxReceiptBytes(requestBodyBytes)` in `daymark-core`: up to
+`6 * requestBodyBytes` plus a 4 KiB allowance for server-added fields, floored at
+64 KiB and capped at `SyncLimits.MAX_RECEIPT_BYTES` (derived from the 2 MiB
+`SyncLimits.MAX_REQUEST_BYTES` ceiling). Each successful receipt removes the acknowledged
 envelope and records the confirmed task or tombstone in one transaction. A
 newer confirmed version or a remaining operation for that task protects the
 local view from an older receipt. Push never advances the pull cursor.
