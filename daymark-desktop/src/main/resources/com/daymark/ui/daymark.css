@@ -72,6 +72,12 @@
     -fx-text-fill: -dm-muted;
 }
 
+/* a form's own validation message, e.g. a due date outside the supported range */
+.field-error {
+    -fx-text-fill: -dm-danger;
+    -fx-wrap-text: true;
+}
+
 /* ---------- menu bar ---------- */
 
 .menu-bar {

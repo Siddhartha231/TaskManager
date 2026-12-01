@@ -1,5 +1,6 @@
 package com.daymark.server;
 
+import com.daymark.domain.TaskValidation;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpStatus;
 import tools.jackson.databind.JsonNode;
@@ -92,6 +93,20 @@ class TaskWriteTest {
         assertTrue(TaskWrite.supportedDueDate(TaskWrite.MAX_DUE_DATE));
         assertFalse(TaskWrite.supportedDueDate(TaskWrite.MIN_DUE_DATE.minusDays(1)));
         assertFalse(TaskWrite.supportedDueDate(TaskWrite.MAX_DUE_DATE.plusDays(1)));
+    }
+
+    // The range is defined once in daymark-core so the desktop and the server cannot drift apart.
+    @Test
+    void supportedDueDateIsTheSharedCoreRangeAndTheErrorTextIsUnchanged() {
+        assertEquals(TaskValidation.MIN_DUE_DATE, TaskWrite.MIN_DUE_DATE);
+        assertEquals(TaskValidation.MAX_DUE_DATE, TaskWrite.MAX_DUE_DATE);
+        for (LocalDate date : List.of(LocalDate.MIN, LocalDate.of(0, 12, 31), LocalDate.of(1, 1, 1),
+                LocalDate.of(2000, 2, 29), LocalDate.of(9999, 12, 31), LocalDate.of(10000, 1, 1), LocalDate.MAX)) {
+            assertEquals(TaskValidation.isSupportedDueDate(date), TaskWrite.supportedDueDate(date), date.toString());
+        }
+        assertEquals("due_date", TaskWrite.DUE_DATE_OUT_OF_RANGE.field());
+        assertEquals("out_of_range", TaskWrite.DUE_DATE_OUT_OF_RANGE.code());
+        assertEquals("Use a date from 0001-01-01 through 9999-12-31.", TaskWrite.DUE_DATE_OUT_OF_RANGE.message());
     }
 
     private static void assertDueDateError(JsonNode body, UUID target, String code) {

@@ -20,9 +20,11 @@ import javafx.scene.control.Menu;
 import javafx.scene.control.MenuBar;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.SeparatorMenuItem;
+import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
+import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.control.Tooltip;
 import javafx.scene.input.KeyCode;
@@ -46,10 +48,18 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
+
+import static com.daymark.domain.TaskValidation.DUE_DATE_RANGE;
+import static com.daymark.domain.TaskValidation.hasUnsupportedDueDate;
 
 public class TaskBrowser extends BorderPane {
 
-    private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/yyyy");
+    // "uuuu" is the year as stored, so a legacy year 0 shows as 0000 rather than as 0001
+    private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("MM/dd/uuuu");
+
+    // marks a row whose stored due date is outside the shared range (see the cell factory below)
+    private static final String UNSUPPORTED_DATE_MARKER = " \u26a0";
 
     private final TaskService service;
     private final AccountController accountController;
@@ -66,6 +76,7 @@ public class TaskBrowser extends BorderPane {
 
     // bottom right: says what just happened, with an Undo button after a delete
     private final Label statusLabel = new Label();
+    private final Button importDetailsButton = new Button("Import Details");
     private final Button undoButton = new Button("Undo");
 
     public TaskBrowser(TaskService service) {
@@ -218,6 +229,24 @@ public class TaskBrowser extends BorderPane {
             LocalDate due = data.getValue().dueDate();
             return new SimpleStringProperty(due == null ? "" : DATE_FORMAT.format(due));
         });
+        // a stored date outside the shared range can only come from a row written by an earlier
+        // version. It is kept and shown as stored, with a marker so the user can find and fix it.
+        dueCol.setCellFactory(column -> new TableCell<>() {
+            @Override
+            protected void updateItem(String text, boolean empty) {
+                super.updateItem(text, empty);
+                TableRow<?> row = getTableRow();
+                Object item = row == null ? null : row.getItem();
+                if (empty || text == null || !(item instanceof Task task) || !hasUnsupportedDueDate(task)) {
+                    setText(text);
+                    setTooltip(null);
+                    return;
+                }
+                setText(text + UNSUPPORTED_DATE_MARKER);
+                setTooltip(new Tooltip("This due date is outside " + DUE_DATE_RANGE + ". Daymark keeps it as stored, "
+                        + "but the task cannot be changed or synced until you edit it and change or clear the date."));
+            }
+        });
         dueCol.setPrefWidth(120);
 
         TableColumn<Task, String> priorityCol = new TableColumn<>("Priority");
@@ -316,7 +345,12 @@ public class TaskBrowser extends BorderPane {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel, undoButton);
+        importDetailsButton.setId("importDetailsButton");
+        importDetailsButton.setVisible(false);
+        importDetailsButton.managedProperty().bind(importDetailsButton.visibleProperty());
+
+        HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel,
+                importDetailsButton, undoButton);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(10, 15, 15, 15));
         return bar;
@@ -432,13 +466,19 @@ public class TaskBrowser extends BorderPane {
         if (selected == null) {
             return;
         }
-        if (selected.done()) {
-            service.markUndone(selected.id());
-        } else {
-            service.markDone(selected.id());
-            if (selected.recurrence() != Recurrence.NONE) {
-                showStatus("Done - the next \"" + selected.title() + "\" has been added");
+        try {
+            if (selected.done()) {
+                service.markUndone(selected.id());
+            } else {
+                service.markDone(selected.id());
+                if (selected.recurrence() != Recurrence.NONE) {
+                    showStatus("Done - the next \"" + selected.title() + "\" has been added");
+                }
             }
+        } catch (IllegalArgumentException ex) {
+            // a stored date outside the shared range, or a completion whose next occurrence
+            // would fall beyond 9999-12-31: explain and leave the task as it was
+            showError(ex.getMessage());
         }
         loadTasks();
     }
@@ -509,19 +549,40 @@ public class TaskBrowser extends BorderPane {
     void importCsv(File file) {
         try {
             List<Task> tasks = CsvTasks.fromCsv(Files.readString(file.toPath(), StandardCharsets.UTF_8));
-            int imported = service.importTasks(tasks);
+            TaskService.ImportResult result = service.importTasks(tasks);
             loadTasks();
-            int skipped = tasks.size() - imported;
-            if (skipped == 0) {
-                showStatus("Imported " + imported + " tasks");
+            String summary = "Imported " + result.imported() + " tasks";
+            if (result.skipped() == 0) {
+                showStatus(summary);
             } else {
-                showStatus("Imported " + imported + " tasks, skipped " + skipped + " with a missing or too long title");
+                showStatus(summary + ", skipped " + result.skipped());
+                importDetailsButton.setOnAction(event -> showImportDetails(result));
+                importDetailsButton.setVisible(true);
             }
         } catch (IOException ex) {
             showError("Could not read " + file.getName() + ": " + ex.getMessage());
         } catch (IllegalArgumentException ex) {
             showError(ex.getMessage());
         }
+    }
+
+    private void showImportDetails(TaskService.ImportResult result) {
+        String rows = result.rejected().stream()
+                .map(row -> "Row " + row.row() + " (\"" + row.title() + "\"): " + row.reason())
+                .collect(Collectors.joining("\n"));
+        TextArea details = new TextArea(rows);
+        details.setId("importDetails");
+        details.setEditable(false);
+        details.setWrapText(true);
+        details.setPrefRowCount(8);
+
+        Alert alert = new Alert(Alert.AlertType.INFORMATION);
+        alert.initOwner(getScene().getWindow());
+        alert.setTitle("CSV Import Details");
+        alert.setHeaderText("Skipped CSV rows");
+        alert.getDialogPane().setContent(details);
+        Theme.apply(alert);
+        alert.showAndWait();
     }
 
     void exportCsv(File file) {
@@ -535,9 +596,19 @@ public class TaskBrowser extends BorderPane {
 
     void exportIcs(File file) {
         try {
-            int exported = IcsExporter.exportable(allTasks).size();
-            Files.writeString(file.toPath(), IcsExporter.toIcs(allTasks, Instant.now()), StandardCharsets.UTF_8);
-            showStatus("Exported " + exported + " unfinished tasks with due dates to " + file.getName());
+            IcsExporter.ExportResult result = IcsExporter.export(allTasks, Instant.now());
+            Files.writeString(file.toPath(), result.content(), StandardCharsets.UTF_8);
+            String summary = "Exported " + result.exported() + " unfinished tasks with due dates to " + file.getName();
+            int skipped = result.skippedUnsupportedDates();
+            if (skipped == 1) {
+                summary += ". 1 task with a date calendars cannot represent was not exported.";
+            } else if (skipped > 1) {
+                summary += ". " + skipped + " tasks with dates calendars cannot represent were not exported.";
+            }
+            showStatus(summary);
+            if (skipped > 0) {
+                statusLabel.setTooltip(new Tooltip(summary));
+            }
         } catch (IOException ex) {
             showError("Could not write " + file.getName() + ": " + ex.getMessage());
         }
@@ -593,6 +664,9 @@ public class TaskBrowser extends BorderPane {
     // a new message replaces the old one, and only a delete shows the Undo button
     private void showStatus(String message) {
         statusLabel.setText(message);
+        statusLabel.setTooltip(null);
+        importDetailsButton.setVisible(false);
+        importDetailsButton.setOnAction(null);
         undoButton.setVisible(false);
     }
 
