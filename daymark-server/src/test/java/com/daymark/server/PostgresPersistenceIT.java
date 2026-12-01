@@ -86,11 +86,12 @@ class PostgresPersistenceIT {
     @Test
     void freshDatabaseIsInitializedByTheProductionFlywayMigration() throws SQLException {
         var result = flyway().migrate();
-        assertEquals(2, result.migrationsExecuted);
-        assertEquals("2", result.targetSchemaVersion);
+        assertEquals(3, result.migrationsExecuted);
+        assertEquals("3", result.targetSchemaVersion);
         assertTrue(flyway().validateWithResult().validationSuccessful);
 
-        assertEquals(Set.of("accounts", "account_change_counters", "change_events", "tasks", "operation_receipts", "flyway_schema_history"),
+        assertEquals(Set.of("accounts", "account_change_counters", "change_events", "tasks", "operation_receipts",
+                        "device_grants", "flyway_schema_history"),
                 Set.copyOf(strings("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")));
         assertEquals(List.of("tasks_live_account_id_idx"),
                 strings("SELECT indexname FROM pg_indexes WHERE tablename = 'tasks' AND indexdef LIKE '%WHERE (deleted_at IS NULL)%'"));
@@ -211,7 +212,7 @@ class PostgresPersistenceIT {
                 assertTrue(store.findEventsAfter(account, 2, 10).isEmpty());
             }
         }
-        assertEquals(2L, count("SELECT count(*) FROM flyway_schema_history WHERE success"));
+        assertEquals(3L, count("SELECT count(*) FROM flyway_schema_history WHERE success"));
     }
 
     // ---------------------------------------------------------------- repository reads

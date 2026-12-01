@@ -52,6 +52,9 @@ class SentryWebTest {
     private AccountRepository accounts;
 
     @MockitoBean
+    private DeviceGrantRepository deviceGrants;
+
+    @MockitoBean
     private TaskQueryService service;
 
     @MockitoBean
