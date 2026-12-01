@@ -43,6 +43,9 @@ class OpenApiDocumentationTest {
     @MockitoBean
     private AccountRepository accounts;
 
+    @MockitoBean
+    private DeviceGrantRepository deviceGrants;
+
     @Autowired
     private MockMvc mvc;
 

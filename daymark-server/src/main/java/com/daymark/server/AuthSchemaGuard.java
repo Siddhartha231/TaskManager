@@ -5,7 +5,7 @@ import org.flywaydb.core.api.MigrationVersion;
 import org.springframework.jdbc.core.simple.JdbcClient;
 
 final class AuthSchemaGuard {
-    private static final MigrationVersion REQUIRED_SCHEMA = MigrationVersion.fromVersion("2");
+    private static final MigrationVersion REQUIRED_SCHEMA = MigrationVersion.fromVersion("3");
 
     private AuthSchemaGuard() {
     }
@@ -24,6 +24,11 @@ final class AuthSchemaGuard {
                 .query(Boolean.class).single();
         if (!accountsExist) {
             throw new IllegalStateException("Daymark authentication requires the public.accounts table.");
+        }
+        boolean deviceGrantsExist = jdbc.sql("SELECT to_regclass('public.device_grants') IS NOT NULL")
+                .query(Boolean.class).single();
+        if (!deviceGrantsExist) {
+            throw new IllegalStateException("Daymark authentication requires the public.device_grants table.");
         }
     }
 }
