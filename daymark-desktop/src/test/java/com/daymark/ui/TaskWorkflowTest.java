@@ -21,6 +21,7 @@ import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.TableCell;
 import javafx.scene.control.TableView;
+import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
 import javafx.scene.input.KeyCode;
 import javafx.stage.Screen;
@@ -551,21 +552,34 @@ class TaskWorkflowTest {
                 + "Finish lab 4,2026-03-14\n"
                 + "Year zero,0000-02-29\n"
                 + "Last day,9999-12-31\n"
-                + "Far future,+10000-01-01\n");
+                + "Signed year,+10000-01-01\n"
+                + "Slash year zero,1/1/0000\n"
+                + "Far future,10000-01-01\n");
 
         robot.interact(() -> browser.importCsv(file));
 
-        // the valid rows are in, each refused row is named with the reason
         assertEquals(List.of("Finish lab 4", "Last day"),
                 service.getAllTasks().stream().map(Task::title).toList());
         String status = robot.lookup("#statusLabel").queryAs(Label.class).getText();
-        assertTrue(status.startsWith("Imported 2 tasks, skipped 2: "), status);
-        assertTrue(status.contains("row 2 (\"Year zero\"): " + TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), status);
-        assertTrue(status.contains("row 4 (\"Far future\"): " + TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE), status);
+        assertEquals("Imported 2 tasks, skipped 4", status);
+
+        robot.clickOn("#importDetailsButton");
+        TextArea details = (TextArea) waitFor(robot, "#importDetails").node();
+        String reason = TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE;
+        assertEquals(List.of(
+                "Row 2 (\"Year zero\"): " + reason,
+                "Row 4 (\"Signed year\"): " + reason,
+                "Row 5 (\"Slash year zero\"): " + reason,
+                "Row 6 (\"Far future\"): " + reason), details.getText().lines().toList());
+        clickDialogButton(robot, ButtonType.OK);
     }
 
     @Test
-    void testExportCalendarFile(FxRobot robot, @TempDir Path folder) throws IOException {
+    void testExportCalendarFile(FxRobot robot, @TempDir Path folder) throws Exception {
+        try (var statement = db.getConnection().createStatement()) {
+            statement.execute("INSERT INTO tasks (title, due_date, priority, done, created_at, recurrence) "
+                    + "VALUES ('Year zero', '0000-01-01', 'LOW', 0, '2024-01-01T09:00:00', 'NONE')");
+        }
         robot.clickOn("#quickAddField").write("essay due 2030-03-14 !high");
         robot.push(KeyCode.ENTER);
         addTask(robot, "No due date");
@@ -577,6 +591,9 @@ class TaskWorkflowTest {
         assertTrue(ics.contains("SUMMARY:essay"));
         assertTrue(ics.contains("DTSTART;VALUE=DATE:20300314"));
         assertFalse(ics.contains("No due date"));
+        assertFalse(ics.contains("Year zero"));
+        String status = robot.lookup("#statusLabel").queryAs(Label.class).getText();
+        assertTrue(status.contains("1 task with a date calendars cannot represent was not exported."), status);
     }
 
     private void addTask(FxRobot robot, String title) {

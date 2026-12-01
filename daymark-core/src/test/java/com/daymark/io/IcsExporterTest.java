@@ -34,12 +34,33 @@ class IcsExporterTest {
                 + "UID:daymark-task-7-20250314@daymark\r\n"
                 + "DTSTAMP:20250312T150000Z\r\n"
                 + "DTSTART;VALUE=DATE:20250314\r\n"
-                + "DTEND;VALUE=DATE:20250315\r\n"
                 + "SUMMARY:Finish lab 4\r\n"
                 + "DESCRIPTION:due friday\r\n"
                 + "PRIORITY:1\r\n"
                 + "END:VEVENT\r\n"
                 + "END:VCALENDAR\r\n", ics);
+    }
+
+    @Test
+    void testDateBoundariesAndUnsupportedDateCount() {
+        List<Task> tasks = List.of(
+                task(1, "Year zero", null, LocalDate.of(0, 1, 1), false, Recurrence.NONE),
+                task(2, "First day", null, LocalDate.of(1, 1, 1), false, Recurrence.NONE),
+                task(3, "Last day", null, LocalDate.of(9999, 12, 31), false, Recurrence.DAILY),
+                task(4, "Far future", null, LocalDate.of(10000, 1, 1), false, Recurrence.NONE),
+                task(5, "Completed", null, LocalDate.of(0, 1, 1), true, Recurrence.NONE),
+                task(6, "Undated", null, null, false, Recurrence.NONE));
+
+        IcsExporter.ExportResult result = IcsExporter.export(tasks, now);
+
+        assertEquals(2, result.exported());
+        assertEquals(2, result.skippedUnsupportedDates());
+        assertEquals(List.of(tasks.get(1), tasks.get(2)), IcsExporter.exportable(tasks));
+        assertTrue(result.content().contains("DTSTART;VALUE=DATE:00010101\r\n"));
+        assertTrue(result.content().contains("DTSTART;VALUE=DATE:99991231\r\n"));
+        assertFalse(result.content().contains("DTEND"));
+        assertFalse(result.content().contains("Year zero"));
+        assertFalse(result.content().contains("Far future"));
     }
 
     @Test

@@ -3,6 +3,9 @@ package com.daymark.io;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
+import com.daymark.domain.TaskValidation;
+import com.daymark.persistence.InMemoryTaskRepository;
+import com.daymark.service.TaskService;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDate;
@@ -119,25 +122,42 @@ class CsvTasksTest {
     }
 
     @Test
-    void testOutOfRangeDatesAreKeptForTheServiceToRejectInsteadOfBeingDropped() {
-        // the file layer only reads; quietly turning an unsupported date into "no date" would
-        // change the user's data, so the value is passed on and TaskService refuses that row
+    void testImportRejectsRecognizableOutOfRangeDatesByRow() {
         String csv = "title,due_date\n"
                 + "Year zero,0000-02-29\n"
                 + "Signed beyond the range,+10000-01-01\n"
-                + "Unsigned five-digit year,10000-01-01\n";
+                + "Unsigned five-digit year,10000-01-01\n"
+                + "Slash year zero,1/1/0000\n"
+                + "Slash date beyond the range,1/1/10000\n"
+                + "Earliest slash year,1/1/0001\n"
+                + "Two-digit zero,1/1/00\n"
+                + "Two-digit year,3/14/26\n"
+                + "Garbage date,not-a-date\n";
 
         List<Task> tasks = CsvTasks.fromCsv(csv);
+        TaskService service = new TaskService(new InMemoryTaskRepository());
+        TaskService.ImportResult result = service.importTasks(tasks);
 
-        assertEquals(3, tasks.size());
-        assertEquals(LocalDate.of(0, 2, 29), tasks.get(0).dueDate());
-        assertEquals(LocalDate.of(10000, 1, 1), tasks.get(1).dueDate());
-        // ISO dates need a sign in front of a five-digit year; without one it is not a date form
-        // the parser knows, so it falls back to no due date like any other unparseable text
-        assertNull(tasks.get(2).dueDate());
-        // a stored legacy date also survives a CSV round trip unchanged
-        assertEquals(LocalDate.of(0, 2, 29), CsvTasks.fromCsv(CsvTasks.toCsv(List.of(tasks.get(0)))).get(0).dueDate());
-        assertEquals(LocalDate.of(10000, 1, 1),
-                CsvTasks.fromCsv(CsvTasks.toCsv(List.of(tasks.get(1)))).get(0).dueDate());
+        assertEquals(4, result.imported());
+        String reason = TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE;
+        assertEquals(List.of(
+                new TaskService.ImportResult.RejectedRow(1, "Year zero", reason),
+                new TaskService.ImportResult.RejectedRow(2, "Signed beyond the range", reason),
+                new TaskService.ImportResult.RejectedRow(3, "Unsigned five-digit year", reason),
+                new TaskService.ImportResult.RejectedRow(4, "Slash year zero", reason),
+                new TaskService.ImportResult.RejectedRow(5, "Slash date beyond the range", reason)),
+                result.rejected());
+
+        List<Task> saved = service.getAllTasks();
+        assertEquals(List.of("Earliest slash year", "Two-digit zero", "Two-digit year", "Garbage date"),
+                saved.stream().map(Task::title).toList());
+        assertEquals(LocalDate.of(1, 1, 1), saved.get(0).dueDate());
+        assertEquals(LocalDate.of(2000, 1, 1), saved.get(1).dueDate());
+        assertEquals(LocalDate.of(2026, 3, 14), saved.get(2).dueDate());
+        assertNull(saved.get(3).dueDate());
+
+        List<Task> roundTrip = CsvTasks.fromCsv(CsvTasks.toCsv(tasks));
+        assertEquals(LocalDate.of(0, 2, 29), roundTrip.get(0).dueDate());
+        assertEquals(LocalDate.of(10000, 1, 1), roundTrip.get(1).dueDate());
     }
 }

@@ -7,9 +7,12 @@ import com.daymark.domain.Task;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
+
+import static java.time.temporal.ChronoField.YEAR;
 
 /**
  * Reads and writes tasks as CSV text so they can be opened in Excel / Google Sheets
@@ -19,7 +22,11 @@ import java.util.List;
 public class CsvTasks {
 
     private static final String HEADER = "title,description,due_date,priority,repeats,done,created_at";
-    private static final DateTimeFormatter US_DATE = DateTimeFormatter.ofPattern("M/d/yyyy");
+    private static final DateTimeFormatter US_DATE = DateTimeFormatter.ofPattern("M/d/uuuu");
+    private static final DateTimeFormatter US_SHORT_YEAR = new DateTimeFormatterBuilder()
+            .appendPattern("M/d/")
+            .appendValueReduced(YEAR, 2, 2, 2000)
+            .toFormatter();
 
     public static String toCsv(List<Task> tasks) {
         StringBuilder sb = new StringBuilder();
@@ -174,12 +181,22 @@ public class CsvTasks {
         if (text.isEmpty()) {
             return null;
         }
+        // Java's ISO parser requires a sign on expanded years. Keep these dates for range validation.
+        if (text.matches("\\d{5,}-\\d{2}-\\d{2}")) {
+            text = "+" + text;
+        }
         try {
             return LocalDate.parse(text);
         } catch (DateTimeParseException e) {
             // spreadsheets like to turn dates into 3/14/2025
+            if (text.matches("\\d{1,2}/\\d{1,2}/\\d{5,}")) {
+                int yearStart = text.lastIndexOf('/') + 1;
+                text = text.substring(0, yearStart) + "+" + text.substring(yearStart);
+            }
+            DateTimeFormatter formatter = text.matches("\\d{1,2}/\\d{1,2}/\\d{2}")
+                    ? US_SHORT_YEAR : US_DATE;
             try {
-                return LocalDate.parse(text, US_DATE);
+                return LocalDate.parse(text, formatter);
             } catch (DateTimeParseException e2) {
                 return null;
             }

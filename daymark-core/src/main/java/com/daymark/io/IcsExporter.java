@@ -3,6 +3,7 @@ package com.daymark.io;
 import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.Task;
+import com.daymark.domain.TaskValidation;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -17,12 +18,11 @@ import java.util.List;
  * Calendar can import. Each task becomes an all-day event on its due date, and a
  * repeating task becomes a repeating event.
  *
- * Only unfinished tasks that have a due date are included - a task with no date has
- * nowhere to go on a calendar.
+ * Only unfinished tasks with a supported due date are included.
  */
 public class IcsExporter {
 
-    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("yyyyMMdd");
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("uuuuMMdd");
     private static final DateTimeFormatter STAMP =
             DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC);
 
@@ -30,30 +30,48 @@ public class IcsExporter {
     public static List<Task> exportable(List<Task> tasks) {
         List<Task> result = new ArrayList<>();
         for (Task task : tasks) {
-            if (!task.done() && task.dueDate() != null) {
+            if (hasCalendarDueDate(task)) {
                 result.add(task);
             }
         }
         return result;
     }
 
+    private static boolean hasCalendarDueDate(Task task) {
+        return !task.done() && task.dueDate() != null && !TaskValidation.hasUnsupportedDueDate(task);
+    }
+
     // now is passed in (instead of calling Instant.now() here) so tests get the same output every time
     public static String toIcs(List<Task> tasks, Instant now) {
+        return export(tasks, now).content();
+    }
+
+    public record ExportResult(String content, int exported, int skippedUnsupportedDates) { }
+
+    public static ExportResult export(List<Task> tasks, Instant now) {
         StringBuilder sb = new StringBuilder();
         line(sb, "BEGIN:VCALENDAR");
         line(sb, "VERSION:2.0");
         line(sb, "PRODID:-//Daymark//Daymark Task Manager//EN");
         line(sb, "CALSCALE:GREGORIAN");
 
-        for (Task task : exportable(tasks)) {
+        int exported = 0;
+        int skippedUnsupportedDates = 0;
+        for (Task task : tasks) {
+            if (!hasCalendarDueDate(task)) {
+                if (!task.done() && TaskValidation.hasUnsupportedDueDate(task)) {
+                    skippedUnsupportedDates++;
+                }
+                continue;
+            }
+            exported++;
             LocalDate due = task.dueDate();
             line(sb, "BEGIN:VEVENT");
             // the calendar uses the UID to tell events apart
             line(sb, "UID:daymark-task-" + task.id() + "-" + DATE.format(due) + "@daymark");
             line(sb, "DTSTAMP:" + STAMP.format(now));
-            // all-day event: the end date is the day after, that's how the format wants it
+            // RFC 5545 gives a DATE-valued event without DTEND a duration of one day.
             line(sb, "DTSTART;VALUE=DATE:" + DATE.format(due));
-            line(sb, "DTEND;VALUE=DATE:" + DATE.format(due.plusDays(1)));
             line(sb, "SUMMARY:" + escape(task.title()));
             if (task.description() != null) {
                 line(sb, "DESCRIPTION:" + escape(task.description()));
@@ -66,7 +84,7 @@ public class IcsExporter {
         }
 
         line(sb, "END:VCALENDAR");
-        return sb.toString();
+        return new ExportResult(sb.toString(), exported, skippedUnsupportedDates);
     }
 
     // iCalendar priorities go from 1 (highest) to 9 (lowest)
