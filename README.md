@@ -103,11 +103,14 @@ On a Mac use Cmd instead of Ctrl.
 - **Export CSV** writes every task to a file you can open in Excel or Google Sheets.
 - **Import CSV** adds tasks from a file. It needs a header row with a `title` column;
   `description`, `due_date`, `priority`, `repeats`, `done` and `created_at` are optional.
-  Rows with a missing title or a due date outside `0001-01-01` through `9999-12-31` are skipped
-  and the status line names each skipped row and why; importing never removes existing tasks.
+  Rows with a missing title or a recognizable due date outside `0001-01-01` through
+  `9999-12-31` are skipped. The status line shows the count, and **Import Details** lists
+  each skipped data row and why. Unparseable date text is imported as a blank due date.
+  Importing leaves existing tasks in place.
 - **Export Calendar** writes a `.ics` file that Google Calendar, Outlook and Apple Calendar
-  can import. Unfinished tasks with a due date become all-day events, and repeating
-  tasks become repeating events. It's a one-time copy, not a live sync.
+  can import. Unfinished tasks with supported due dates become all-day events, and repeating
+  tasks become repeating events. The export reports how many unfinished tasks it omitted
+  because their dates were outside the supported range. The file is a one-time copy.
 
 ## Running from source
 
