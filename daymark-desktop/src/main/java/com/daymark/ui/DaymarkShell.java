@@ -148,7 +148,8 @@ public final class DaymarkShell extends BorderPane {
         void onSignedIn(Workspace account) {
             host.closeBrowser();
             try {
-                TaskService accountService = new TaskService(new SyncingTaskRepository(db, account.id(), afterCommit));
+                TaskService accountService = new TaskService(new SyncingTaskRepository(db, account.id(), afterCommit),
+                        java.time.Clock.system(TimeZonePreference.zone()));
                 host.openBrowser(accountService);
             } catch (IllegalStateException ex) {
                 discardWorkspace.accept("");

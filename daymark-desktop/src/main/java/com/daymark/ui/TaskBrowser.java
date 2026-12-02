@@ -48,6 +48,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
@@ -81,6 +82,8 @@ public class TaskBrowser extends BorderPane {
     // bottom right: says what just happened, with an Undo button after a delete
     private final Label statusLabel = new Label();
     private final Label syncStatusLabel = new Label();
+    // which time zone decides "today" on this device
+    private final Label timeZoneLabel = new Label();
     private final Button syncDetailsButton = new Button("Sync Details");
     private final Supplier<List<Issue>> syncIssues;
     private String pullIssue = "";
@@ -116,6 +119,10 @@ public class TaskBrowser extends BorderPane {
         syncDetailsButton.setVisible(false);
         syncDetailsButton.managedProperty().bind(syncDetailsButton.visibleProperty());
         syncDetailsButton.setOnAction(event -> showSyncDetails());
+        timeZoneLabel.setId("timeZoneLabel");
+        timeZoneLabel.getStyleClass().add("status-label");
+        timeZoneLabel.setTooltip(new Tooltip("Decides which day is today. Change it in View > Time Zone..."));
+        updateTimeZoneLabel();
 
         setTop(buildTopBar());
         setCenter(buildTable());
@@ -223,6 +230,7 @@ public class TaskBrowser extends BorderPane {
                 menuItem("All Tasks", shortcut(KeyCode.DIGIT2), () -> viewBox.setValue("All Tasks")),
                 menuItem("Completed", shortcut(KeyCode.DIGIT3), () -> viewBox.setValue("Completed")),
                 new SeparatorMenuItem(),
+                menuItem("Time Zone...", null, this::chooseTimeZone),
                 darkModeItem);
 
         Menu helpMenu = new Menu("Help");
@@ -311,7 +319,7 @@ public class TaskBrowser extends BorderPane {
             protected void updateItem(Task task, boolean empty) {
                 super.updateItem(task, empty);
                 getStyleClass().remove("overdue");
-                if (task != null && !empty && task.isOverdue()) {
+                if (task != null && !empty && task.isOverdue(service.today())) {
                     getStyleClass().add("overdue");
                 }
             }
@@ -381,7 +389,7 @@ public class TaskBrowser extends BorderPane {
         importDetailsButton.managedProperty().bind(importDetailsButton.visibleProperty());
 
         HBox bar = new HBox(10, addButton, editButton, doneButton, deleteButton, spacer, statusLabel,
-                importDetailsButton, undoButton, syncStatusLabel, syncDetailsButton);
+                importDetailsButton, undoButton, syncStatusLabel, syncDetailsButton, timeZoneLabel);
         bar.setAlignment(Pos.CENTER_LEFT);
         bar.setPadding(new Insets(10, 15, 15, 15));
         return bar;
@@ -450,7 +458,7 @@ public class TaskBrowser extends BorderPane {
         List<Task> visible = new ArrayList<>();
         for (Task task : allTasks) {
             if (view.equals("Today")) {
-                if (task.done() || task.dueDate() == null || task.dueDate().isAfter(LocalDate.now())) {
+                if (task.done() || task.dueDate() == null || task.dueDate().isAfter(service.today())) {
                     continue;
                 }
             } else if (view.equals("Completed")) {
@@ -502,7 +510,19 @@ public class TaskBrowser extends BorderPane {
             return;
         }
         try {
-            Task created = service.quickAdd(text);
+            Task parsed = service.parseQuickAdd(text);
+            if (service.isBeforeToday(parsed.dueDate()) && !confirmPastDate(parsed.dueDate())) {
+                // keep the text so the user can fix the date and press Enter again
+                if (!guard.isClosed()) {
+                    showStatus("Not added. Change the date and press Enter again.");
+                    quickAddField.requestFocus();
+                }
+                return;
+            }
+            if (guard.isClosed()) {
+                return;
+            }
+            Task created = service.createParsed(parsed);
             quickAddField.clear();
             showStatus("Added \"" + created.title() + "\"");
         } catch (IllegalArgumentException ex) {
@@ -513,11 +533,61 @@ public class TaskBrowser extends BorderPane {
         loadTasks();
     }
 
+    private boolean confirmPastDate(LocalDate dueDate) {
+        return PastDateQuestion.confirmed(showOwnedDialog(PastDateQuestion.dialog(dueDate)));
+    }
+
+    private void updateTimeZoneLabel() {
+        ZoneId chosen = TimeZonePreference.chosenZone();
+        timeZoneLabel.setText("Time zone: " + service.zone().getId() + (chosen == null ? " (system)" : ""));
+    }
+
+    /** View > Time Zone...: a per-device choice of which zone decides today (issue #29). */
+    private void chooseTimeZone() {
+        if (guard.isClosed()) {
+            return;
+        }
+        String systemChoice = "System default (" + ZoneId.systemDefault().getId() + ")";
+        ComboBox<String> zoneBox = new ComboBox<>();
+        zoneBox.setId("timeZoneBox");
+        zoneBox.getItems().add(systemChoice);
+        zoneBox.getItems().addAll(ZoneId.getAvailableZoneIds().stream().sorted().toList());
+        ZoneId chosen = TimeZonePreference.chosenZone();
+        zoneBox.setValue(chosen == null ? systemChoice : chosen.getId());
+        zoneBox.setVisibleRowCount(15);
+
+        Label explanation = new Label("The time zone decides which day is today on this computer: the Today view, "
+                + "overdue tasks, quick-add dates like \"fri\", and the next date of a repeating task. "
+                + "Due dates you already saved never change.");
+        explanation.setWrapText(true);
+        explanation.setMaxWidth(380);
+
+        Dialog<String> dialog = new Dialog<>();
+        dialog.setTitle("Time Zone");
+        dialog.setHeaderText("Choose the time zone for this computer");
+        dialog.getDialogPane().setId("timeZoneDialog");
+        dialog.getDialogPane().setContent(new VBox(10, explanation, zoneBox));
+        dialog.getDialogPane().getButtonTypes().addAll(ButtonType.OK, ButtonType.CANCEL);
+        dialog.setResultConverter(button -> button == ButtonType.OK ? zoneBox.getValue() : null);
+
+        Optional<String> result = showOwnedDialog(dialog);
+        if (guard.isClosed() || result.isEmpty()) {
+            return;
+        }
+        ZoneId zone = result.get().equals(systemChoice) ? null : ZoneId.of(result.get());
+        TimeZonePreference.setChosenZone(zone);
+        service.setZone(zone == null ? ZoneId.systemDefault() : zone);
+        updateTimeZoneLabel();
+        refreshTable();
+        table.refresh();
+        showStatus("Time zone set to " + service.zone().getId());
+    }
+
     private void addTask() {
         if (guard.isClosed()) {
             return;
         }
-        Optional<Task> result = showOwnedDialog(new TaskEditor(null));
+        Optional<Task> result = showOwnedDialog(new TaskEditor(null, service::today));
         if (!guard.isClosed() && result.isPresent()) {
             Task t = result.get();
             try {
@@ -539,7 +609,7 @@ public class TaskBrowser extends BorderPane {
         if (selected == null) {
             return;
         }
-        Optional<Task> result = showOwnedDialog(new TaskEditor(selected));
+        Optional<Task> result = showOwnedDialog(new TaskEditor(selected, service::today));
         if (!guard.isClosed() && result.isPresent()) {
             try {
                 service.updateTask(result.get());

@@ -22,6 +22,7 @@ import javafx.util.StringConverter;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.Locale;
+import java.util.function.Supplier;
 
 /**
  * Dialog for adding or editing a task. Returns a Task object with whatever
@@ -45,6 +46,14 @@ public class TaskEditor extends Dialog<Task> {
 
     // pass null to create a new task
     public TaskEditor(Task existing) {
+        this(existing, LocalDate::now);
+    }
+
+    /**
+     * {@code today} is the date in the device's chosen time zone. A new or changed due date before it
+     * asks whether this is a past task before the dialog closes (issue #29).
+     */
+    public TaskEditor(Task existing, Supplier<LocalDate> today) {
         LocalDate initialDueDate = existing == null ? null : existing.dueDate();
         dueDateState = new DueDateEditorState(dueDateConverter, initialDueDate);
         setTitle(existing == null ? "Add Task" : "Edit Task");
@@ -139,6 +148,11 @@ public class TaskEditor extends Dialog<Task> {
         okButton.addEventFilter(ActionEvent.ACTION, event -> {
             if (!commitDueDate()) {
                 event.consume();
+            } else if (validatedDueDate != null && !validatedDueDate.equals(initialDueDate)
+                    && validatedDueDate.isBefore(today.get()) && !confirmPastDate(validatedDueDate)) {
+                event.consume();
+                showDueDateError("Change the due date, or clear it, then press OK.");
+                dueDatePicker.getEditor().requestFocus();
             }
         });
         dueDatePicker.addEventFilter(KeyEvent.ANY, event -> {
@@ -172,6 +186,15 @@ public class TaskEditor extends Dialog<Task> {
                     .withPriority(priorityBox.getValue())
                     .withRecurrence(repeatBox.getValue());
         });
+    }
+
+    private boolean confirmPastDate(LocalDate dueDate) {
+        javafx.scene.control.Alert question = PastDateQuestion.dialog(dueDate);
+        if (getDialogPane().getScene() != null && getDialogPane().getScene().getWindow() != null) {
+            question.initOwner(getDialogPane().getScene().getWindow());
+        }
+        Theme.apply(question);
+        return PastDateQuestion.confirmed(question.showAndWait());
     }
 
     private boolean commitDueDate() {
