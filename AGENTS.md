@@ -33,8 +33,10 @@
 The root reactor contains `daymark-core`, `daymark-desktop`, and `daymark-server`.
 `mvn verify` writes each module's JaCoCo report to `target/site/jacoco/index.html`
 and dependency tree to `target/dependency-tree.txt` under that module. The Spring Boot
-server listens on loopback. Use authenticated test principals and synthetic fixtures
-when verifying its task listing. Public authentication and persistence are future work.
+server listens on loopback by default; only the `heroku` profile binds `0.0.0.0` behind the
+Heroku router (docs/HEROKU-STAGING.md). Use authenticated test principals and synthetic
+fixtures when verifying its task listing. GitHub device sign-in and PostgreSQL persistence
+run on the restricted Heroku staging app.
 
 ## Architecture and code style
 

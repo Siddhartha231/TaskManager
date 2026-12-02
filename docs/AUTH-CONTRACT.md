@@ -90,8 +90,8 @@ For rotation, add the next public key to the verification ring before making its
 - Account resolution during sign-in uses a 2-second lock timeout, a 3-second statement timeout and a 5-second transaction timeout. These do not bound waiting for a pool connection or a hung network socket. In deployed mode, also set `spring.datasource.hikari.connection-timeout=3000` and a pgJDBC `socketTimeout` (for example `socketTimeout=10` in the JDBC URL) so a stalled database cannot hold all four account-resolution slots.
 - The Heroku staging runbook applies these gates: [HEROKU-STAGING.md](HEROKU-STAGING.md).
 - Run one backend instance until deployments share sign-in attempt state and rate limits. Keep credentials and auth payloads out of proxy logs, tracing, and error reports.
-- Fix the legacy year-zero receipt replay defect before deployment. [Issue #21](https://github.com/Siddhartha231/TaskManager/issues/21)
-- Share the `0001-01-01` through `9999-12-31` date rule on the desktop before enabling synchronization. [Issue #22](https://github.com/Siddhartha231/TaskManager/issues/22)
+- Done: the legacy year-zero receipt replay defect was fixed before deployment. [Issue #21](https://github.com/Siddhartha231/TaskManager/issues/21), PR #24
+- Done: the desktop shares the `0001-01-01` through `9999-12-31` date rule, which synchronization requires. [Issue #22](https://github.com/Siddhartha231/TaskManager/issues/22), PR #28
 
 ## Manual verification before staging
 
