@@ -306,6 +306,174 @@ class DesktopSyncConvergenceIT {
         assertConverged(3, 3, Map.of(id, 3L), editB);
     }
 
+    @ParameterizedTest(name = "The second replica also edits its provisional successor: {0}")
+    @ValueSource(booleans = {false, true})
+    void bothReplicasCompleteTheSameOccurrenceOfflineAndConvergeOnOneSuccessor(boolean secondEditsSuccessor)
+            throws Exception {
+        Task parent = createAndReplicate(Recurrence.WEEKLY);
+        UUID parentId = parent.syncId();
+        UUID childId = SuccessorIds.forParent(parentId);
+        a.tasks.markDone(parent.id());
+        b.tasks.markDone(b.task(parentId).id());
+        Task provisionalA = a.task(childId);
+        Task provisionalB = b.task(childId);
+        assertEquals(parentId.toString(), a.provisionalParent(childId));
+        assertEquals(parentId.toString(), b.provisionalParent(childId));
+        Task editedOnB = secondEditsSuccessor
+                ? b.tasks.updateTask(provisionalB.withTitle("Successor edited on B before it was confirmed"))
+                : null;
+
+        // A's completion commits first and creates the only successor in the same change event.
+        a.sync(CLEAN);
+        assertServerTimeline(2, 2);
+        assertEquals(Map.of(parentId, 2L, childId, 2L), serverTaskVersions());
+
+        // B's completion is a whole-task update of an occurrence that is already done, so it creates nothing.
+        b.sync(CLEAN);
+        a.sync(CLEAN);
+
+        Task serverChild = new Task(0, parent.title(), parent.description(), DUE.plusWeeks(1), parent.priority(),
+                false, LocalDateTime.ofInstant(NOW, ZoneOffset.UTC), Recurrence.WEEKLY, childId);
+        if (secondEditsSuccessor) {
+            assertConverged(4, 4, Map.of(parentId, 3L, childId, 4L), parent.withDone(true),
+                    serverChild.withTitle(editedOnB.title()));
+        } else {
+            assertConverged(3, 3, Map.of(parentId, 3L, childId, 2L), parent.withDone(true), serverChild);
+        }
+        assertEquals(1, postgres.sql("SELECT count(*) FROM tasks WHERE account_id = ? AND task_id <> ?")
+                .params(accountId, parentId).query(Integer.class).single(), "successors on the server");
+        for (Replica replica : List.of(a, b)) {
+            assertEquals(2, replica.sqlite.sql("SELECT count(*) FROM task_rows WHERE sync_account_id = ?")
+                    .param(replica.localAccount).query(Integer.class).single(), "stored task rows on " + replica.name);
+            assertNull(replica.provisionalParent(childId), "provisional marker on " + replica.name);
+            replica.assertNoOutboxWork();
+        }
+        assertEquals(provisionalA.id(), a.task(childId).id(), "A confirms its provisional row in place");
+        assertEquals(provisionalB.id(), b.task(childId).id(), "B confirms its provisional row in place");
+    }
+
+    @ParameterizedTest(name = "Pending {0} survives restart")
+    @ValueSource(strings = {"PUT", "DELETE"})
+    void pendingEditOrDeleteWithALostReceiptReplaysAfterDesktopRestart(String method) throws Exception {
+        Task original = createAndReplicate(Recurrence.NONE);
+        UUID id = original.syncId();
+        boolean delete = method.equals("DELETE");
+        Task edited = null;
+        if (delete) {
+            a.tasks.deleteTask(original.id());
+        } else {
+            edited = a.tasks.updateTask(a.task(id).withTitle("Edited offline before restart").withPriority(Priority.LOW));
+        }
+        Request queued = a.pending();
+        assertEquals(method, queued.method());
+
+        byte[] lostBody;
+        try (var lost = proxy.dropNextReceipt(method)) {
+            var attempt = a.beginSync();
+            HttpResponse<byte[]> response = lost.awaitArrival();
+            assertEquals(200, response.statusCode());
+            assertEquals(queued.operationUuid().toString(),
+                    response.request().headers().firstValue("Idempotency-Key").orElseThrow());
+            lostBody = response.body();
+            lost.release();
+            a.finishSync(attempt, LOST_RECEIPT);
+        }
+        assertServerTimeline(2, 2);
+        assertEquals(2L, receiptVersion(queued));
+
+        a = a.restart();
+        assertEquals(new Counts(1, 0, 0), a.outbox.counts(a.localAccount), "outbox after reopening");
+        Request reopened = a.pending();
+        assertAll("the reopened outbox holds the original envelope",
+                () -> assertEquals(queued.sequence(), reopened.sequence()),
+                () -> assertEquals(queued.operationUuid(), reopened.operationUuid()),
+                () -> assertEquals(queued.taskUuid(), reopened.taskUuid()),
+                () -> assertEquals(queued.method(), reopened.method()),
+                () -> assertEquals(queued.requestPath(), reopened.requestPath()),
+                () -> assertEquals(queued.formatVersion(), reopened.formatVersion()),
+                () -> assertArrayEquals(queued.body(), reopened.body()));
+        assertEquals(delete ? Map.of() : visible(edited), a.visibleTasks(), "pending work still overlays the replica");
+
+        try (var replay = proxy.observeNextReceipt(method)) {
+            a.engine.activate(a.binding, a.access);
+            HttpResponse<byte[]> response = replay.awaitArrival();
+            assertEquals(queued.operationUuid().toString(),
+                    response.request().headers().firstValue("Idempotency-Key").orElseThrow());
+            // A DELETE envelope stores no body and sends an empty one.
+            assertArrayEquals(delete ? new byte[0] : queued.body(), replay.sentBody(), "replayed request bytes");
+            assertEquals(200, response.statusCode());
+            assertArrayEquals(lostBody, response.body(), "the server replays the stored receipt");
+            replay.release();
+            a.finishSync(a.statusAfterTurn(), CLEAN);
+        }
+        b.sync(CLEAN);
+
+        assertEquals(2L, receiptVersion(queued), "the replay creates no second change");
+        if (delete) {
+            assertDeleted(2, 2, id);
+        } else {
+            assertConverged(2, 2, Map.of(id, 2L), edited);
+        }
+        a.assertNoOutboxWork();
+    }
+
+    @Test
+    void provisionalSuccessorEditedBeforeConfirmationKeepsItsEditOnTheServerCreatedSuccessor() throws Exception {
+        Task parent = createAndReplicate(Recurrence.WEEKLY);
+        UUID parentId = parent.syncId();
+        UUID childId = SuccessorIds.forParent(parentId);
+        a.tasks.markDone(parent.id());
+        Task provisional = a.task(childId);
+        Task edited = a.tasks.updateTask(provisional.withTitle("Next week's draft").withDueDate(DUE.plusWeeks(2))
+                .withPriority(Priority.HIGH));
+        assertEquals(parentId.toString(), a.provisionalParent(childId), "editing keeps the provisional marker");
+        assertEquals(new Counts(2, 0, 0), a.outbox.counts(a.localAccount));
+
+        a.sync(CLEAN);
+        b.sync(CLEAN);
+
+        // The parent PUT creates the successor at version 2, and the queued edit replaces it at version 3.
+        Task expected = new Task(0, edited.title(), edited.description(), edited.dueDate(), edited.priority(),
+                false, LocalDateTime.ofInstant(NOW, ZoneOffset.UTC), Recurrence.WEEKLY, childId);
+        assertConverged(3, 3, Map.of(parentId, 2L, childId, 3L), parent.withDone(true), expected);
+        assertEquals(provisional.id(), a.task(childId).id(), "confirmation preserves the provisional local row ID");
+        assertNull(a.provisionalParent(childId));
+        a.assertNoOutboxWork();
+        b.assertNoOutboxWork();
+    }
+
+    @Test
+    void provisionalSuccessorEditedBeforeAnUncreatedConfirmationStaysForInspection() throws Exception {
+        Task parent = createAndReplicate(Recurrence.WEEKLY);
+        UUID parentId = parent.syncId();
+        UUID childId = SuccessorIds.forParent(parentId);
+        // A finishes the occurrence without repeating it, so the server never creates a successor.
+        a.tasks.updateTask(a.task(parentId).withRecurrence(Recurrence.NONE).withDone(true));
+        a.sync(CLEAN);
+
+        b.tasks.markDone(b.task(parentId).id());
+        Task edited = b.tasks.updateTask(b.task(childId).withTitle("Edited before the server answered"));
+        long successorEdit = b.sqlite.sql("SELECT sequence FROM sync_outbox WHERE sync_account_id = ? AND task_uuid = ?")
+                .params(b.localAccount, childId.toString()).query(Long.class).single();
+        b.sync(FAILED_EDIT);
+        SyncStatus repeated = b.sync();
+        a.sync(CLEAN);
+
+        assertEquals(FAILED_EDIT, repeated, "later syncs keep reporting the failed successor edit");
+        assertServerTimeline(3, 3);
+        assertEquals(Map.of(parentId, 3L), serverTaskVersions(), "the server never creates the successor");
+        assertEquals(Map.of(parentId, 3L), a.confirmedVersions());
+        assertEquals(Map.of(parentId, 3L), b.confirmedVersions());
+        assertEquals(visible(parent.withDone(true)), a.visibleTasks());
+        assertEquals(visible(parent.withDone(true), edited), b.visibleTasks(),
+                "B keeps its edited provisional successor visible");
+        assertEquals(parentId.toString(), b.provisionalParent(childId));
+        assertEquals(new Counts(0, 1, 0), b.outbox.counts(b.localAccount));
+        assertEquals(List.of(new Issue(successorEdit, childId, edited.title(), "PUT", "failed",
+                "task_not_found")), b.outbox.issues(b.localAccount));
+        a.assertNoOutboxWork();
+    }
+
     private Task createAndReplicate(Recurrence recurrence) throws Exception {
         Task created = a.tasks.createTask("Plan the draft", "Original notes", DUE, Priority.MEDIUM, recurrence);
         assertEquals(visible(created), a.visibleTasks());
@@ -315,6 +483,11 @@ class DesktopSyncConvergenceIT {
         assertConverged(1, 1, Map.of(created.syncId(), 1L), created);
         assertEquals(created.createdAt(), b.task(created.syncId()).createdAt());
         return created;
+    }
+
+    private long receiptVersion(Request operation) {
+        return postgres.sql("SELECT event_version FROM operation_receipts WHERE account_id = ? AND operation_id = ?")
+                .params(accountId, operation.operationUuid()).query(Long.class).single();
     }
 
     private void assertDeleted(long version, long receipts, UUID id) {
@@ -375,6 +548,9 @@ class DesktopSyncConvergenceIT {
 
     private static final class Replica implements OutboundSyncEngine.Listener, AutoCloseable {
         private final String name;
+        private final Path directory;
+        private final String origin;
+        private final Account access;
         private final DatabaseManager db;
         private final JdbcClient sqlite;
         private final long localAccount;
@@ -389,6 +565,9 @@ class DesktopSyncConvergenceIT {
 
         Replica(String name, Path directory, String origin, Account access) {
             this.name = name;
+            this.directory = directory;
+            this.origin = origin;
+            this.access = access;
             db = new DatabaseManager(directory.resolve("daymark.db").toString());
             sqlite = JdbcClient.create(new SingleConnectionDataSource(db.getConnection(), true));
             localAccount = new AccountWorkspaceService(db).openAccount(origin, access.id(), LOGIN);
@@ -404,6 +583,12 @@ class DesktopSyncConvergenceIT {
         void start(Account access) throws Exception {
             engine.activate(binding, access);
             finishSync(statusAfterTurn(), CLEAN);
+        }
+
+        /** Closes the worker and SQLite file, then reopens the same file without starting sync. */
+        Replica restart() {
+            close();
+            return new Replica(name, directory, origin, access);
         }
 
         Future<SyncStatus> beginSync() {
@@ -504,14 +689,22 @@ class DesktopSyncConvergenceIT {
     /** Pauses a single request at a specific server or desktop commit boundary. */
     private static final class HttpGate implements AutoCloseable {
         private final String method;
+        private final boolean relay;
         private final CompletableFuture<HttpResponse<byte[]>> arrived = new CompletableFuture<>();
         private final CompletableFuture<Void> resume = new CompletableFuture<>();
+        private volatile byte[] sentBody;
 
-        HttpGate(String method) { this.method = method; }
+        HttpGate(String method, boolean relay) {
+            this.method = method;
+            this.relay = relay;
+        }
 
         HttpResponse<byte[]> awaitArrival() throws Exception {
             return await(arrived, method + " at the relay checkpoint");
         }
+
+        /** The exact request body the desktop sent for the gated write. */
+        byte[] sentBody() { return sentBody; }
 
         void hold(HttpResponse<byte[]> response) throws Exception {
             arrived.complete(response);
@@ -543,11 +736,17 @@ class DesktopSyncConvergenceIT {
             return "http://127.0.0.1:" + server.getAddress().getPort();
         }
 
-        HttpGate dropNextEditReceipt() { return gateNext("PUT"); }
-        HttpGate pauseNextPull() { return gateNext("GET"); }
+        HttpGate dropNextEditReceipt() { return dropNextReceipt("PUT"); }
+        HttpGate pauseNextPull() { return gateNext("GET", false); }
 
-        private HttpGate gateNext(String method) {
-            var gate = new HttpGate(method);
+        /** The server commits the write, but the desktop never receives the response. */
+        HttpGate dropNextReceipt(String method) { return gateNext(method, false); }
+
+        /** Pauses the next write's committed response, then delivers it unchanged after release. */
+        HttpGate observeNextReceipt(String method) { return gateNext(method, true); }
+
+        private HttpGate gateNext(String method, boolean relay) {
+            var gate = new HttpGate(method, relay);
             assertTrue(nextGate.compareAndSet(null, gate), "the previous relay checkpoint was never reached");
             return gate;
         }
@@ -570,8 +769,10 @@ class DesktopSyncConvergenceIT {
                 var publisher = body.length == 0 ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofByteArray(body);
                 var response = upstream.send(request.method(method, publisher).build(), HttpResponse.BodyHandlers.ofByteArray());
                 if (gate != null && !pull) {
+                    gate.sentBody = body;
                     gate.hold(response);
-                    return; // The successful receipt stays on the server. A sees a transport failure.
+                    // A dropped receipt stays on the server and the desktop sees a transport failure.
+                    if (!gate.relay) return;
                 }
                 response.headers().firstValue("Content-Type")
                         .ifPresent(value -> exchange.getResponseHeaders().set("Content-Type", value));

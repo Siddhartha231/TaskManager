@@ -16,6 +16,7 @@ import javafx.scene.control.Alert;
 import javafx.scene.control.Label;
 import javafx.scene.layout.BorderPane;
 
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 /**
@@ -30,10 +31,16 @@ public final class DaymarkShell extends BorderPane {
     private final SQLiteOutboxStore outboxStore;
 
     public DaymarkShell(DatabaseManager db, AccountController accountController) {
+        this(db, accountController, (outbox, listener) -> new OutboundSyncEngine(outbox, new SQLiteChangePageStore(db),
+                new OutboxDeliveryClient(), new ChangeFeedClient(), listener));
+    }
+
+    /** Lets UI tests observe the shell's sync listener. The listener's guards are the behavior under test. */
+    DaymarkShell(DatabaseManager db, AccountController accountController,
+                 BiFunction<SQLiteOutboxStore, OutboundSyncEngine.Listener, OutboundSyncEngine> syncEngines) {
         this.accountController = accountController;
         this.outboxStore = new SQLiteOutboxStore(db);
-        this.syncEngine = new OutboundSyncEngine(outboxStore, new SQLiteChangePageStore(db),
-                new OutboxDeliveryClient(), new ChangeFeedClient(), new OutboundSyncEngine.Listener() {
+        this.syncEngine = syncEngines.apply(outboxStore, new OutboundSyncEngine.Listener() {
             @Override public void status(OutboundSyncEngine.Binding binding, SyncStatus status) {
                 Platform.runLater(() -> {
                     if (isCurrentWorkspace(binding)) currentBrowser.updateSyncStatus(status);
