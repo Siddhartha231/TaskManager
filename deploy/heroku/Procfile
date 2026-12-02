@@ -1,0 +1,2 @@
+release: java -Dloader.main=com.daymark.server.ReleaseMigrations -cp daymark-server.jar org.springframework.boot.loader.launch.PropertiesLauncher
+web: SENTRY_RELEASE="daymark-server@$(cat DEPLOYED_COMMIT)" exec java -Dspring.profiles.active=heroku -jar daymark-server.jar
