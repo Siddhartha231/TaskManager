@@ -216,6 +216,13 @@ signing in. Task and change requests still require a Daymark bearer token. Use t
 desktop client for GitHub device sign-in, which has its own session proof and
 rejects browser-origin requests.
 
+### Heroku staging
+
+The restricted staging deployment (one Basic dyno, Essential-0 Postgres, release-phase
+Flyway migrations, the `heroku` profile and the manual **Deploy Heroku staging** workflow) is
+described in [docs/HEROKU-STAGING.md](docs/HEROKU-STAGING.md), with its config vars,
+verification commands, rollback steps and cost inventory.
+
 ### Server error monitoring
 
 The server uses the Sentry Spring Boot 4 starter. Monitoring requires both

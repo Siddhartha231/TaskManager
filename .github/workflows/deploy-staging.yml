@@ -1,0 +1,95 @@
+name: Deploy Heroku staging
+
+# Manual only. Runs the full Maven suite, then deploys the server JAR built from the same
+# commit to the restricted Heroku staging app. See docs/HEROKU-STAGING.md.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heroku-staging
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Full Maven suite
+    uses: ./.github/workflows/ci.yml
+    with:
+      release-verification: true
+
+  deploy:
+    name: Deploy server JAR to Heroku staging
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment:
+      name: heroku-staging
+      url: ${{ vars.DAYMARK_STAGING_ORIGIN }}
+    env:
+      DEPLOYER_VERSION: 4.0.15
+      DEPLOYER_SHA256: a677035673a5fb32447814c32020be4632a6762df055b796c802a67aae7d5f3d
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Build server JAR
+        run: mvn --batch-mode --no-transfer-progress -pl daymark-server -am -DskipTests package
+      - name: Stage the deployment
+        run: |
+          shopt -s nullglob
+          jars=(daymark-server/target/daymark-server-*.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one server JAR, found ${#jars[@]}."
+            exit 1
+          fi
+          mkdir -p target/heroku-staging
+          cp "${jars[0]}" target/heroku-staging/daymark-server.jar
+          cp deploy/heroku/Procfile deploy/heroku/system.properties target/heroku-staging/
+          printf '%s\n' "$GITHUB_SHA" > target/heroku-staging/DEPLOYED_COMMIT
+          ls -l target/heroku-staging
+      - name: Download pinned Heroku JVM Application Deployer
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/deployer.jar" \
+            "https://repo1.maven.org/maven2/com/heroku/heroku-jvm-application-deployer/${DEPLOYER_VERSION}/heroku-jvm-application-deployer-${DEPLOYER_VERSION}.jar"
+          echo "${DEPLOYER_SHA256}  ${RUNNER_TEMP}/deployer.jar" | sha256sum --check --strict
+      - name: Deploy
+        working-directory: target/heroku-staging
+        env:
+          HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+          HEROKU_APP: ${{ vars.HEROKU_STAGING_APP }}
+        run: |
+          if [ -z "$HEROKU_APP" ] || [ -z "$HEROKU_API_KEY" ]; then
+            echo "::error::Set the HEROKU_STAGING_APP variable and HEROKU_API_KEY secret on the heroku-staging environment."
+            exit 1
+          fi
+          heroku --version
+          java -jar "$RUNNER_TEMP/deployer.jar" --app "$HEROKU_APP" --include DEPLOYED_COMMIT daymark-server.jar
+      - name: Smoke-test the public origin
+        env:
+          ORIGIN: ${{ vars.DAYMARK_STAGING_ORIGIN }}
+        run: |
+          case "$ORIGIN" in
+            https://*) ;;
+            *) echo "::error::Set DAYMARK_STAGING_ORIGIN to the HTTPS staging origin."; exit 1 ;;
+          esac
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --show-error --max-time 10 --output /dev/null "$ORIGIN/v3/api-docs"; then
+              break
+            fi
+            if [ "$attempt" -eq 30 ]; then
+              echo "::error::Staging did not serve OpenAPI docs within five minutes."
+              exit 1
+            fi
+            sleep 10
+          done
+          status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10 "$ORIGIN/api/v1/tasks")
+          if [ "$status" != "401" ]; then
+            echo "::error::Expected 401 from an unauthenticated task request, got $status."
+            exit 1
+          fi
