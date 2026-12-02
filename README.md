@@ -226,7 +226,7 @@ rejects browser-origin requests.
 ### Heroku staging
 
 The restricted staging deployment (one Basic dyno, Essential-0 Postgres, release-phase
-Flyway migrations, the `heroku` profile and the manual **Deploy Heroku staging** workflow) is
+Flyway migrations, the `heroku` profile and the **Deploy Heroku staging** workflow, which runs on every merge to `main`) is
 described in [docs/HEROKU-STAGING.md](docs/HEROKU-STAGING.md), with its config vars,
 verification commands, rollback steps and cost inventory.
 
