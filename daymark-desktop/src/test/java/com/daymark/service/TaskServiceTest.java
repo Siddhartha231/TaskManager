@@ -190,7 +190,8 @@ class TaskServiceTest {
     }
 
     @Test
-    void testFinishingRepeatingTaskUsesUtcDateAndAtMostOnceEvenAfterDelete() {
+    void testFinishingRepeatingTaskUsesTheLocalDateAndAtMostOnceEvenAfterDelete() {
+        // 21:00 on 2026-11-30 in New York is already 2026-12-01 in UTC; the local date decides.
         Clock nyClock = Clock.fixed(Instant.parse("2026-12-01T02:00:00Z"), ZoneId.of("America/New_York"));
         TaskService utcService = new TaskService(repository, nyClock);
         Task task = utcService.createTask("Water plants", null, LocalDate.of(2026, 11, 29),
@@ -199,7 +200,7 @@ class TaskServiceTest {
         utcService.markDone(task.id());
         Task next = utcService.getAllTasks().get(1);
         assertEquals(SuccessorIds.forParent(task.syncId()), next.syncId());
-        assertEquals(LocalDate.of(2026, 12, 1), next.dueDate());
+        assertEquals(LocalDate.of(2026, 11, 30), next.dueDate());
         assertEquals(LocalDateTime.of(2026, 12, 1, 2, 0), next.createdAt());
         assertTrue(utcService.isProvisional(next.id()));
 
@@ -474,5 +475,103 @@ class TaskServiceTest {
     void testQuickAddWithNoTitleIsRejected() {
         assertThrows(IllegalArgumentException.class, () -> service.quickAdd("due fri !high"));
         assertTrue(service.getAllTasks().isEmpty());
+    }
+
+    // --- today, time zones and past dates (issue #29, SYNC-CONTRACT section 9) ---
+
+    private TaskService serviceAt(String instant, String zone) {
+        return new TaskService(repository, Clock.fixed(Instant.parse(instant), ZoneId.of(zone)));
+    }
+
+    @Test
+    void testTodayComesFromTheChosenZoneAndFollowsAZoneChange() {
+        TaskService tokyo = serviceAt("2026-12-02T23:00:00Z", "Asia/Tokyo");
+        assertEquals(LocalDate.of(2026, 12, 3), tokyo.today());
+        assertEquals(ZoneId.of("Asia/Tokyo"), tokyo.zone());
+
+        tokyo.setZone(ZoneId.of("America/Los_Angeles"));
+        assertEquals(LocalDate.of(2026, 12, 2), tokyo.today());
+        assertEquals(ZoneId.of("America/Los_Angeles"), tokyo.zone());
+    }
+
+    @Test
+    void testAZoneChangeNeverMovesAStoredDueDate() {
+        TaskService tokyo = serviceAt("2026-12-02T23:00:00Z", "Asia/Tokyo");
+        Task essay = tokyo.createTask("Essay", null, LocalDate.of(2026, 12, 3), Priority.MEDIUM);
+
+        tokyo.setZone(ZoneId.of("Pacific/Pago_Pago"));
+        assertEquals(LocalDate.of(2026, 12, 3), tokyo.getAllTasks().get(0).dueDate());
+        assertEquals(essay.syncId(), tokyo.getAllTasks().get(0).syncId());
+    }
+
+    @Test
+    void testTheExtremeOffsetsSeeDifferentTodaysAtTheSameInstant() {
+        // 2026-12-02T11:30Z is 23:30 on Dec 1 at UTC-12:00 and 01:30 on Dec 3 at UTC+14:00.
+        assertEquals(LocalDate.of(2026, 12, 1), serviceAt("2026-12-02T11:30:00Z", "Etc/GMT+12").today());
+        assertEquals(LocalDate.of(2026, 12, 3), serviceAt("2026-12-02T11:30:00Z", "Pacific/Kiritimati").today());
+        assertEquals(LocalDate.of(2026, 12, 2), serviceAt("2026-12-02T11:30:00Z", "UTC").today());
+    }
+
+    @Test
+    void testPastDateQuestionUsesTheLocalDateAroundMidnight() {
+        // 23:30 in New York on 2026-03-07, the evening before clocks spring forward, is 04:30Z on 03-08.
+        TaskService ny = serviceAt("2026-03-08T04:30:00Z", "America/New_York");
+        assertEquals(LocalDate.of(2026, 3, 7), ny.today());
+        assertFalse(ny.isBeforeToday(LocalDate.of(2026, 3, 7)));
+        assertTrue(ny.isBeforeToday(LocalDate.of(2026, 3, 6)));
+        assertFalse(ny.isBeforeToday(null));
+
+        // 23:30 on 2026-03-08, after the change (UTC-4), is 03:30Z on 03-09.
+        TaskService afterChange = serviceAt("2026-03-09T03:30:00Z", "America/New_York");
+        assertEquals(LocalDate.of(2026, 3, 8), afterChange.today());
+        assertTrue(afterChange.isBeforeToday(LocalDate.of(2026, 3, 7)));
+    }
+
+    @Test
+    void testRecurringSuccessorUsesTheLocalDateEastOfUtc() {
+        // 08:00 in Tokyo on Dec 3 is still Dec 2 in UTC. The old UTC rule gave an already-overdue Dec 2.
+        TaskService tokyo = serviceAt("2026-12-02T23:00:00Z", "Asia/Tokyo");
+        Task task = tokyo.createTask("Stretch", null, LocalDate.of(2026, 12, 1), Priority.LOW, Recurrence.DAILY);
+
+        tokyo.markDone(task.id());
+
+        Task next = tokyo.getAllTasks().get(1);
+        assertEquals(LocalDate.of(2026, 12, 3), next.dueDate());
+        assertFalse(next.isOverdue(tokyo.today()));
+        assertEquals(LocalDateTime.of(2026, 12, 2, 23, 0), next.createdAt());
+        assertEquals(List.of(LocalDate.of(2026, 12, 3)), repository.completionLocalDates());
+    }
+
+    @Test
+    void testRecurringSuccessorAcrossADaylightSavingChange() {
+        // 23:30 on Saturday 2026-03-07 in New York: a weekly task due that day moves to 03-14.
+        TaskService ny = serviceAt("2026-03-08T04:30:00Z", "America/New_York");
+        Task task = ny.createTask("Laundry", null, LocalDate.of(2026, 3, 7), Priority.LOW, Recurrence.WEEKLY);
+
+        ny.markDone(task.id());
+
+        assertEquals(LocalDate.of(2026, 3, 14), ny.getAllTasks().get(1).dueDate());
+        assertEquals(List.of(LocalDate.of(2026, 3, 7)), repository.completionLocalDates());
+    }
+
+    @Test
+    void testQuickAddParsesWithTheLocalDateBeforeSaving() {
+        TaskService kiritimati = serviceAt("2026-12-02T11:30:00Z", "Pacific/Kiritimati");
+        Task parsed = kiritimati.parseQuickAdd("call home due tomorrow");
+        assertEquals(LocalDate.of(2026, 12, 4), parsed.dueDate());
+        assertTrue(kiritimati.getAllTasks().isEmpty());
+
+        Task saved = kiritimati.createParsed(parsed);
+        assertEquals("call home", saved.title());
+        assertEquals(1, kiritimati.getAllTasks().size());
+    }
+
+    @Test
+    void testOverdueAndPastChecksIgnoreUnrelatedEdits() {
+        TaskService ny = serviceAt("2026-12-02T15:00:00Z", "America/New_York");
+        Task overdue = ny.createTask("Old", null, LocalDate.of(2026, 11, 1), Priority.LOW);
+        assertTrue(overdue.isOverdue(ny.today()));
+        ny.updateTask(overdue.withTitle("Old, renamed"));
+        assertEquals(LocalDate.of(2026, 11, 1), ny.getAllTasks().get(0).dueDate());
     }
 }

@@ -50,4 +50,13 @@ class TaskTest {
         assertEquals("High", Priority.HIGH.toString());
         assertEquals("Low", Priority.LOW.toString());
     }
+
+    @Test
+    void isOverdueComparesWithTheGivenToday() {
+        Task task = new Task("Essay", null, java.time.LocalDate.of(2026, 12, 2), Priority.MEDIUM);
+        assertFalse(task.isOverdue(java.time.LocalDate.of(2026, 12, 2)));
+        assertTrue(task.isOverdue(java.time.LocalDate.of(2026, 12, 3)));
+        assertFalse(task.withDone(true).isOverdue(java.time.LocalDate.of(2026, 12, 3)));
+        assertFalse(task.withDueDate(null).isOverdue(java.time.LocalDate.of(2026, 12, 3)));
+    }
 }

@@ -23,6 +23,15 @@ public interface TaskRepository {
 
     void update(Task task);
 
+    /**
+     * Saves a task the user just marked done. {@code completionLocalDate} is the user's local date at
+     * that moment; a syncing repository sends it with the update so the server derives the next
+     * occurrence from the same day (API contract, "Approved local-date recurrence").
+     */
+    default void complete(Task completed, java.time.LocalDate completionLocalDate) {
+        update(completed);
+    }
+
     // null if there is no task with that id
     Task findById(int id);
 

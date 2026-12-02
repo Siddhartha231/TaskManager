@@ -30,10 +30,15 @@ public record Task(int id, String title, String description, LocalDate dueDate,
     }
 
     public boolean isOverdue() {
+        return isOverdue(LocalDate.now());
+    }
+
+    /** Overdue relative to {@code today}, which callers take from their clock and chosen time zone. */
+    public boolean isOverdue(LocalDate today) {
         if (done || dueDate == null) {
             return false;
         }
-        return dueDate.isBefore(LocalDate.now());
+        return dueDate.isBefore(today);
     }
 
     public Task withId(int newId) {

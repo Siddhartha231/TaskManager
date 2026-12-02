@@ -8,6 +8,7 @@ import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.Locale;
@@ -39,6 +40,14 @@ public record OutboxOperation(UUID operationUuid, UUID taskUuid, String method,
 
     /** Builds a fresh create, replacement, or delete operation from the task's current values. */
     public static OutboxOperation fromTask(String method, Task task) {
+        return fromTask(method, task, null);
+    }
+
+    /**
+     * Like {@link #fromTask(String, Task)}, adding {@code completion_local_date} to a PUT that marks a
+     * task done, so the server derives a recurring successor from the user's local date.
+     */
+    public static OutboxOperation fromTask(String method, Task task, LocalDate completionLocalDate) {
         Objects.requireNonNull(task, "task");
         String normalizedMethod = Objects.requireNonNull(method, "method").trim().toUpperCase(Locale.ROOT);
         if (!normalizedMethod.equals("POST") && !normalizedMethod.equals("PUT")
@@ -76,6 +85,12 @@ public record OutboxOperation(UUID operationUuid, UUID taskUuid, String method,
                 values.put("priority", task.priority().name());
                 values.put("recurrence", task.recurrence().name());
                 values.put("done", task.done());
+                if (completionLocalDate != null) {
+                    if (!task.done()) {
+                        throw new IllegalArgumentException("Only a completion carries completion_local_date");
+                    }
+                    values.put("completion_local_date", completionLocalDate.toString());
+                }
                 body = encode(values);
             }
         }

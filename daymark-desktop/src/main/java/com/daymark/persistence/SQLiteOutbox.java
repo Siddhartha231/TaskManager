@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.LocalDate;
 
 /** Persists an immutable sync request and its delivery state in the caller's SQLite database. */
 public final class SQLiteOutbox {
@@ -14,11 +15,16 @@ public final class SQLiteOutbox {
 
     static OutboxOperation enqueue(DatabaseManager db, long syncAccountId,
                                    String method, Task task) throws SQLException {
+        return enqueue(db, syncAccountId, method, task, null);
+    }
+
+    static OutboxOperation enqueue(DatabaseManager db, long syncAccountId, String method, Task task,
+                                   LocalDate completionLocalDate) throws SQLException {
         if (!db.inWriteTransaction()) {
             throw new SQLException("Outbox entries must be enqueued inside the local write transaction");
         }
         Connection connection = db.getConnection();
-        OutboxOperation operation = OutboxOperation.fromTask(method, task);
+        OutboxOperation operation = OutboxOperation.fromTask(method, task, completionLocalDate);
         String insert = "INSERT INTO sync_outbox "
                 + "(sync_account_id, operation_uuid, task_uuid, method, request_path, body, format_version) "
                 + "VALUES (?, ?, ?, ?, ?, ?, ?)";
