@@ -1,8 +1,14 @@
 name: Deploy Heroku staging
 
-# Manual only. Runs the full Maven suite, then deploys the server JAR built from the same
-# commit to the restricted Heroku staging app. See docs/HEROKU-STAGING.md.
+# Runs on every push to main (each merged pull request) and on demand. It runs the full Maven
+# suite, then deploys the server JAR built from the same commit to the restricted Heroku staging
+# app. Documentation-only changes do not redeploy. See docs/HEROKU-STAGING.md.
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
