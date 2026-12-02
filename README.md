@@ -364,7 +364,7 @@ to get some practice with it:
 ## Roadmap
 
 Daymark follows a phased scale-up plan. Phase 0 (CI, coverage and the v1.0.1 release) is
-complete. Phase 1 (the Spring Boot API on PostgreSQL, deployed to restricted Heroku staging)
+complete and [accepted](docs/PHASE-0-ACCEPTANCE.md). Phase 1 (the Spring Boot API on PostgreSQL, deployed to restricted Heroku staging)
 and Phase 2 (GitHub sign-in and offline-first sync) are built; Sentry on staging is still to be
 switched on. Next come a React web companion, a live calendar feed with reminders, and
 production hardening.
