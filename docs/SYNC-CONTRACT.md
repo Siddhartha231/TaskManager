@@ -132,6 +132,10 @@ background, and an expired or unrenewable access token never hides tasks while
 the sign-in grant is valid. Restarting the desktop app reopens the last signed-in
 account workspace, including offline. Only a rejected grant or Sign out returns
 to the home page.
+The workspace selection is not a security boundary between people who share one
+operating-system account: anyone using that OS account can open Daymark and see and
+edit the restored workspace until Sign out. Daymark does not have per-task privacy
+([issue #30](https://github.com/Siddhartha231/TaskManager/issues/30)).
 
 Desktop write transactions keep JDBC autocommit enabled and own transaction
 boundaries explicitly with SQL `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK`. Nested

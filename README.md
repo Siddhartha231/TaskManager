@@ -12,6 +12,9 @@ Built with Java 21, JavaFX, SQLite (JDBC), Maven, JUnit 5 and TestFX.
 
 Download the latest stable Daymark release from the [latest release page](https://github.com/Siddhartha231/TaskManager/releases/latest).
 The [release candidate](https://github.com/Siddhartha231/TaskManager/releases/tag/v1.0.0-rc.1) is a historical prerelease.
+The current release, v1.0.1, is the local-only desktop app from before accounts and sync. GitHub
+sign-in, sync and the other account features described below are on `main`; run them
+[from source](#running-from-source) until a new release is published.
 Each ZIP includes Daymark, its dependencies, and Java 21. Maven is only needed
 when building from source. Download the ZIP and its matching `.zip.sha256` file
 for your system, verify the checksum, then extract the entire ZIP locally.
@@ -61,6 +64,10 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 - Import and export tasks as CSV, and export due dates as an `.ics` calendar file
 - Light and dark theme (View > Dark Mode), and it remembers which one you picked
 - Everything is saved to a local SQLite file so it persists between runs
+
+Daymark reopens your signed-in workspace automatically, so it is not a privacy boundary between
+people who share one operating-system account. Anyone who can use your OS account can open
+Daymark and see and edit your tasks while you stay signed in. Sign out on a shared account.
 
 ## Quick add
 
@@ -314,11 +321,28 @@ There are tests for every layer:
 - **UI** - `TaskWorkflowTest` uses TestFX to open the real window and click and type
   through it: adding, editing, deleting and undoing, quick add, keyboard shortcuts,
   dark mode and import/export. It goes through every layer down to the database and
-  controls the mouse while it runs.
+  controls the mouse while it runs. `AccountControllerTest`, `DaymarkShellWiringTest`,
+  `SessionCoordinatorTest` and `StaleSyncRefreshTest` cover sign-in, offline restore,
+  sign-out and late sync callbacks after an account switch.
+- **Sign-in and sync (desktop)** - `SessionManagerTest`, `CredentialStoreTest` and
+  `DeviceAuthClientTest` cover grant rotation, rejected renewal and device-flow outcomes.
+  `SyncingTaskRepositoryTest`, `SQLiteOutboxTest`, `AtomicityDurabilityVerificationTest`,
+  `RemoteChangeApplierTest` and `OutboundSyncEngineTest` cover the outbox, retries, pulls,
+  conflicts and the sync status. `SingleInstanceLockTest` covers the profile lock.
+- **Server** - unit tests such as `TaskMutationServiceTest`, `DaymarkTokensTest` and
+  `SentryErrorReporterTest` run without Docker. The `*IT` classes run against real PostgreSQL
+  in Testcontainers during `mvn verify`: the API contract, account isolation, sign-in and grant
+  rotation, receipts and replays, release migrations and the Heroku profile.
+- **Two-client convergence** - `DesktopSyncConvergenceIT`, `DesktopAccountIsolationIT` and
+  `DesktopLostReceiptRestartIT` run real desktop sync code against the real server and
+  PostgreSQL and check that clients end with identical task lists.
 
 ## Project structure
 
-I split the code into layers on purpose to get some practice with it:
+The Maven reactor has three modules: `daymark-core` (the shared `Task` model, recurrence,
+validation, quick add and `.ics` export), `daymark-desktop` (the JavaFX app) and
+`daymark-server` (the Spring Boot sync API). The desktop app is split into layers on purpose
+to get some practice with it:
 
 - `domain` - the `Task` record, `Priority` and `Recurrence` enums, `TaskValidation`, and `SuccessorIds` (deterministic UUIDv5 next-occurrence IDs), with no UI or database dependencies.
   Tasks are immutable, changing one means making a copy with `withTitle(...)` etc.
@@ -331,9 +355,16 @@ I split the code into layers on purpose to get some practice with it:
   `QuickAddParser` turns a line of text into a task.
 - `io` - `CsvTasks` reads and writes CSV, `IcsExporter` writes the calendar file. Both only
   deal with text, so they're tested without touching the disk.
+- `auth` - `SessionManager` keeps the rotating sign-in grant in the OS credential store and
+  renews access tokens; `DeviceAuthClient` talks to the server's device sign-in endpoints.
+- `sync` - `OutboundSyncEngine` sends the outbox, pulls the change feed and reports the sync status.
 - `ui` - `DaymarkShell` switches between `HomePage` (signed-out view) and `TaskBrowser` (signed-in task list), `AccountController` runs GitHub device sign-in, `TaskEditor` is the add/edit dialog, and `Theme` switches between light and dark. All the styling is in `daymark.css`, where each theme is just a set of color variables.
 - `app` - `DaymarkApplication` just wires everything together and starts JavaFX
 
-## Things I want to add
+## Roadmap
 
-- Over thanksgiving break, fully scale the architecture and add integrations.
+Daymark follows a phased scale-up plan. Phase 0 (CI, coverage and the v1.0.1 release) is
+complete and [accepted](docs/PHASE-0-ACCEPTANCE.md). Phase 1 (the Spring Boot API on PostgreSQL, deployed to restricted Heroku staging)
+and Phase 2 (GitHub sign-in and offline-first sync) are built; Sentry on staging is still to be
+switched on. Next come a React web companion, a live calendar feed with reminders, and
+production hardening.
