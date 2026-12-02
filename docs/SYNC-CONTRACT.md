@@ -94,15 +94,31 @@ Run the PostgreSQL integration tests from the repository root with Java 21 and
 Docker running.
 
 ```sh
-mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT" verify
+mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT,DesktopAccountIsolationIT" verify
 ```
 
 The reactor command also runs unit tests, including desktop TestFX. To run only
 the integration tests without a display, exclude the Surefire tests.
 
 ```sh
-mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT" '-Dtest=!*' -Dsurefire.failIfNoSpecifiedTests=false verify
+mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT,DesktopAccountIsolationIT" '-Dtest=!*' -Dsurefire.failIfNoSpecifiedTests=false verify
 ```
+
+In PowerShell, quote every `-D` argument. PowerShell otherwise splits an unquoted
+argument such as `-Dsurefire.failIfNoSpecifiedTests=false` at the first dot.
+
+```powershell
+mvn -pl daymark-server -am '-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT,DesktopAccountIsolationIT' '-Dtest=!*' '-Dsurefire.failIfNoSpecifiedTests=false' verify
+```
+
+`DesktopSyncConvergenceIT` also covers both desktops completing the same
+repeating occurrence offline, a pending edit or delete whose receipt is lost and
+replayed after the desktop reopens its SQLite file, and a provisional successor
+edited before the server confirms or declines it. `DesktopAccountIsolationIT`
+switches one desktop file between two accounts while a second desktop stays
+signed in to one of them. The desktop TestFX test `StaleSyncRefreshTest` checks
+that sync callbacks from a previous session never update a newly signed-in
+workspace.
 
 ## Desktop durable queue
 
