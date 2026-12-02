@@ -32,7 +32,7 @@ A timestamp query with a UUID tie-breaker needs less storage, but a write with a
 
 ### 6. Last-write-wins
 
-For edits to a live task, the last accepted write in server commit order wins for the whole task. A delayed offline edit can overwrite a newer-looking edit on another device. Fields are not merged. Deletion keeps its separate tombstone rule. Recurring completion updates the parent and creates its successor together, with a stable successor UUID derived from the parent UUID. One occurrence gets at most one successor, including when two clients complete it or when it is marked undone and done again. The [approved UTC and UUIDv5 rules](API-CONTRACT.md#approved-lesson-10-recurrence-interoperability) define which successor every implementation derives.
+For edits to a live task, the last accepted write in server commit order wins for the whole task. A delayed offline edit can overwrite a newer-looking edit on another device. Fields are not merged. Deletion keeps its separate tombstone rule. Recurring completion updates the parent and creates its successor together, with a stable successor UUID derived from the parent UUID. One occurrence gets at most one successor, including when two clients complete it or when it is marked undone and done again. The [approved local-date and UUIDv5 rules](API-CONTRACT.md#approved-local-date-recurrence) define which successor every implementation derives.
 
 ### 7. Retry and idempotency
 
@@ -42,14 +42,24 @@ Create, update, and delete are explicit operations. A create for an existing tas
 
 The UI reads and writes local storage. Each local mutation and its queued operation commit together before the UI reports that the edit was saved locally. The outbox survives application restarts, and related operations such as a create followed by an edit keep their order when sent. Pending edits remain separate from the last confirmed server state, so pulls do not erase pending work. Acknowledgments clear the matching pending operation. Applying a remote change never creates an outbox entry. Tasks, pending operations, and cursors are scoped to the account on both clients.
 
-### 9. Due-date write range
+### 9. Today, time zones and past due dates
+
+Approved by the project owner on 2026-12-02 (closure audit decisions D2 and D3, issue #29).
+
+- **Time zone per device.** Each desktop keeps its own time-zone preference in local settings, defaulting to the operating system's zone. It is not synced and needs no API change. The active zone is shown in the UI.
+- **One meaning of today.** Quick add, the Today view, overdue highlighting, the past-date question and recurring completion all take today from the injected `Clock` in the chosen zone. Nothing on the desktop uses the JVM default zone or UTC for a calendar date.
+- **Due dates stay calendar dates.** A `due_date` is a `LocalDate` with no time or zone, so it shows the same date after a zone change and on devices in other zones. Time of day is a separate change (issue #41).
+- **Past dates are a client question.** When a new or changed due date is before today, the desktop asks whether it is a past task the user forgot to add, and saves it only if they confirm. Viewing, completing or editing another field of an overdue task never asks. CSV import never asks. The server keeps accepting every date in the write range, so offline edits, clock skew and other zones are never rejected at sync time.
+- **Recurring completion.** The desktop sends its local date as `completion_local_date`. The server bounds it as described in the [API contract](API-CONTRACT.md#approved-local-date-recurrence).
+
+### 10. Due-date write range
 
 Both clients accept a `due_date` from `0001-01-01` through `9999-12-31`, inclusive, or `null`. The desktop and server share the range defined in [`TaskValidation`](../daymark-core/src/main/java/com/daymark/domain/TaskValidation.java). For new operations, the API returns `422 validation_failed` on `due_date` with the code `invalid_date` for malformed dates, including `10000-01-01` and `+10000-01-01` because the wire format requires exactly four year digits. A valid calendar date that passes wire syntax but falls outside the range, such as `0000-12-31`, gets `out_of_range`. An identical retry of an operation committed before the rule replays its stored response. A server completion whose successor would fall outside the range rolls back as a whole.
 
 Desktop rules that follow from it:
 
 - **New writes.** Creating, editing, quick add and CSV import refuse out-of-range dates with the shared message. CSV import skips invalid rows and continues. The status line shows the count, and **Import Details** lists each skipped data row with its reason.
-- **Recurring completion.** The desktop service checks the successor date before writing anything. If the next occurrence would fall after `9999-12-31`, the service refuses the completion and the task stays undone. On successful validation in an account workspace, the desktop queues the parent update and inserts at most one local next occurrence in the same transaction with the deterministic UUIDv5 ID (`SuccessorIds.forParent(parent.syncId())`) and UTC date/creation time without queuing a `POST`.
+- **Recurring completion.** The desktop service checks the successor date before writing anything. If the next occurrence would fall after `9999-12-31`, the service refuses the completion and the task stays undone. On successful validation in an account workspace, the desktop queues the parent update and inserts at most one local next occurrence in the same transaction with the deterministic UUIDv5 ID (`SuccessorIds.forParent(parent.syncId())`), a due date computed from the local date in the device's time zone, and a UTC creation time, without queuing a `POST`.
 
 ## Examples
 
@@ -164,15 +174,18 @@ task retains its completion state and creates no next occurrence. If a database
 write fails, the import stops and earlier committed rows remain saved.
 
 Completing a repeating task in an account workspace validates that the next due
-date (computed in UTC) is in range, queues the parent `PUT`, and inserts at most
+date (computed from the local date in the device's time zone) is in range, queues
+the parent `PUT` with that local date as `completion_local_date`, and inserts at most
 one local next occurrence in the same transaction with UUID
 `SuccessorIds.forParent(parent.syncId())`, `provisional_of` set to the parent's
-sync UUID, due date from `Recurrence.nextDueDate` in UTC, UTC `created_at`, and
+sync UUID, due date from `Recurrence.nextDueDate` with the same local date, UTC `created_at`, and
 no queued `POST` (the server creates it in the same event as the parent `PUT`).
 Inserting a provisional successor requires the parent task to exist and be marked
 done in that account and the successor UUID to equal
 `SuccessorIds.forParent(parent.syncId())`. While `provisional_of` is set,
-`due_date` and `created_at` are local estimates computed in UTC at completion.
+`due_date` and `created_at` are local estimates made at completion. The server
+clamps a stale local date (see the API contract), so after a long offline period
+the confirmed due date can be later than the estimate.
 Confirmation adopts the server creation time, retains any queued replacement
 of the due date, and clears `provisional_of`. A row with that UUID in the account
 (including a hidden row) or a confirmed tombstone for that UUID prevents another
