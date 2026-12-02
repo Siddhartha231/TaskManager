@@ -125,7 +125,9 @@ class OpenApiDocumentationTest {
                 "id", "created_at", "title", "description", "due_date", "priority", "recurrence", "done");
         assertThat(strings(create.required("required"))).containsExactlyInAnyOrder("id", "title", "created_at");
         assertThat(update.required("properties").propertyNames()).containsExactlyInAnyOrder(
-                "title", "description", "due_date", "priority", "recurrence", "done");
+                "title", "description", "due_date", "priority", "recurrence", "done", "completion_local_date");
+        assertThat(update.at("/properties/completion_local_date/description").stringValue())
+                .contains("clamps", "UTC-12:00 to UTC+14:00", "Never stored");
         assertThat(strings(update.required("required"))).containsExactlyInAnyOrder(
                 "title", "description", "due_date", "priority", "recurrence", "done");
         assertThat(create.required("additionalProperties").booleanValue()).isFalse();

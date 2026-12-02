@@ -116,4 +116,31 @@ class TaskWriteTest {
         assertEquals(List.of(new ApiError.FieldError("due_date", code, ex.error.errors().get(0).message())),
                 ex.error.errors());
     }
+
+    @Test
+    void acceptsAnOptionalCompletionLocalDateOnlyOnUpdate() {
+        String base = "{\"title\":\"t\",\"description\":null,\"due_date\":null,"
+                + "\"priority\":\"MEDIUM\",\"recurrence\":\"DAILY\",\"done\":true";
+        assertEquals(LocalDate.parse("2026-12-03"), TaskWrite.parse(
+                JSON.readTree(base + ",\"completion_local_date\":\"2026-12-03\"}"), TARGET).completionLocalDate());
+        assertEquals(null, TaskWrite.parse(
+                JSON.readTree(base + ",\"completion_local_date\":null}"), TARGET).completionLocalDate());
+        assertEquals(null, TaskWrite.parse(JSON.readTree(base + "}"), TARGET).completionLocalDate());
+
+        var onCreate = assertThrows(ApiException.class, () -> TaskWrite.parse(JSON.readTree(
+                "{\"id\":\"" + TARGET + "\",\"created_at\":\"2026-02-28T09:00:00\",\"title\":\"t\","
+                        + "\"completion_local_date\":\"2026-12-03\"}"), null));
+        assertEquals(List.of(new ApiError.FieldError("completion_local_date", "unknown_field",
+                "This field is not writable.")), onCreate.error.errors());
+    }
+
+    @Test
+    void rejectsAMalformedCompletionLocalDate() {
+        String base = "{\"title\":\"t\",\"description\":null,\"due_date\":null,"
+                + "\"priority\":\"MEDIUM\",\"recurrence\":\"DAILY\",\"done\":true,\"completion_local_date\":";
+        for (String bad : List.of("\"2026-02-30\"", "\"12/03/2026\"", "\"+10000-01-01\"", "20261203")) {
+            var error = assertThrows(ApiException.class, () -> TaskWrite.parse(JSON.readTree(base + bad + "}"), TARGET));
+            assertEquals("completion_local_date", error.error.errors().get(0).field(), bad);
+        }
+    }
 }

@@ -32,6 +32,9 @@ import static com.daymark.server.PostgresTaskRepository.Receipt;
 
 @Service
 class TaskMutationService {
+    static final ZoneOffset EARLIEST_OFFSET = ZoneOffset.ofHours(-12);
+    static final ZoneOffset LATEST_OFFSET = ZoneOffset.ofHours(14);
+
     private final PostgresTaskRepository repository;
     private final Clock clock;
     private final ObjectWriter json;
@@ -85,7 +88,7 @@ class TaskMutationService {
             }
             case PUT -> {
                 TaskEntry edited = fromWrite(account, request, current.createdAt(), now, version);
-                TaskEntry successor = successor(current, edited, now);
+                TaskEntry successor = successor(current, edited, now, request.completionLocalDate());
                 repository.update(edited);
                 TaskView view = TaskView.from(edited);
                 if (successor == null) {
@@ -109,7 +112,7 @@ class TaskMutationService {
         };
     }
 
-    private TaskEntry successor(TaskEntry current, TaskEntry edited, Instant now) {
+    private TaskEntry successor(TaskEntry current, TaskEntry edited, Instant now, LocalDate completionLocalDate) {
         if (current.done() || !edited.done() || edited.recurrence() == Recurrence.NONE
                 || repository.hasSuccessor(edited.accountId(), edited.id())) {
             return null;
@@ -120,7 +123,7 @@ class TaskMutationService {
             throw ApiException.taskConflict(occupied.deletedAt() != null);
         }
         LocalDateTime local = LocalDateTime.ofInstant(now, ZoneOffset.UTC);
-        LocalDate due = edited.recurrence().nextDueDate(edited.dueDate(), local.toLocalDate());
+        LocalDate due = edited.recurrence().nextDueDate(edited.dueDate(), effectiveToday(now, completionLocalDate));
         // Thrown before any task row is written; the transaction also rolls back the advanced account version.
         if (!TaskWrite.supportedDueDate(due)) {
             throw ApiException.validation(List.of(new ApiError.FieldError("due_date", "out_of_range",
@@ -129,6 +132,22 @@ class TaskMutationService {
         }
         return new TaskEntry(edited.accountId(), child, edited.title(), edited.description(), due,
                 edited.priority(), edited.recurrence(), false, local, now, null, edited.version());
+    }
+
+    /**
+     * The approved local-date rule (API contract, "Approved local-date recurrence"): the client's local date at
+     * completion, clamped to the dates some time zone shows at the accepted instant, or the UTC date when absent.
+     */
+    static LocalDate effectiveToday(Instant accepted, LocalDate completionLocalDate) {
+        if (completionLocalDate == null) {
+            return LocalDate.ofInstant(accepted, ZoneOffset.UTC);
+        }
+        LocalDate earliest = LocalDate.ofInstant(accepted, EARLIEST_OFFSET);
+        LocalDate latest = LocalDate.ofInstant(accepted, LATEST_OFFSET);
+        if (completionLocalDate.isBefore(earliest)) {
+            return earliest;
+        }
+        return completionLocalDate.isAfter(latest) ? latest : completionLocalDate;
     }
 
     private static TaskEntry fromWrite(UUID account, TaskWrite request, LocalDateTime createdAt, Instant now,
@@ -158,6 +177,11 @@ class TaskMutationService {
                     canonical.writeBoolean(request.done());
                     writeText(canonical, request.createdAt() == null ? null
                             : DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(request.createdAt()));
+                    // Appended only when present, so receipts stored before this field keep their fingerprints.
+                    if (request.completionLocalDate() != null) {
+                        canonical.writeBoolean(true);
+                        writeText(canonical, request.completionLocalDate().toString());
+                    }
                 }
             }
             System.arraycopy(digest.digest(), 0, versioned, 1, 32);

@@ -1002,6 +1002,41 @@ class PostgresContractIT {
     }
 
     @Test
+    void completionLocalDateIsClampedAndDecidesTheSuccessorDate() throws Exception {
+        // The fixed clock is 2026-12-01T00:30Z: UTC-12:00 shows 2026-11-30 and UTC+14:00 shows 2026-12-01.
+        UUID account = UUID.randomUUID();
+        java.util.Map<String, String> expected = new java.util.LinkedHashMap<>();
+        expected.put("\"2026-11-30\"", "2026-12-01"); // a west-of-UTC device keeps its own today
+        expected.put("\"2026-12-01\"", "2026-12-02");
+        expected.put("\"2026-11-01\"", "2026-12-01"); // stale offline date raised to the earliest zone
+        expected.put("\"2027-06-01\"", "2026-12-02"); // future date lowered to the latest zone
+        expected.put("null", "2026-12-02");             // older clients keep the UTC rule
+        int version = 0;
+        for (var entry : expected.entrySet()) {
+            UUID parent = UUID.randomUUID();
+            assertEquals(201, create(account, UUID.randomUUID(), createBody(parent, "daily")).getResponse().getStatus());
+            String edit = updateBody("daily", true, "DAILY").replace("\"2028-02-29\"", "null")
+                    .replaceFirst("}$", ",\"completion_local_date\":" + entry.getKey() + "}");
+            MvcResult completed = update(account, parent, UUID.randomUUID(), edit);
+            assertEquals(200, completed.getResponse().getStatus(), body(completed));
+            org.junit.jupiter.api.Assertions.assertFalse(body(completed).contains("completion_local_date"));
+            version += 2;
+            String feed = changes(account, null);
+            List<String> successors = JsonPath.read(feed,
+                    "$.events[?(@.version == '" + version + "')].changes[1].task.due_date");
+            assertEquals(List.of(entry.getValue()), successors, entry.getKey());
+        }
+
+        UUID parent = UUID.randomUUID();
+        assertEquals(201, create(account, UUID.randomUUID(), createBody(parent, "daily")).getResponse().getStatus());
+        String malformed = updateBody("daily", true, "DAILY").replaceFirst("}$", ",\"completion_local_date\":\"2026-02-30\"}");
+        MvcResult refused = update(account, parent, UUID.randomUUID(), malformed);
+        assertEquals(422, refused.getResponse().getStatus(), body(refused));
+        assertEquals("completion_local_date", JsonPath.read(body(refused), "$.errors[0].field"));
+        assertEquals("invalid_date", JsonPath.read(body(refused), "$.errors[0].code"));
+    }
+
+    @Test
     void recurringSuccessorCollisionLeavesParentUnchanged() throws Exception {
         UUID a = UUID.randomUUID(), parent = UUID.fromString("16e7a8dd-2166-4c2f-b2f4-dcb8060e6908");
         UUID child = UUID.fromString("27c52644-98bc-5bcd-941c-6da63e68750a");
