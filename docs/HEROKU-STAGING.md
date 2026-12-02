@@ -29,9 +29,12 @@ approach A would overwrite B's releases.
 
 ## How a staging release runs
 
-1. **Deploy Heroku staging** (`.github/workflows/deploy-staging.yml`) is started by hand from
-   `main`. It reuses `ci.yml` for the full suite (Windows packaging skipped), then builds the
-   server JAR and stages `daymark-server.jar`, `deploy/heroku/Procfile`,
+1. **Deploy Heroku staging** (`.github/workflows/deploy-staging.yml`) runs on every push to `main`,
+   which includes each merged pull request, unless the push changes only Markdown files or `docs/`.
+   It can also be started by hand from `main` in the Actions tab to redeploy. Deploys run one at a
+   time (`concurrency: heroku-staging`); a newer deploy waiting in the queue replaces an older one
+   that has not started. It reuses `ci.yml` for the full suite (Windows packaging skipped), then
+   builds the server JAR and stages `daymark-server.jar`, `deploy/heroku/Procfile`,
    `deploy/heroku/system.properties` and a `DEPLOYED_COMMIT` file.
 2. The deployer (version 4.0.15, SHA-256 pinned) uploads those files. Heroku's `heroku/jvm`
    buildpack installs the latest Java 21 patch (`java.runtime.version=21`).
