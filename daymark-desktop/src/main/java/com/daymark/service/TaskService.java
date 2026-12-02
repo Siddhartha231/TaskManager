@@ -10,9 +10,11 @@ import com.daymark.persistence.TaskRepository;
 import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -35,8 +37,9 @@ public class TaskService {
     private final TaskRepository repository;
     private final QuickAddParser quickAddParser = new QuickAddParser();
 
-    // "what day is it" comes from a clock so the tests can pin it to a fixed date
-    private final Clock clock;
+    // "what day is it" comes from a clock so the tests can pin it to a fixed date. Its zone is the
+    // device's chosen time zone, and every desktop notion of today uses it (SYNC-CONTRACT section 9).
+    private Clock clock;
 
     // the most recently deleted task, kept around so the delete can be undone
     private Task lastDeleted;
@@ -56,6 +59,28 @@ public class TaskService {
     public TaskService(TaskRepository repository, Clock clock) {
         this.repository = repository;
         this.clock = clock;
+    }
+
+    /** Today's date in the chosen time zone. */
+    public LocalDate today() {
+        return LocalDate.now(clock);
+    }
+
+    public ZoneId zone() {
+        return clock.getZone();
+    }
+
+    /** Switches the time zone that decides today. Stored due dates are calendar dates and never change. */
+    public void setZone(ZoneId zone) {
+        clock = clock.withZone(Objects.requireNonNull(zone, "zone"));
+    }
+
+    /**
+     * True when a due date being entered is before today, which the UI confirms with the user
+     * before saving. This is only a client question: the server accepts every in-range date.
+     */
+    public boolean isBeforeToday(LocalDate dueDate) {
+        return dueDate != null && dueDate.isBefore(today());
     }
 
     public List<Task> getAllTasks() {
@@ -84,7 +109,16 @@ public class TaskService {
     // Creates a task from one line of text like "essay due fri !high".
     // See QuickAddParser for what it understands.
     public Task quickAdd(String text) {
-        Task parsed = quickAddParser.parse(text, LocalDate.now(clock));
+        return createParsed(parseQuickAdd(text));
+    }
+
+    /** Parses one quick-add line without saving it, so the UI can ask about a past date first. */
+    public Task parseQuickAdd(String text) {
+        return quickAddParser.parse(text, today());
+    }
+
+    /** Saves a task returned by {@link #parseQuickAdd(String)}. */
+    public Task createParsed(Task parsed) {
         return createTask(parsed.title(), parsed.description(), parsed.dueDate(),
                 parsed.priority(), parsed.recurrence());
     }
@@ -167,8 +201,9 @@ public class TaskService {
     }
 
     private void completeTask(TaskRepository transaction, Task completed) {
-        Task next = nextOccurrence(completed);
-        transaction.update(completed);
+        LocalDate localToday = today();
+        Task next = nextOccurrence(completed, localToday);
+        transaction.complete(completed, localToday);
         if (next != null) {
             transaction.insertProvisionalSuccessor(completed, next);
         }
@@ -219,12 +254,14 @@ public class TaskService {
     // A repeating task comes back as a new task with the next due date. Returns null for a
     // task that doesn't repeat. Throws when the next due date would fall outside the shared
     // range, so the caller must not have written the completion yet.
-    private Task nextOccurrence(Task completed) {
+    // The date comes from the user's local today, the same date the completion sends to the server;
+    // the creation time stays in UTC as the sync contract requires.
+    private Task nextOccurrence(Task completed, LocalDate localToday) {
         if (completed.recurrence() == Recurrence.NONE) {
             return null;
         }
         Clock utcClock = clock.withZone(ZoneOffset.UTC);
-        LocalDate next = completed.recurrence().nextDueDate(completed.dueDate(), LocalDate.now(utcClock));
+        LocalDate next = completed.recurrence().nextDueDate(completed.dueDate(), localToday);
         if (!TaskValidation.isSupportedDueDate(next)) {
             throw new IllegalArgumentException("Completing this task would schedule its next occurrence outside "
                     + DUE_DATE_RANGE + ", so it was not marked done. Change its due date or set Repeats to Never first.");

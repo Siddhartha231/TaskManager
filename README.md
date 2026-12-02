@@ -58,7 +58,9 @@ stop and check with the maintainer. Keep operating-system protections enabled.
 - Filter by priority and search by text
 - Overdue tasks show up in red
 - Quick add: type a whole task on one line, like `essay due fri !high`
-- Repeating tasks (daily, weekly, monthly) - finishing one queues the completion and creates one local next occurrence using the deterministic UUIDv5 ID
+- Repeating tasks (daily, weekly, monthly) - finishing one queues the completion and creates one local next occurrence using the deterministic UUIDv5 ID; its next date counts from your local today, which the completion sends to the server
+- A due date before today asks whether it is a past task you forgot to add before saving it (CSV import never asks)
+- Choose the time zone that decides "today" on this computer (View > Time Zone...); it is saved per device and shown at the bottom right
 - Undo for delete
 - Keyboard shortcuts for everything (press F1 in the app for the list)
 - Import and export tasks as CSV, and export due dates as an `.ics` calendar file

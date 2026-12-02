@@ -24,6 +24,18 @@ public class InMemoryTaskRepository implements TaskRepository {
     private final Set<UUID> seenSyncIds = new HashSet<>();
     private final Map<Integer, UUID> provisionalOf = new HashMap<>();
     private int nextId = 1;
+    private final List<java.time.LocalDate> completionLocalDates = new ArrayList<>();
+
+    /** The local dates passed with each completion, in order, so tests can check what sync would send. */
+    public List<java.time.LocalDate> completionLocalDates() {
+        return List.copyOf(completionLocalDates);
+    }
+
+    @Override
+    public void complete(Task completed, java.time.LocalDate completionLocalDate) {
+        update(completed);
+        completionLocalDates.add(completionLocalDate);
+    }
 
     @Override
     public <T> T inTransaction(Function<TaskRepository, T> action) {

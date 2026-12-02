@@ -3,6 +3,7 @@ package com.daymark.persistence;
 import com.daymark.domain.Task;
 
 import java.sql.SQLException;
+import java.time.LocalDate;
 
 public final class SyncingTaskRepository extends SQLiteTaskRepository {
     private final Runnable onEnqueued;
@@ -44,6 +45,15 @@ public final class SyncingTaskRepository extends SQLiteTaskRepository {
     }
 
     @Override
+    public void complete(Task completed, LocalDate completionLocalDate) {
+        db.write(() -> {
+            updateRow(completed);
+            enqueue("PUT", completed, completionLocalDate);
+            return null;
+        });
+    }
+
+    @Override
     public void delete(int id) {
         db.write(() -> {
             Task task = findById(id);
@@ -56,8 +66,12 @@ public final class SyncingTaskRepository extends SQLiteTaskRepository {
     }
 
     private void enqueue(String method, Task task) {
+        enqueue(method, task, null);
+    }
+
+    private void enqueue(String method, Task task, LocalDate completionLocalDate) {
         try {
-            SQLiteOutbox.enqueue(db, accountId, method, task);
+            SQLiteOutbox.enqueue(db, accountId, method, task, completionLocalDate);
             db.afterCommit(onEnqueued);
         } catch (SQLException e) {
             throw storageFailure(e);

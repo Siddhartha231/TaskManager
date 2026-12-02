@@ -165,7 +165,8 @@ class SyncingTaskRepositoryTest {
     @Test
     void recurrenceCreatesOneUuidV5LocalNextOccurrenceWithoutPostAndHandlesTogglesEditsDeletesUndo()
             throws Exception {
-        // 2026-12-01T02:00Z is 2026-11-30T21:00 in America/New_York: verifies UTC date/time is used.
+        // 2026-12-01T02:00Z is 2026-11-30T21:00 in America/New_York: the local date decides the next
+        // occurrence and travels with the PUT, while the creation time stays in UTC.
         Clock nyClock = Clock.fixed(Instant.parse("2026-12-01T02:00:00Z"), ZoneId.of("America/New_York"));
         try (DatabaseManager db = new DatabaseManager(":memory:")) {
             long account = new AccountWorkspaceService(db).openAccount("https://daymark.example",
@@ -183,6 +184,9 @@ class SyncingTaskRepositoryTest {
             assertEquals(List.of("PUT"), methods(db));
             Envelope parentPut = envelope(db.getConnection());
             assertEquals(parent.syncId(), parentPut.task());
+            String putBody = new String(parentPut.body(), StandardCharsets.UTF_8);
+            assertTrue(putBody.contains("\"done\":true"), putBody);
+            assertTrue(putBody.contains("\"completion_local_date\":\"2026-11-30\""), putBody);
 
             List<Task> all = service.getAllTasks();
             assertEquals(2, all.size());
@@ -191,7 +195,7 @@ class SyncingTaskRepositoryTest {
             assertEquals(expectedSuccessorUuid, next.syncId());
             assertEquals("Water plants", next.title());
             assertEquals("fern", next.description());
-            assertEquals(LocalDate.of(2026, 12, 1), next.dueDate());
+            assertEquals(LocalDate.of(2026, 11, 30), next.dueDate());
             assertEquals(LocalDateTime.of(2026, 12, 1, 2, 0), next.createdAt());
             assertEquals(Priority.HIGH, next.priority());
             assertEquals(Recurrence.DAILY, next.recurrence());
@@ -513,6 +517,7 @@ class SyncingTaskRepositoryTest {
                     queued.stream().map(Envelope::task).toList());
             String body = new String(queued.getLast().body(), StandardCharsets.UTF_8);
             assertTrue(body.contains("\"done\":true"), body);
+            assertFalse(body.contains("completion_local_date"), body);
         }
 
         try (DatabaseManager reopened = new DatabaseManager(existing)) {

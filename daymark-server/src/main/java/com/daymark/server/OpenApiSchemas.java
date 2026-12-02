@@ -26,7 +26,14 @@ final class OpenApiSchemas {
                 .addProperty("created_at", localDateTime()));
         schemas.addSchemas("UpdateTask", editableFields(
                 object("title", "description", "due_date", "priority", "recurrence", "done"), false)
-                .description("Task replacement payload. Request bodies are capped at 2 MiB (2,097,152 bytes)."));
+                .description("Task replacement payload. Request bodies are capped at 2 MiB (2,097,152 bytes).")
+                .addProperty("completion_local_date", nullable(new StringSchema().format("date")
+                        .pattern("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")).description("""
+                        Optional. The client's local YYYY-MM-DD date when the user marked the task done. Used only
+                        when this update completes a live recurring task: the server clamps it to the dates some
+                        time zone (UTC-12:00 to UTC+14:00) shows at the accepted instant and derives the next
+                        occurrence from it. Absent or null uses the UTC date. Never stored or returned.
+                        """)));
         schemas.addSchemas("Task", object("id", "title", "description", "due_date", "priority", "recurrence", "done",
                         "created_at", "updated_at", "deleted_at", "version")
                 .addProperty("id", uuid())

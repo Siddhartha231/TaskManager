@@ -16,7 +16,10 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 record TaskWrite(UUID id, LocalDateTime createdAt, String title, String description, LocalDate dueDate,
-                 Priority priority, Recurrence recurrence, boolean done, boolean dueDateOutOfRange) {
+                 Priority priority, Recurrence recurrence, boolean done, boolean dueDateOutOfRange,
+                 LocalDate completionLocalDate) {
+    static final String COMPLETION_LOCAL_DATE = "completion_local_date";
+
     private static final Set<String> EDITABLE =
             Set.of("title", "description", "due_date", "priority", "recurrence", "done");
     private static final Pattern UUID_TEXT = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
@@ -43,7 +46,8 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
 
         Fields fields = new Fields(body, target == null);
         for (String name : body.propertyNames()) {
-            if (!EDITABLE.contains(name) && !(fields.create && (name.equals("id") || name.equals("created_at")))) {
+            if (!EDITABLE.contains(name) && !(fields.create && (name.equals("id") || name.equals("created_at")))
+                    && !(!fields.create && name.equals(COMPLETION_LOCAL_DATE))) {
                 fields.error(name, "unknown_field", "This field is not writable.");
             }
         }
@@ -59,11 +63,13 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
         Priority priority = fields.enumValue("priority", Priority.class, Priority.MEDIUM);
         Recurrence recurrence = fields.enumValue("recurrence", Recurrence.class, Recurrence.NONE);
         boolean done = fields.done();
+        LocalDate completionLocalDate = fields.create ? null : fields.completionLocalDate();
 
         if (fields.errors.size() > (fields.dueDateOutOfRange ? 1 : 0)) {
             throw ApiException.validation(fields.errors);
         }
-        return new TaskWrite(id, created, title, description, due, priority, recurrence, done, fields.dueDateOutOfRange);
+        return new TaskWrite(id, created, title, description, due, priority, recurrence, done, fields.dueDateOutOfRange,
+                completionLocalDate);
     }
 
     private static final class Fields {
@@ -142,7 +148,24 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
         }
 
         LocalDate dueDate() {
-            String raw = text("due_date", !create, true);
+            LocalDate date = calendarDate("due_date", !create);
+            if (date == null) {
+                return null;
+            }
+            if (!supportedDueDate(date)) {
+                dueDateOutOfRange = true;
+                errors.add(DUE_DATE_OUT_OF_RANGE);
+            }
+            return date;
+        }
+
+        // The client's local date at completion; only recurrence uses it, and the server clamps it.
+        LocalDate completionLocalDate() {
+            return calendarDate(COMPLETION_LOCAL_DATE, false);
+        }
+
+        private LocalDate calendarDate(String name, boolean required) {
+            String raw = text(name, required, true);
             if (raw == null) {
                 return null;
             }
@@ -155,12 +178,7 @@ record TaskWrite(UUID id, LocalDateTime createdAt, String title, String descript
                 // The error is the same for invalid syntax and invalid dates.
             }
             if (date == null) {
-                error("due_date", "invalid_date", "Use a real calendar date in YYYY-MM-DD form.");
-                return null;
-            }
-            if (!supportedDueDate(date)) {
-                dueDateOutOfRange = true;
-                errors.add(DUE_DATE_OUT_OF_RANGE);
+                error(name, "invalid_date", "Use a real calendar date in YYYY-MM-DD form.");
             }
             return date;
         }

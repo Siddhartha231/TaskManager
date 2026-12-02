@@ -302,6 +302,8 @@ class TaskWorkflowTest {
         DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
         robot.interact(() -> picker.setValue(LocalDate.of(1, 1, 1)));
         clickDialogButton(robot, ButtonType.OK);
+        // a date before today asks first (issue #29)
+        clickDialogButton(robot, PastDateQuestion.SAVE_PAST_TASK);
 
         assertEquals(1, service.getAllTasks().size());
         assertEquals(LocalDate.of(1, 1, 1), service.getAllTasks().get(0).dueDate());
@@ -340,6 +342,102 @@ class TaskWorkflowTest {
         assertTrue(service.getAllTasks().isEmpty());
         // the line is still there to be corrected
         assertEquals("essay due 0000-01-01", robot.lookup("#quickAddField").queryAs(TextField.class).getText());
+    }
+
+    // ---- past due dates and the device time zone (issue #29) ----
+
+    @Test
+    void testQuickAddWithAPastDateAsksAndNoKeepsTheText(FxRobot robot) {
+        robot.clickOn("#quickAddField").write("essay due 2020-01-15");
+        robot.push(KeyCode.ENTER);
+
+        waitFor(robot, "#pastDateDialog");
+        clickDialogButton(robot, PastDateQuestion.CHANGE_DATE);
+        assertTrue(service.getAllTasks().isEmpty());
+        assertEquals("essay due 2020-01-15", robot.lookup("#quickAddField").queryAs(TextField.class).getText());
+
+        // pressing Enter again and saying yes saves it with the past date
+        robot.clickOn("#quickAddField").push(KeyCode.ENTER);
+        clickDialogButton(robot, PastDateQuestion.SAVE_PAST_TASK);
+        assertEquals(1, service.getAllTasks().size());
+        assertEquals(LocalDate.of(2020, 1, 15), service.getAllTasks().get(0).dueDate());
+        assertEquals("", robot.lookup("#quickAddField").queryAs(TextField.class).getText());
+    }
+
+    @Test
+    void testEditorAsksAboutAPastDateAndNoKeepsTheDialogOpen(FxRobot robot) {
+        LocalDate past = LocalDate.now().minusDays(3);
+        robot.clickOn("Add Task");
+        robot.clickOn(waitFor(robot, "#titleField").point()).write("Forgot to add this");
+        DatePicker picker = robot.lookup("#dueDatePicker").queryAs(DatePicker.class);
+        robot.interact(() -> picker.setValue(past));
+        clickDialogButton(robot, ButtonType.OK);
+
+        waitFor(robot, "#pastDateDialog");
+        clickDialogButton(robot, PastDateQuestion.CHANGE_DATE);
+        Label error = (Label) waitFor(robot, "#dueDateError").node();
+        assertTrue(error.getText().contains("Change the due date"), error.getText());
+        assertTrue(service.getAllTasks().isEmpty());
+
+        clickDialogButton(robot, ButtonType.OK);
+        clickDialogButton(robot, PastDateQuestion.SAVE_PAST_TASK);
+        assertEquals(1, service.getAllTasks().size());
+        assertEquals(past, service.getAllTasks().get(0).dueDate());
+    }
+
+    @Test
+    void testEditingAnOverdueTaskWithoutChangingTheDateDoesNotAsk(FxRobot robot) {
+        robot.interact(() -> {
+            service.createTask("Overdue essay", null, LocalDate.now().minusDays(5), Priority.MEDIUM);
+            browser.reloadFromStorage();
+        });
+
+        robot.clickOn("Overdue essay");
+        robot.clickOn("Edit");
+        DialogTarget titleField = waitFor(robot, "#titleField");
+        robot.interact(((TextField) titleField.node())::clear);
+        robot.clickOn(titleField.point()).write("Overdue essay draft");
+        clickDialogButton(robot, ButtonType.OK);
+
+        WaitForAsyncUtils.waitForFxEvents();
+        assertEquals("Overdue essay draft", service.getAllTasks().get(0).title());
+    }
+
+    @Test
+    void testTimeZonePickerChangesTodayForThisDevice(FxRobot robot) {
+        java.time.ZoneId before = TimeZonePreference.chosenZone();
+        try {
+            robot.clickOn("View").clickOn("Time Zone...");
+            DialogTarget box = waitFor(robot, "#timeZoneBox");
+            @SuppressWarnings("unchecked")
+            ComboBox<String> zones = (ComboBox<String>) box.node();
+            assertTrue(zones.getItems().get(0).startsWith("System default"), zones.getItems().get(0));
+            assertTrue(zones.getItems().contains("Pacific/Kiritimati"));
+            robot.interact(() -> zones.setValue("Pacific/Kiritimati"));
+            clickDialogButton(robot, ButtonType.OK);
+
+            WaitForAsyncUtils.waitForFxEvents();
+            assertEquals(java.time.ZoneId.of("Pacific/Kiritimati"), service.zone());
+            assertEquals(java.time.ZoneId.of("Pacific/Kiritimati"), TimeZonePreference.chosenZone());
+            assertEquals("Time zone: Pacific/Kiritimati",
+                    robot.lookup("#timeZoneLabel").queryAs(Label.class).getText());
+            assertEquals(LocalDate.now(java.time.ZoneId.of("Pacific/Kiritimati")), service.today());
+
+            // back to the system zone
+            robot.clickOn("View").clickOn("Time Zone...");
+            DialogTarget again = waitFor(robot, "#timeZoneBox");
+            @SuppressWarnings("unchecked")
+            ComboBox<String> zonesAgain = (ComboBox<String>) again.node();
+            robot.interact(() -> zonesAgain.setValue(zonesAgain.getItems().get(0)));
+            clickDialogButton(robot, ButtonType.OK);
+            WaitForAsyncUtils.waitForFxEvents();
+            assertNull(TimeZonePreference.chosenZone());
+            assertEquals(java.time.ZoneId.systemDefault(), service.zone());
+            assertTrue(robot.lookup("#timeZoneLabel").queryAs(Label.class).getText().endsWith("(system)"));
+        } finally {
+            // this is a real per-user preference, so leave it as it was
+            TimeZonePreference.setChosenZone(before);
+        }
     }
 
     // ---- keyboard shortcuts ----

@@ -289,6 +289,117 @@ class TaskMutationServiceTest {
                 """), TASK);
     }
 
+    @Test
+    void effectiveTodayUsesTheUtcDateWhenTheClientSendsNoLocalDate() {
+        assertEquals(LocalDate.parse("2026-12-01"), TaskMutationService.effectiveToday(NOW, null));
+    }
+
+    @Test
+    void effectiveTodayKeepsAClientDateThatSomeTimeZoneShowsAtTheAcceptedInstant() {
+        // 2026-12-02T23:00Z is 2026-12-02 at UTC-12:00 and 2026-12-03 at UTC+14:00 (and in Tokyo).
+        Instant accepted = Instant.parse("2026-12-02T23:00:00Z");
+        assertEquals(LocalDate.parse("2026-12-02"),
+                TaskMutationService.effectiveToday(accepted, LocalDate.parse("2026-12-02")));
+        assertEquals(LocalDate.parse("2026-12-03"),
+                TaskMutationService.effectiveToday(accepted, LocalDate.parse("2026-12-03")));
+    }
+
+    @Test
+    void effectiveTodayClampsStaleAndFutureClientDatesToTheZoneBounds() {
+        Instant accepted = Instant.parse("2026-12-02T23:00:00Z");
+        assertEquals(LocalDate.parse("2026-12-02"),
+                TaskMutationService.effectiveToday(accepted, LocalDate.parse("2026-11-20")));
+        assertEquals(LocalDate.parse("2026-12-03"),
+                TaskMutationService.effectiveToday(accepted, LocalDate.parse("2027-01-01")));
+    }
+
+    @Test
+    void effectiveTodayCoversTheExtremeOffsetsJustAfterMidnightUtc() {
+        // 00:30Z: UTC-12:00 still shows the previous day; UTC+14:00 already shows 14:30 the same day.
+        assertEquals(LocalDate.parse("2026-11-30"),
+                TaskMutationService.effectiveToday(NOW, LocalDate.parse("2026-11-30")));
+        assertEquals(LocalDate.parse("2026-12-01"),
+                TaskMutationService.effectiveToday(NOW, LocalDate.parse("2026-12-02")));
+        assertEquals(LocalDate.parse("2026-11-30"),
+                TaskMutationService.effectiveToday(NOW, LocalDate.parse("2026-11-29")));
+    }
+
+    @Test
+    void recurringCompletionDerivesTheSuccessorFromTheClientsLocalDate() {
+        Instant tokyoMorning = Instant.parse("2026-12-02T23:00:00Z");
+        var tokyo = new TaskMutationService(repository, Clock.fixed(tokyoMorning, ZoneOffset.UTC), json);
+        when(repository.find(ACCOUNT, TASK)).thenReturn(Optional.of(existing(null)));
+        when(repository.advanceVersion(ACCOUNT)).thenReturn(8L);
+
+        tokyo.execute(ACCOUNT, OPERATION, PUT, TASK, completion("2026-12-01", "\"2026-12-03\""));
+
+        var successor = ArgumentCaptor.forClass(TaskEntry.class);
+        org.mockito.Mockito.verify(repository).insert(successor.capture(), eq(TASK));
+        // The old UTC rule gave 2026-12-02, which Tokyo already showed as overdue.
+        assertEquals(LocalDate.parse("2026-12-03"), successor.getValue().dueDate());
+    }
+
+    @Test
+    void recurringCompletionWithoutALocalDateKeepsTheUtcRule() {
+        Instant tokyoMorning = Instant.parse("2026-12-02T23:00:00Z");
+        var tokyo = new TaskMutationService(repository, Clock.fixed(tokyoMorning, ZoneOffset.UTC), json);
+        when(repository.find(ACCOUNT, TASK)).thenReturn(Optional.of(existing(null)));
+        when(repository.advanceVersion(ACCOUNT)).thenReturn(8L);
+
+        tokyo.execute(ACCOUNT, OPERATION, PUT, TASK, completion("2026-12-01", "null"));
+
+        var successor = ArgumentCaptor.forClass(TaskEntry.class);
+        org.mockito.Mockito.verify(repository).insert(successor.capture(), eq(TASK));
+        assertEquals(LocalDate.parse("2026-12-02"), successor.getValue().dueDate());
+    }
+
+    @Test
+    void changingTheLocalDateUnderTheSameOperationKeyIsAConflict() {
+        when(repository.find(ACCOUNT, TASK)).thenReturn(Optional.of(existing(null)));
+        when(repository.advanceVersion(ACCOUNT)).thenReturn(8L);
+        service.execute(ACCOUNT, OPERATION, PUT, TASK, completion("2026-12-01", "\"2026-12-01\""));
+        var stored = ArgumentCaptor.forClass(Receipt.class);
+        org.mockito.Mockito.verify(repository).storeReceipt(eq(ACCOUNT), eq(OPERATION), stored.capture(), eq(8L));
+        clearInvocations(repository);
+        when(repository.findReceipt(ACCOUNT, OPERATION)).thenReturn(Optional.of(stored.getValue()));
+
+        var replay = service.execute(ACCOUNT, OPERATION, PUT, TASK, completion("2026-12-01", "\"2026-12-01\""));
+        assertArrayEquals(stored.getValue().body(), replay.body());
+
+        var error = assertThrows(ApiException.class, () ->
+                service.execute(ACCOUNT, OPERATION, PUT, TASK, completion("2026-12-01", "\"2026-11-30\"")));
+        assertEquals(HttpStatus.CONFLICT, error.status);
+    }
+
+    @Test
+    void anUpdateWithoutALocalDateKeepsItsPreFieldFingerprint() {
+        var withoutField = TaskWrite.parse(json.readTree("""
+                {"title":"Outline","description":null,"due_date":"2026-12-01","priority":"HIGH",
+                 "recurrence":"DAILY","done":true}
+                """), TASK);
+        var explicitNull = TaskWrite.parse(json.readTree("""
+                {"title":"Outline","description":null,"due_date":"2026-12-01","priority":"HIGH",
+                 "recurrence":"DAILY","done":true,"completion_local_date":null}
+                """), TASK);
+        when(repository.find(ACCOUNT, TASK)).thenReturn(Optional.of(existing(null)));
+        when(repository.advanceVersion(ACCOUNT)).thenReturn(8L);
+        service.execute(ACCOUNT, OPERATION, PUT, TASK, withoutField);
+        var stored = ArgumentCaptor.forClass(Receipt.class);
+        org.mockito.Mockito.verify(repository).storeReceipt(eq(ACCOUNT), eq(OPERATION), stored.capture(), eq(8L));
+        clearInvocations(repository);
+        when(repository.findReceipt(ACCOUNT, OPERATION)).thenReturn(Optional.of(stored.getValue()));
+
+        var replay = service.execute(ACCOUNT, OPERATION, PUT, TASK, explicitNull);
+        assertArrayEquals(stored.getValue().body(), replay.body());
+    }
+
+    private TaskWrite completion(String dueDate, String localDateJson) {
+        return TaskWrite.parse(json.readTree("""
+                {"title":"Outline","description":null,"due_date":"%s","priority":"HIGH",
+                 "recurrence":"DAILY","done":true,"completion_local_date":%s}
+                """.formatted(dueDate, localDateJson)), TASK);
+    }
+
     private static TaskEntry existing(Instant deleted) {
         return new TaskEntry(ACCOUNT, TASK, "Old title", null, null, Priority.LOW, Recurrence.NONE,
                 false, CREATED, deleted == null ? CREATED.toInstant(ZoneOffset.UTC) : deleted, deleted, 7);
