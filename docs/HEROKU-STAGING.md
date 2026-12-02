@@ -129,11 +129,16 @@ values are stored.
    openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out jwt-stg1.pem
    heroku config:set -a daymark-staging \
      DAYMARK_AUTH_ACTIVEKEYID=stg1 \
-     DAYMARK_AUTH_PRIVATEKEY="$(openssl pkcs8 -topk8 -nocrypt -in jwt-stg1.pem -outform DER | openssl base64 -A)" \
-     DAYMARK_AUTH_PUBLICKEYS_STG1="$(openssl pkey -in jwt-stg1.pem -pubout -outform DER | openssl base64 -A)" \
+     DAYMARK_AUTH_PRIVATEKEY="$(openssl pkcs8 -topk8 -nocrypt -in jwt-stg1.pem -outform DER | openssl base64 -A | tr -d '\r')" \
+     DAYMARK_AUTH_PUBLICKEYS_STG1="$(openssl pkey -in jwt-stg1.pem -pubout -outform DER | openssl base64 -A | tr -d '\r')" \
      DAYMARK_CURSORS_ACTIVEKEYID=stg1 \
-     DAYMARK_CURSORS_KEYS_STG1="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n')"
+     DAYMARK_CURSORS_KEYS_STG1="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\r\n')"
+   heroku config:get DAYMARK_CURSORS_KEYS_STG1 -a daymark-staging | tr -d '\n' | wc -c   # 43
    ```
+   The `tr -d '\r'` steps matter in Git Bash on Windows, where `openssl` can end its output with a
+   carriage return that command substitution keeps. A cursor key with a stray `\r` makes the web
+   dyno exit at startup with "Daymark cursor keys must be unpadded Base64URL with at least 32 bytes"
+   while the release phase still succeeds. The check above must print `43`.
    Store `jwt-stg1.pem` in a password manager if you want a recoverable copy, then delete it.
 6. **Set the remaining config vars**:
    ```bash
