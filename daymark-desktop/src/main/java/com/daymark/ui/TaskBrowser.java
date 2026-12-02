@@ -83,6 +83,7 @@ public class TaskBrowser extends BorderPane {
     private final Label syncStatusLabel = new Label();
     private final Button syncDetailsButton = new Button("Sync Details");
     private final Supplier<List<Issue>> syncIssues;
+    private String pullIssue = "";
     private final Button importDetailsButton = new Button("Import Details");
     private final Button undoButton = new Button("Undo");
 
@@ -389,7 +390,8 @@ public class TaskBrowser extends BorderPane {
     void updateSyncStatus(SyncStatus status) {
         if (guard.isClosed()) return;
         syncStatusLabel.setText(status.label());
-        syncDetailsButton.setVisible(status.failed() + status.blocked() > 0);
+        pullIssue = status.pullIssueDescription();
+        syncDetailsButton.setVisible(status.hasIssues());
     }
 
     void reloadFromStorage() { loadTasks(); }
@@ -408,7 +410,11 @@ public class TaskBrowser extends BorderPane {
             showError("Could not load sync details.");
             return;
         }
-        TextArea details = new TextArea(rows);
+        String description = rows;
+        if (!pullIssue.isEmpty()) {
+            description = rows.isEmpty() ? pullIssue : pullIssue + "\n\n" + rows;
+        }
+        TextArea details = new TextArea(description);
         details.setId("syncDetails");
         details.setEditable(false);
         details.setWrapText(true);
@@ -583,9 +589,10 @@ public class TaskBrowser extends BorderPane {
         Optional<ButtonType> result = showOwnedDialog(confirm);
         if (!guard.isClosed() && result.isPresent() && result.get() == ButtonType.OK) {
             try {
-                service.deleteTask(selected.id());
+                boolean deleted = service.deleteTask(selected.id());
                 loadTasks();
-                showStatus("Deleted \"" + selected.title() + "\"");
+                showStatus(deleted ? "Deleted \"" + selected.title() + "\""
+                        : "\"" + selected.title() + "\" was already deleted.");
                 undoButton.setVisible(service.canUndoDelete());
             } catch (IllegalStateException ex) {
                 showError("The task database is unavailable. " + ex.getMessage());
@@ -604,6 +611,8 @@ public class TaskBrowser extends BorderPane {
             }
             loadTasks();
             showStatus("Restored \"" + restored.title() + "\"");
+        } catch (IllegalArgumentException ex) {
+            showError("This task cannot be restored. " + ex.getMessage());
         } catch (IllegalStateException ex) {
             showError("The task database is unavailable. " + ex.getMessage());
         }

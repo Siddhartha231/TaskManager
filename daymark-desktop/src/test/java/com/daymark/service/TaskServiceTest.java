@@ -360,8 +360,21 @@ class TaskServiceTest {
 
     @Test
     void testDeletingTaskThatDoesNotExistLeavesNothingToUndo() {
-        service.deleteTask(999);
+        assertFalse(service.deleteTask(999));
         assertFalse(service.canUndoDelete());
+    }
+
+    @Test
+    void testDeletingAnAlreadyDeletedTaskReportsItAndKeepsTheEarlierUndo() {
+        Task earlier = service.createTask("Earlier", null, null, Priority.LOW);
+        Task raced = service.createTask("Deleted elsewhere", null, null, Priority.LOW);
+        assertTrue(service.deleteTask(earlier.id()));
+        // A synced deletion removed this task while its confirmation dialog was open.
+        repository.delete(raced.id());
+
+        assertFalse(service.deleteTask(raced.id()));
+        assertTrue(service.canUndoDelete());
+        assertEquals("Earlier", service.undoDelete().title());
     }
 
     // ---- import ----

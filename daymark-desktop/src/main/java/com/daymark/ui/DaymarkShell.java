@@ -2,8 +2,10 @@ package com.daymark.ui;
 
 import com.daymark.persistence.DatabaseManager;
 import com.daymark.persistence.DesktopSessionRepository.Workspace;
+import com.daymark.persistence.SQLiteChangePageStore;
 import com.daymark.persistence.SyncingTaskRepository;
 import com.daymark.persistence.SQLiteOutboxStore;
+import com.daymark.sync.ChangeFeedClient;
 import com.daymark.sync.OutboundSyncEngine;
 import com.daymark.sync.OutboxDeliveryClient;
 import com.daymark.sync.SyncStatus;
@@ -30,15 +32,16 @@ public final class DaymarkShell extends BorderPane {
     public DaymarkShell(DatabaseManager db, AccountController accountController) {
         this.accountController = accountController;
         this.outboxStore = new SQLiteOutboxStore(db);
-        this.syncEngine = new OutboundSyncEngine(outboxStore, new OutboxDeliveryClient(), new OutboundSyncEngine.Listener() {
+        this.syncEngine = new OutboundSyncEngine(outboxStore, new SQLiteChangePageStore(db),
+                new OutboxDeliveryClient(), new ChangeFeedClient(), new OutboundSyncEngine.Listener() {
             @Override public void status(OutboundSyncEngine.Binding binding, SyncStatus status) {
                 Platform.runLater(() -> {
-                    if (accountController.isCurrentBinding(binding) && currentBrowser != null) currentBrowser.updateSyncStatus(status);
+                    if (isCurrentWorkspace(binding)) currentBrowser.updateSyncStatus(status);
                 });
             }
             @Override public void reload(OutboundSyncEngine.Binding binding) {
                 Platform.runLater(() -> {
-                    if (accountController.isCurrentBinding(binding) && currentBrowser != null) currentBrowser.reloadFromStorage();
+                    if (isCurrentWorkspace(binding)) currentBrowser.reloadFromStorage();
                 });
             }
             @Override public void renew(OutboundSyncEngine.Binding binding, String rejectedToken) {
@@ -94,6 +97,10 @@ public final class DaymarkShell extends BorderPane {
     }
 
     public void closeSyncEngine() { syncEngine.close(); }
+
+    private boolean isCurrentWorkspace(OutboundSyncEngine.Binding binding) {
+        return currentBrowser != null && accountController.isCurrentBinding(binding) && syncEngine.isCurrent(binding);
+    }
 
     private void showWorkspaceError(String message) {
         Alert error = new Alert(Alert.AlertType.ERROR);

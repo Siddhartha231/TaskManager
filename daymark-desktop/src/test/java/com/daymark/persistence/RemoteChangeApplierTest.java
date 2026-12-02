@@ -4,7 +4,6 @@ import com.daymark.domain.Priority;
 import com.daymark.domain.Recurrence;
 import com.daymark.domain.SuccessorIds;
 import com.daymark.domain.Task;
-import com.daymark.domain.TaskValidation;
 import com.daymark.service.TaskService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -129,7 +128,7 @@ class RemoteChangeApplierTest {
     }
 
     @Test
-    void validatesTitleAndDueDateRangeAndRefusesInvalidData() throws Exception {
+    void acceptsHistoricalDatesAndStillRejectsInvalidTaskFields() throws Exception {
         try (DatabaseManager db = new DatabaseManager(":memory:")) {
             long accountId = new AccountWorkspaceService(db).openAccount(
                     "https://daymark.example", UUID.randomUUID(), "alice");
@@ -144,14 +143,6 @@ class RemoteChangeApplierTest {
             assertThrows(IllegalArgumentException.class, () -> applier.applyConfirmedTask(
                     new Task(0, "x".repeat(101), null, null, Priority.MEDIUM, false, created, Recurrence.NONE)));
 
-            IllegalArgumentException lowDate = assertThrows(IllegalArgumentException.class, () -> applier.applyConfirmedTask(
-                    new Task(0, "Too early", null, LocalDate.of(0, 12, 31), Priority.MEDIUM, false, created, Recurrence.NONE)));
-            assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, lowDate.getMessage());
-
-            IllegalArgumentException highDate = assertThrows(IllegalArgumentException.class, () -> applier.applyConfirmedTask(
-                    new Task(0, "Too late", null, LocalDate.of(10000, 1, 1), Priority.MEDIUM, false, created, Recurrence.NONE)));
-            assertEquals(TaskValidation.DUE_DATE_OUT_OF_RANGE_MESSAGE, highDate.getMessage());
-
             assertThrows(IllegalArgumentException.class, () -> applier.applyConfirmedTask(
                     new Task(0, "Missing priority", null, null, null, false, created, Recurrence.NONE)));
             assertThrows(IllegalArgumentException.class, () -> applier.applyConfirmedTask(
@@ -160,6 +151,14 @@ class RemoteChangeApplierTest {
                     new Task(0, "Missing createdAt", null, null, Priority.LOW, false, null, Recurrence.NONE)));
 
             assertTrue(repo.findAll().isEmpty());
+            Task historical = applier.applyConfirmedTask(
+                    new Task(0, "Historical", null, LocalDate.of(0, 12, 31), Priority.MEDIUM, false,
+                            LocalDateTime.of(0, 1, 1, 0, 0), Recurrence.NONE));
+            Task extended = applier.applyConfirmedTask(
+                    new Task(0, "Extended", null, LocalDate.MAX, Priority.MEDIUM, false, created, Recurrence.NONE));
+            assertEquals(LocalDate.of(0, 12, 31), repo.findById(historical.id()).dueDate());
+            assertEquals(historical.createdAt(), repo.findById(historical.id()).createdAt());
+            assertEquals(LocalDate.MAX, repo.findById(extended.id()).dueDate());
             assertEquals(0, outboxCount(db.getConnection()));
         }
     }

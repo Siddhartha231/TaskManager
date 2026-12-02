@@ -1,6 +1,6 @@
 # Daymark synchronization contract
 
-This document records the approved behavior for future synchronization. The JavaFX desktop app and the web app will work offline and synchronize through one shared API backed by PostgreSQL. Desktop data lives in SQLite and web data lives in IndexedDB. Calendar subscribers consume feeds from the API and have no role in task writes.
+This document records the approved synchronization behavior. The JavaFX desktop app works offline and synchronizes through a shared API backed by PostgreSQL. It stores local data in SQLite. The planned web client uses the same API and stores local data in IndexedDB. Calendar subscribers consume feeds from the API.
 
 The desktop keeps a local integer ID for each task row and a stable UUID for synchronization. A task row always references a Daymark account.
 
@@ -26,7 +26,7 @@ A server delete leaves a tombstone with the task UUID, deletion time, and change
 
 Each account has an append-only change log and a transactionally updated counter. All writers for that account hold the same counter-row lock through commit. The task mutation, change event, and operation receipt commit together. A higher change number can become visible only after lower committed changes are visible. An event carries the resulting state or tombstone for every task affected by the operation.
 
-A first-time client replays from zero. Each pull returns a page of changes in increasing order after the client's saved cursor. The client applies the page and saves its last processed position in one local transaction. Applying a page twice is safe because each task's version prevents older data from replacing newer state. An empty page keeps the cursor where it is. A push acknowledgment never advances the pull cursor, since it can arrive before earlier changes have been pulled. V1 retains change events, tombstones, and operation receipts.
+A first-time client replays from zero. Each pull returns a page of changes in increasing order after the client's saved cursor. The client applies the page and saves its last processed position in one local transaction. Applying a page twice is safe because each task's version prevents older data from replacing newer state. The first empty page supplies an account-bound zero cursor. Subsequent empty pages return the cursor they received. A push acknowledgment never advances the pull cursor, since it can arrive before earlier changes have been pulled. V1 retains change events, tombstones, and operation receipts.
 
 A timestamp query with a UUID tie-breaker needs less storage, but a write with an earlier timestamp can commit after a client has already moved past it. The ordered log avoids that gap at the cost of log storage and serializing writes within one account.
 
@@ -72,6 +72,37 @@ The [Phase 1 task API contract](API-CONTRACT.md) defines the endpoint paths, req
 ## Verification for future implementation
 
 Use temporary SQLite fixtures and real PostgreSQL integration tests to cover local transaction rollback and reopen, lost and concurrent retries, and two writers committing while another client pulls. Exercise both edit orders and both edit-versus-delete orders, concurrent recurring completion, restart with pending writes, pull-page replay, first-time synchronization, and account isolation. Include browser restart coverage for the IndexedDB outbox and cursor.
+
+`DesktopLostReceiptRestartIT` drives the desktop sync engine against the Spring
+Boot API and Testcontainers PostgreSQL. A loopback proxy discards the first
+committed create response and simulates a temporary feed outage. After reopening
+the temporary SQLite file, the test checks the identical request and receipt,
+one server-side create, and the original cursor on the first pull after
+acknowledgment. Applying that page advances the cursor to the create event.
+
+`DesktopSyncConvergenceIT` uses separate temporary SQLite files and one signed-in
+account to exercise offline creation, whole-task edits in both commit orders,
+edit versus delete, recurring completion at a one-event page limit, and a
+replayed acknowledgment after a newer edit has been pulled. It checks the
+visible task rows, confirmed versions, cursors, and committed event and receipt
+counts across both replicas. The edit-versus-delete tests also check that
+an edit committed before the delete is acknowledged normally while the later
+tombstone hides the task, and that an edit arriving after the delete fails with
+`task_deleted` and stays available for inspection.
+
+Run the PostgreSQL integration tests from the repository root with Java 21 and
+Docker running.
+
+```sh
+mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT" verify
+```
+
+The reactor command also runs unit tests, including desktop TestFX. To run only
+the integration tests without a display, exclude the Surefire tests.
+
+```sh
+mvn -pl daymark-server -am "-Dit.test=PostgresContractIT,OutboundPushReceiptIT,DesktopLostReceiptRestartIT,DesktopSyncConvergenceIT" '-Dtest=!*' -Dsurefire.failIfNoSpecifiedTests=false verify
+```
 
 ## Desktop durable queue
 
@@ -121,19 +152,45 @@ no queued `POST` (the server creates it in the same event as the parent `PUT`).
 Inserting a provisional successor requires the parent task to exist and be marked
 done in that account and the successor UUID to equal
 `SuccessorIds.forParent(parent.syncId())`. While `provisional_of` is set,
-`due_date` and `created_at` are local estimates (computed from the local UTC date
-at completion); the confirmed server copy replaces them unless a pending `PUT`
-from the user overrides, and `provisional_of` is cleared when the server copy is
-applied. If a row with that UUID already exists in the account (including hidden
-rows), nothing is inserted so undone/done toggles produce at most one successor. Later edits or deletes of
-that local next occurrence preserve `provisional_of` and queue normal `PUT` or
-`DELETE`, and undoing a delete of that next occurrence creates a fresh UUID
-with `provisional_of = NULL` and queues a `POST`.
+`due_date` and `created_at` are local estimates computed in UTC at completion.
+Confirmation adopts the server creation time, retains any queued replacement
+of the due date, and clears `provisional_of`. A row with that UUID in the account
+(including a hidden row) or a confirmed tombstone for that UUID prevents another
+provisional insert. Local edits and deletes before confirmation preserve
+`provisional_of` and queue a `PUT` or `DELETE`. Undoing a delete creates a fresh
+UUID with `provisional_of = NULL` and queues a `POST`.
+
+### Desktop sync worker and status
+
+One background worker serves the active account workspace. Each turn sends up to
+eight pending outbox operations in SQLite sequence order, then pulls up to four
+change pages. If either direction has more work, another turn follows. The
+worker pulls when a workspace opens with usable access, after access renewal,
+after a push acknowledgment, on **Account → Sync Now**, and every 30 seconds
+after catching up while idle.
+
+Each direction backs off independently on transport failures, with delays from
+2 to 60 seconds. Both honor `Retry-After` on `429` and `503`, accepting a
+nonnegative delay in seconds or an HTTP date and defaulting to 30 seconds when
+the header is missing or invalid. **Sync Now** clears local backoff and honors
+server retry windows. A `401` pauses both directions for the rejected access
+token and requests a single session renewal. Signing out, switching accounts,
+or closing Daymark cancels in-flight HTTP and scheduled work. The worker checks
+the captured session before writing to SQLite, and the JavaFX callback checks
+the workspace binding again before refreshing the task list.
+
+- **Syncing** appears while requests are active or more work is ready.
+- **Synced** requires usable access, a successfully applied page with
+  `has_more=false`, and an empty outbox.
+- **Offline** appears when access is unavailable or the worker is waiting for
+  a retry with no work ready.
+- **Sync issue** takes precedence when outbound operations are failed or blocked
+  or the change feed has paused on a terminal response. **Sync Details** lists
+  the paused feed error and the failed or blocked operations.
 
 ### Desktop outbound delivery
 
-While an account workspace is open, its outbound worker sends pending requests
-in SQLite sequence order. It sends the original method, path, body and operation
+The worker sends the original method, path, body and operation
 UUID as the idempotency key. Error responses and `DELETE` receipts are capped at
 64 KiB (`SyncLimits.MIN_RECEIPT_BYTES`). Because the server can store and replay
 receipts with non-ASCII and control characters escaped as 6-byte `\uXXXX`
@@ -143,28 +200,78 @@ characters), successful `POST` and `PUT` receipts are bounded by
 `6 * requestBodyBytes` plus a 4 KiB allowance for server-added fields, floored at
 64 KiB and capped at `SyncLimits.MAX_RECEIPT_BYTES` (derived from the 2 MiB
 `SyncLimits.MAX_REQUEST_BYTES` ceiling). Each successful receipt removes the acknowledged
-envelope and records the confirmed task or tombstone in one transaction. A
-newer confirmed version or a remaining operation for that task protects the
-local view from an older receipt. Push never advances the pull cursor.
+envelope and records the confirmed task or tombstone if its version is newer.
+In the same transaction, the projector rebuilds the task from the newest stored
+snapshot and any remaining outbound operations. Push never advances the pull
+cursor.
 
 A success response with unparseable JSON, a missing version, or a mismatched
 task UUID is a transport failure. The envelope stays pending and retries with
 the same idempotency key and body. The client leaves confirmed state and failure
 details untouched.
 
-Transport failures leave envelopes pending for retry. The worker applies bounded
-exponential backoff and honors a server Retry-After on throttling or temporary
-unavailability. A rejected access token requests session renewal. Signing out
-or switching accounts cancels the request and fences its result. The server may
-already have committed it, so the next attempt uses the original key.
+Transport failures leave envelopes pending for retry. The server may already
+have committed an operation when a connection closes, so the next attempt
+uses the original idempotency key.
 
 A terminal error preserves the failed envelope. Later edits to the same task or
 its provisional successors stay blocked, and unrelated tasks continue.
 **Sync Details** shows each failed or blocked operation's sequence, task title
 and UUID when available, HTTP method, delivery state, and error code. The dialog
-is read-only. **Account → Sync Now** resumes pending work during local transport
-backoff. Server retry windows still apply.
+is read-only.
 
-The sync label reports outbound delivery. Pull processing and changes from other
-devices follow in Lesson 15, including server confirmation of provisional
-successors that have no receipt of their own.
+### Desktop inbound pages and task projection
+
+The worker sends a Bearer-authenticated `GET /api/v1/changes` with an initial
+page limit of 50. It omits `after` on the first pull and URL-encodes the stored
+opaque cursor on later requests. Each request allows 10 seconds to connect and
+20 seconds for the response. If a page exceeds the byte limit, the client
+retries the same cursor at half the previous limit, down to one event. The
+byte limit allows two maximum-size task snapshots and page metadata, so a
+large recurring completion can fit in a one-event page.
+
+The desktop decodes and validates the entire change page before opening a write
+transaction. Events arrive in strictly increasing version order. The parent and
+successor of a recurring completion travel together at the same version. Pull
+and acknowledgment receipts use the same snapshot decoder, which accepts
+historical server dates. The new-write date range still applies to desktop edits.
+
+Inside one SQLite write, the desktop checks the account and session fence and
+compares the stored pull cursor with the cursor sent in the request. A response
+for an obsolete session or cursor is discarded. The transaction records only
+newer task snapshots, rebuilds the affected rows, and saves the returned cursor.
+The cursor advances even when outbound receipts already confirmed every task in
+the page. A failure rolls back the whole page and leaves earlier committed pages
+durable. Workspace change notifications run after commit.
+
+A server `invalid_cursor` response pauses automatic pull for the saved cursor
+while the workspace is open. The saved cursor, replica, and outbox are
+preserved, and outbound delivery continues. **Sync Details** reports the
+rejection. **Sync Now** can retry a terminal feed error with the same cursor.
+
+The projector starts with the newest confirmed snapshot for each account and
+task UUID. It replays retained outbox envelopes in sequence order, including
+pending, failed, and blocked writes. A local-only `POST` supplies creation
+history. A `PUT` replaces all six editable fields while preserving the base
+creation time. A `DELETE` hides the row. Existing rows keep their integer IDs.
+Confirming a provisional successor clears its provisional marker and retains
+its queued edits or deletion. Projection writes directly to task storage and
+creates no outbox entries.
+
+The server creates a successor only when its stored parent changes from undone
+to done, in the same change event as that parent update. If another device
+already finished the occurrence, the completion is accepted without a
+successor. Once the feed has delivered the parent at or after its newest
+confirmed version and no change to the parent is still retained, the desktop
+removes a provisional successor that has no confirmed snapshot. This check runs
+when a page is applied, and when an acknowledgment arrives after the feed has
+already delivered its change. A provisional successor with retained edits of
+its own stays visible, and those edits remain inspectable in **Sync Details**.
+
+A `429` or `503` response's `Retry-After` header is honored even when its body
+is interrupted, stalls, or exceeds the error-body limit.
+
+A confirmed tombstone takes precedence over every queued operation and remains
+stored even when there is no local row. It hides any existing row and prevents
+later upserts or local recurrence from restoring the UUID. Retained envelopes
+stay in the outbox for delivery or inspection according to their delivery state.

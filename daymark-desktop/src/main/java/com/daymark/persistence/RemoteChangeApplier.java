@@ -15,7 +15,7 @@ import static com.daymark.persistence.SQLiteTaskRepository.storageFailure;
 
 /**
  * Applies confirmed server task states and deletions for one account without queuing outbox entries.
- * Rebuilding local state over pending outbox operations comes with pull.
+ * The confirmed-task projector uses the same row writes for its projected state.
  */
 public final class RemoteChangeApplier {
 
@@ -35,7 +35,6 @@ public final class RemoteChangeApplier {
         }
         String cleanTitle = TaskValidation.checkTitle(task.title());
         String cleanDescription = TaskValidation.cleanDescription(task.description());
-        TaskValidation.checkDueDate(task.dueDate());
         if (task.priority() == null) {
             throw new IllegalArgumentException("Priority cannot be null");
         }
@@ -48,12 +47,10 @@ public final class RemoteChangeApplier {
         Task validated = task.withTitle(cleanTitle).withDescription(cleanDescription);
 
         return db.write(() -> {
-            Integer existingId = findRowId(validated.syncId());
-            if (existingId != null) {
-                updateConfirmedRow(existingId, validated);
-                return validated.withId(existingId);
+            if (ConfirmedTaskProjector.hasTombstone(conn, accountId, task.syncId())) {
+                return null;
             }
-            return insertConfirmedRow(validated);
+            return writeProjection(validated, findRowId(validated.syncId()), false, null);
         });
     }
 
@@ -62,17 +59,29 @@ public final class RemoteChangeApplier {
             throw new IllegalArgumentException("Task UUID cannot be null");
         }
         db.write(() -> {
-            String sql = "UPDATE task_rows SET hidden = 1, provisional_of = NULL "
-                    + "WHERE sync_account_id = ? AND sync_id = ?";
-            try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setLong(1, accountId);
-                ps.setString(2, taskUuid.toString());
-                ps.executeUpdate();
-                return null;
-            } catch (SQLException e) {
-                throw storageFailure(e);
-            }
+            hideProjection(taskUuid);
+            return null;
         });
+    }
+
+    boolean hideProjection(UUID taskUuid) {
+        String sql = "UPDATE task_rows SET hidden = 1, provisional_of = NULL "
+                + "WHERE sync_account_id = ? AND sync_id = ? AND (hidden = 0 OR provisional_of IS NOT NULL)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setLong(1, accountId);
+            ps.setString(2, taskUuid.toString());
+            return ps.executeUpdate() != 0;
+        } catch (SQLException e) {
+            throw storageFailure(e);
+        }
+    }
+
+    Task writeProjection(Task task, Integer existingId, boolean hidden, String provisionalOf) {
+        if (existingId == null) {
+            return insertRow(task, hidden, provisionalOf);
+        }
+        updateRow(existingId, task, hidden, provisionalOf);
+        return task.withId(existingId);
     }
 
     private Integer findRowId(UUID syncId) {
@@ -88,17 +97,19 @@ public final class RemoteChangeApplier {
         }
     }
 
-    private Task insertConfirmedRow(Task task) {
+    private Task insertRow(Task task, boolean hidden, String provisionalOf) {
         String sql = """
                 INSERT INTO task_rows (title, description, due_date, priority, done, recurrence,
                                        created_at, sync_id, sync_account_id, hidden, provisional_of)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 RETURNING id
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             bindConfirmedFields(ps, task);
             ps.setString(8, task.syncId().toString());
             ps.setLong(9, accountId);
+            ps.setBoolean(10, hidden);
+            ps.setString(11, provisionalOf);
             try (ResultSet keys = ps.executeQuery()) {
                 if (!keys.next()) {
                     throw new SQLException("Confirmed task insert returned no local ID");
@@ -110,18 +121,20 @@ public final class RemoteChangeApplier {
         }
     }
 
-    private void updateConfirmedRow(int id, Task task) {
+    private void updateRow(int id, Task task, boolean hidden, String provisionalOf) {
         String sql = """
                 UPDATE task_rows
                 SET title = ?, description = ?, due_date = ?, priority = ?, done = ?, recurrence = ?,
-                    created_at = ?, hidden = 0, provisional_of = NULL
+                    created_at = ?, hidden = ?, provisional_of = ?
                 WHERE id = ? AND sync_account_id = ? AND sync_id = ?
                 """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             bindConfirmedFields(ps, task);
-            ps.setInt(8, id);
-            ps.setLong(9, accountId);
-            ps.setString(10, task.syncId().toString());
+            ps.setBoolean(8, hidden);
+            ps.setString(9, provisionalOf);
+            ps.setInt(10, id);
+            ps.setLong(11, accountId);
+            ps.setString(12, task.syncId().toString());
             requireOneRow(ps.executeUpdate());
         } catch (SQLException e) {
             throw storageFailure(e);
