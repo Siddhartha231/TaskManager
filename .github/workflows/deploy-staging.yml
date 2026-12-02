@@ -30,6 +30,7 @@ jobs:
     env:
       DEPLOYER_VERSION: 4.0.15
       DEPLOYER_SHA256: a677035673a5fb32447814c32020be4632a6762df055b796c802a67aae7d5f3d
+      HEROKU_CLI_VERSION: 11.13.0
     steps:
       - uses: actions/checkout@v6
         with:
@@ -38,6 +39,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+      # GitHub's Ubuntu 24.04 image no longer ships the Heroku CLI, and the deployer calls it.
+      - name: Install pinned Heroku CLI
+        run: |
+          npm install --global --no-fund --no-audit "heroku@${HEROKU_CLI_VERSION}"
+          heroku --version
       - name: Build server JAR
         run: mvn --batch-mode --no-transfer-progress -pl daymark-server -am -DskipTests package
       - name: Stage the deployment
